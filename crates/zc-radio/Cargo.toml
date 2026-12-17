@@ -2,5 +2,13 @@
 name = "zc-radio"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+zc-voice = { version = "0.1.0", path = "../zc-voice" }

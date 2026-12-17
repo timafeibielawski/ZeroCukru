@@ -3,7 +3,8 @@
 A lightweight, fully peer-to-peer chat, voice, streaming and file-sharing app for
 groups of friends, written in Rust. No central server: every client is a peer.
 
-Status: design approved, workspace scaffolded. Open questions are listed at the end.
+Status: a first playable prototype of every feature (see §16.1 and §16.2).
+Open questions are listed at the end.
 
 ---
 
@@ -27,7 +28,7 @@ Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
 ## 2. Architecture
 
 ```
-app (egui UI, Aero-style theme)
+app (egui UI, dark mood-board theme)
  ├─ zc-chat    channel logs, sync, retention, history sharing
  ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
@@ -293,13 +294,25 @@ on_render(|card| {
 
 ## 14. UI
 
-- Original design **inspired by** the Windows Vista / Aero era. No Microsoft
-  bitmaps, icons or sounds.
-- Translucent glass frame with real blur (DWM on Windows, KWin on KDE); frosted
-  gradient fallback elsewhere (e.g. GNOME).
-- Glossy gradient buttons with hover highlight, crisp 1px borders, icon+label
-  toolbar, status bar, classic menus, tree view for channels.
-- Font: **Selawik** (open source, Segoe UI-metric compatible).
+- A dark **mood board**, laid out like a Pinterest board: black lace behind
+  everything, and the groups, voice, chat and members on rounded "pins" with
+  soft shadows. Paper tape and push pins hold some of them; dialogs are taped
+  on too. Colours: black, ivory, pomegranate red and berry, with gold details.
+- Magazine type: Georgia (italic for headings), a Times masthead for
+  "ZEROCUKRU" with the katakana ゼロシュガー ("zero sugar") under it.
+  Buttons and text boxes are pills; avatars are round, cut out like stickers.
+- With no groups yet, the window is a masonry board: two pins start or join a
+  group, the others are pictures. All artwork is original and drawn in code
+  (a magazine cover with cat-eye glasses and red lips, a pomegranate, a
+  katakana poster, the soda can); no images, characters or brand marks from
+  elsewhere are used. The sign-in screen pins the same pictures around the
+  card when the window is wide enough.
+- The icon is a zero-sugar pomegranate soda can, drawn by
+  `app/assets/make_icon.py` (plain Python) into the `.ico` for the installer,
+  a `.res` linked into the exe and raw pixels for the window icon.
+- Fonts are read from the system at start: Segoe UI and its icon font,
+  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Elsewhere egui's own
+  fonts are used, and icons and katakana are dropped.
 - Built with `egui` and a custom theme renderer driven by `zc-style`.
 
 ---
@@ -332,6 +345,64 @@ CI builds and tests both platforms on every change.
 6. Sandboxed decoders and `yt-dlp`
 
 ---
+
+### 16.1 Milestone 1 status (done, terminal front end)
+
+Working: identity with passphrase-protected profile and backup; MLS groups;
+invites approved by vote with single-use, signed, expiring tickets; peer
+allowlist; signed chat log with offline catch-up (missed commits and messages)
+that respects the history rule; encrypted file vault with safe export.
+
+Known gaps, scheduled for later milestones:
+
+- Kick, channel and history-sharing votes are counted but not yet applied.
+- The member who accepts a join commits it directly; the lowest-key committer
+  rule (§5.4) and fork resolution are not wired in yet, so two members adding
+  people at the same moment could split the group.
+- Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
+- Windows remembers the account per user with DPAPI, so the passphrase is
+  only asked once per PC; Linux still asks on every start (no keystore yet).
+  To move an account, Export account bundles the sealed identity and state
+  into one file that the passphrase opens on the other PC.
+- The default network preset uses n0's public relays and publishes the
+  peer's current address to n0's DNS lookup service. Relay-only privacy mode
+  and self-hosted relays come later.
+- Profiles beyond a display name (styles, scripts) come with `zc-style`.
+
+### 16.2 Prototype of milestones 2–5 (direct, no tree yet)
+
+Everything below runs straight between members over QUIC connections whose
+keys are bound to member identities, so it is end-to-end encrypted without an
+extra layer. Who is in voice, who shares a screen, the radio queue and display
+names are signalled inside MLS group messages (`GroupPayload::Signal`).
+
+- **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
+  24 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
+  activity detection gate the mic; jitter buffer with FEC recovery and
+  concealment; full mesh over unreliable QUIC datagrams.
+- **Screen sharing** (`zc-video`): a chosen screen or a single window (its
+  own Windows Graphics Capture session, so covering windows stay private;
+  other systems poll the window), OpenH264
+  in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
+  QUIC stream, sent directly to each viewer. A viewer that falls behind skips
+  to the next keyframe; viewers ask for one after a loss.
+- **Radio** (`zc-radio`): the member who adds the first link becomes the DJ,
+  fetches it (direct audio links, or anything `yt-dlp` can open if installed),
+  decodes it with Symphonia and streams it as 96 kbit/s Opus to everyone in
+  voice. Others' links are queued at the DJ.
+- **Files**: a download asks the sharer, who sends the file only if they
+  shared it in that group; the receiver checks its size and BLAKE3 id before
+  it enters their vault. Save exports to Downloads with Mark-of-the-Web.
+
+Known gaps:
+
+- No echo cancellation yet: use headphones.
+- Opus 1.3, so no DRED / deep PLC from Opus 1.5.
+- Streams go from the sharer to every viewer; the forwarding tree (§9.1) and
+  simulcast come next. Fine for a few viewers on a good upload.
+- Decoders run in-process; the sandbox (§12.2) comes with milestone 6.
+- H.264 via OpenH264 is built from source. Cisco's patent licence only covers
+  its own binaries; shipping our own build is a known licensing question.
 
 ## 17. Open questions
 

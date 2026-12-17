@@ -2,5 +2,25 @@
 name = "zerocukru"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
+# OpenGL renderer and bundled fonts only: wgpu and system font loading
+# roughly triple memory use for no gain in a chat window.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+postcard = { version = "1.2.0", features = ["alloc"] }
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }
+zc-chat = { version = "0.1.0", path = "../crates/zc-chat" }
+zc-core = { version = "0.1.0", path = "../crates/zc-core" }
+zc-files = { version = "0.1.0", path = "../crates/zc-files" }
+zc-net = { version = "0.1.0", path = "../crates/zc-net" }
+zc-platform = { version = "0.1.0", path = "../crates/zc-platform" }
+zc-radio = { version = "0.1.0", path = "../crates/zc-radio" }
+zc-video = { version = "0.1.0", path = "../crates/zc-video" }
+zc-voice = { version = "0.1.0", path = "../crates/zc-voice" }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
