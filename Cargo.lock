@@ -8630,7 +8630,7 @@ dependencies = [
 
 [[package]]
 name = "zc-chat"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -8642,7 +8642,7 @@ dependencies = [
 
 [[package]]
 name = "zc-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64ct",
@@ -8662,7 +8662,7 @@ dependencies = [
 
 [[package]]
 name = "zc-files"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "postcard",
@@ -8675,11 +8675,11 @@ dependencies = [
 
 [[package]]
 name = "zc-mail"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "zc-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "iroh",
@@ -8692,14 +8692,14 @@ dependencies = [
 
 [[package]]
 name = "zc-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "zc-radio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "reqwest",
  "rustls",
@@ -8712,15 +8712,15 @@ dependencies = [
 
 [[package]]
 name = "zc-style"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "zc-tree"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "zc-video"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "openh264",
  "thiserror 2.0.21",
@@ -8731,7 +8731,7 @@ dependencies = [
 
 [[package]]
 name = "zc-voice"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpal",
  "nnnoiseless",
@@ -8771,7 +8771,7 @@ dependencies = [
 
 [[package]]
 name = "zerocukru"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "postcard",
