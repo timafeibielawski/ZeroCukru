@@ -3,7 +3,7 @@
 A lightweight, fully peer-to-peer chat, voice, streaming and file-sharing app for
 groups of friends, written in Rust. No central server: every client is a peer.
 
-Status: design approved, workspace scaffolded. Open questions are listed at the end.
+Status: milestone 1 done (see §16.1). Open questions are listed at the end.
 
 ---
 
@@ -332,6 +332,28 @@ CI builds and tests both platforms on every change.
 6. Sandboxed decoders and `yt-dlp`
 
 ---
+
+### 16.1 Milestone 1 status (done, terminal front end)
+
+Working: identity with passphrase-protected profile and backup; MLS groups;
+invites approved by vote with single-use, signed, expiring tickets; peer
+allowlist; signed chat log with offline catch-up (missed commits and messages)
+that respects the history rule; encrypted file vault with safe export.
+
+Known gaps, scheduled for later milestones:
+
+- Kick, channel and history-sharing votes are counted but not yet applied.
+- The member who accepts a join commits it directly; the lowest-key committer
+  rule (§5.4) and fork resolution are not wired in yet, so two members adding
+  people at the same moment could split the group.
+- Shared files go into the sender's vault; transfer to others is milestone 3.
+  Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
+- The passphrase is asked on every start; OS keystore unlock comes with
+  `zc-platform`.
+- The default network preset uses n0's public relays and publishes the
+  peer's current address to n0's DNS lookup service. Relay-only privacy mode
+  and self-hosted relays come later.
+- Display names and profiles come with `zc-style`; peers show as short ids.
 
 ## 17. Open questions
 
