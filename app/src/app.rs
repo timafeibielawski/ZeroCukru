@@ -423,6 +423,7 @@ impl App {
             vault.clone(),
             internal.clone(),
         );
+        media.shared.load_prefs(dir);
         let mut logs = HashMap::new();
         for (g, st) in &groups {
             let mut log = ChannelLog::new(channel_of(*g));

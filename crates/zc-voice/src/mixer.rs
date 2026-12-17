@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::jitter::JitterBuffer;
 use crate::opus::{Decoder, FRAME};
+use crate::vhs::Vhs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrackKind {
@@ -32,6 +33,9 @@ pub struct Mixer {
     pub voice_volume: f32,
     pub radio_volume: f32,
     pub deafened: bool,
+    /// The faint worn-tape colour on voices (not on the radio).
+    pub vhs: bool,
+    tape: Vhs,
 }
 
 impl Default for Mixer {
@@ -41,6 +45,8 @@ impl Default for Mixer {
             voice_volume: 1.0,
             radio_volume: 0.6,
             deafened: false,
+            vhs: true,
+            tape: Vhs::default(),
         }
     }
 }
@@ -65,24 +71,33 @@ impl Mixer {
     /// The next 20 ms: `FRAME * 2` interleaved stereo samples.
     pub fn mix(&mut self) -> Vec<f32> {
         let mut out = vec![0f32; FRAME * Decoder::CHANNELS];
+        let mut voices = vec![0f32; FRAME * Decoder::CHANNELS];
         self.tracks
             .retain(|_, t| t.last_packet.elapsed() < TRACK_TIMEOUT);
         for (key, t) in self.tracks.iter_mut() {
             match t.jitter.pull() {
                 Some(pcm) => {
                     t.level = crate::rms(&pcm).max(t.level * 0.8);
-                    let gain = match key.kind {
-                        TrackKind::Voice => self.voice_volume,
-                        TrackKind::Radio => self.radio_volume,
+                    let (gain, bus) = match key.kind {
+                        TrackKind::Voice => (self.voice_volume, &mut voices),
+                        TrackKind::Radio => (self.radio_volume, &mut out),
                     };
                     if !self.deafened {
-                        for (o, s) in out.iter_mut().zip(pcm) {
+                        for (o, s) in bus.iter_mut().zip(pcm) {
                             *o += s * gain;
                         }
                     }
                 }
                 None => t.level *= 0.6,
             }
+        }
+        // The tape effect runs even on silence, so its wobble and filters
+        // never jump when someone starts talking.
+        if self.vhs {
+            self.tape.process(&mut voices);
+        }
+        for (o, v) in out.iter_mut().zip(voices) {
+            *o += v;
         }
         // Soft limit instead of hard clipping when several people talk.
         for s in out.iter_mut() {

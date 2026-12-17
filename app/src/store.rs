@@ -13,7 +13,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use zc_core::Identity;
@@ -141,6 +141,90 @@ pub fn import_account(dir: &Path, from: &Path, passphrase: &str) -> AppResult<Un
     })
 }
 
+/// Removes the account from this PC for good: keys, groups, history,
+/// received files and settings. Checks the passphrase first. Account files
+/// saved elsewhere with "Move account to another PC" are left alone.
+pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
+    unlock(dir, passphrase).map_err(|_| "That passphrase isn't right.")?;
+    // The key file first: once it is gone nothing left can be opened, even
+    // if a later step fails.
+    for name in [KEY_FILE, DEVICE_FILE, STATE_FILE, NAME_FILE, "audio.prefs"] {
+        for path in [dir.join(name), dir.join(name).with_extension("tmp")] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+    }
+    match fs::remove_dir_all(dir.join("vault")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Account files ("Move account to another PC") lying where people keep
+/// them: Documents, Desktop, Downloads (also under OneDrive) and USB sticks,
+/// each also in a `ZeroCukru` folder. Newest first.
+pub fn find_account_files() -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for sub in [
+            "Documents",
+            "Desktop",
+            "Downloads",
+            "OneDrive\\Documents",
+            "OneDrive\\Desktop",
+        ] {
+            places.push(home.join(sub));
+        }
+    }
+    places.extend(zc_platform::dialog::removable_drives());
+    let mut found = Vec::new();
+    for place in places {
+        for dir in [place.join("ZeroCukru"), place] {
+            found.extend(account_files_in(&dir));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.1));
+    let mut seen = std::collections::HashSet::new();
+    found
+        .into_iter()
+        .map(|(p, _)| p)
+        .filter(|p| seen.insert(p.to_string_lossy().to_lowercase()))
+        .collect()
+}
+
+fn account_files_in(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("zca"))
+        })
+        .filter(|e| is_account_file(&e.path()))
+        .map(|e| {
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (e.path(), modified)
+        })
+        .collect()
+}
+
+fn is_account_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 8];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == ACCOUNT_MAGIC
+}
+
 /// Opens the profile with the keys remembered on this PC, if any.
 pub fn unlock_remembered(dir: &Path) -> Option<Unlocked> {
     let sealed = fs::read(dir.join(DEVICE_FILE)).ok()?;
@@ -252,6 +336,35 @@ mod tests {
                 .peer_id(),
             peer
         );
+    }
+
+    #[test]
+    fn delete_needs_the_passphrase_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("profile");
+        let made = create(&p, "pw", Identity::generate().unwrap()).unwrap();
+        std::fs::write(p.join(STATE_FILE), b"sealed state").unwrap();
+        save_name(&p, "me").unwrap();
+        std::fs::create_dir_all(p.join("vault")).unwrap();
+        std::fs::write(p.join("vault").join("x"), b"file").unwrap();
+        let _ = remember(&p, &made);
+        let file = dir.path().join("keep.zca");
+        export_account(&p, "pw", &file).unwrap();
+
+        assert!(delete_account(&p, "wrong").is_err());
+        assert!(exists(&p));
+        delete_account(&p, "pw").unwrap();
+        assert!(!exists(&p));
+        assert_eq!(
+            std::fs::read_dir(&p).unwrap().count(),
+            0,
+            "everything is gone"
+        );
+        assert!(file.exists(), "saved account files stay");
+        assert!(is_account_file(&file));
+        assert_eq!(account_files_in(dir.path()).len(), 1);
+        std::fs::write(dir.path().join("fake.zca"), b"not an account").unwrap();
+        assert_eq!(account_files_in(dir.path()).len(), 1, "only real ones");
     }
 
     #[cfg(windows)]

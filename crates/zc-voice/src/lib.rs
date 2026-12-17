@@ -10,6 +10,7 @@ mod jitter;
 mod mixer;
 pub mod opus;
 pub mod resample;
+mod vhs;
 
 pub use device::{Audio, AudioSettings};
 pub use jitter::JitterBuffer;

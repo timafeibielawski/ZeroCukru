@@ -38,6 +38,10 @@ pub enum ToBackend {
     },
     /// Closes the account; this PC asks for the passphrase next time.
     SignOut,
+    /// Removes the account from this PC for good.
+    DeleteAccount {
+        passphrase: String,
+    },
 }
 
 pub enum ToUi {
@@ -45,6 +49,8 @@ pub enum ToUi {
     Opened(Arc<MediaShared>),
     /// Back to the sign-in screen.
     SignedOut,
+    /// The account is gone from this PC; back to "create your account".
+    Deleted,
     Snapshot(Box<Snapshot>),
     Notice(String),
     Error(String),
@@ -121,6 +127,7 @@ fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocke
 enum End {
     Quit,
     SignedOut,
+    Deleted,
 }
 
 type Opened = (App, Streams, Option<String>);
@@ -146,6 +153,7 @@ async fn run(
         match run_session(&ui, &args, &mut rx, session).await {
             End::Quit => return,
             End::SignedOut => ui.send(ToUi::SignedOut),
+            End::Deleted => ui.send(ToUi::Deleted),
         }
     }
 }
@@ -289,6 +297,32 @@ async fn run_session(
                     let _ = store::forget(&args.data);
                     app.shutdown().await;
                     return End::SignedOut;
+                }
+                Some(ToBackend::DeleteAccount { passphrase }) => {
+                    let dir = args.data.clone();
+                    let check = passphrase.clone();
+                    let ok = tokio::task::spawn_blocking(move || store::unlock(&dir, &check).is_ok())
+                        .await
+                        .unwrap_or(false);
+                    if !ok {
+                        ui.send(ToUi::Error("That passphrase isn't right.".into()));
+                        continue;
+                    }
+                    // Close everything first, so nothing writes the account
+                    // back while it is being removed.
+                    app.shutdown().await;
+                    drop(app);
+                    let dir = args.data.clone();
+                    let done = tokio::task::spawn_blocking(move || {
+                        store::delete_account(&dir, &passphrase).map_err(|e| e.to_string())
+                    })
+                    .await;
+                    match done {
+                        Ok(Ok(())) => return End::Deleted,
+                        Ok(Err(e)) => ui.send(ToUi::Error(format!("Couldn't remove everything: {e}"))),
+                        Err(e) => ui.send(ToUi::Error(e.to_string())),
+                    }
+                    return End::Deleted;
                 }
                 Some(ToBackend::SignIn { .. } | ToBackend::Create { .. } | ToBackend::Import { .. }) => {}
             },

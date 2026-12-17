@@ -18,7 +18,7 @@ Open questions are listed at the end.
 | Voice | Best perceived quality at the lowest practical bitrate |
 | Files | Verified, resumable file sharing between peers |
 | Radio | Shared music queue from links, heard in sync by the channel |
-| Platforms | Windows and Linux from day one (macOS later via the same platform layer) |
+| Platforms | Windows. Builds are made and tested for Windows only; the Linux code paths stay so others can build it, unsupported |
 | Group size | Up to ~25 members per group |
 
 Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
@@ -28,7 +28,7 @@ Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
 ## 2. Architecture
 
 ```
-app (egui UI, dark mood-board theme)
+app (egui UI, worn old-web "zero sugar" theme)
  ├─ zc-chat    channel logs, sync, retention, history sharing
  ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
@@ -159,7 +159,17 @@ app (egui UI, dark mood-board theme)
 - **DRED + in-band FEC** recover lost packets without retransmission.
 - **DTX**: near-zero traffic while silent.
 - Pipeline: `cpal` capture → `nnnoiseless` → WebRTC AEC → Opus → unreliable QUIC
-  datagrams → jitter buffer (≈ 40–60 ms end-to-end).
+  datagrams → adaptive jitter buffer (40–300 ms, sized to each sender's
+  measured jitter; extra delay is trimmed by skipping quiet frames).
+- The encoder runs on every frame; the voice gate only decides what is sent.
+  60 ms from before speech is detected goes out first, so first words are
+  not cut; 400 ms of hangover keeps word endings.
+- Device rates are converted with a windowed-sinc resampler (no aliasing at
+  44.1 ↔ 48 kHz).
+- Listening side only: an optional, faint worn-VHS tone on voices (soft top
+  end, slight wow and flutter, a little tape saturation, hiss that follows
+  speech). On by default, one switch to turn it off, remembered per PC.
+- Deafen also mutes the microphone; unmuting while deafened undeafens.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
   since only a few people talk at once.
 
@@ -294,25 +304,37 @@ on_render(|card| {
 
 ## 14. UI
 
-- A dark **mood board**, laid out like a Pinterest board: black lace behind
-  everything, and the groups, voice, chat and members on rounded "pins" with
-  soft shadows. Paper tape and push pins hold some of them; dialogs are taped
-  on too. Colours: black, ivory, pomegranate red and berry, with gold details.
-- Magazine type: Georgia (italic for headings), a Times masthead for
-  "ZEROCUKRU" with the katakana ゼロシュガー ("zero sugar") under it.
-  Buttons and text boxes are pills; avatars are round, cut out like stickers.
-- With no groups yet, the window is a masonry board: two pins start or join a
-  group, the others are pictures. All artwork is original and drawn in code
-  (a magazine cover with cat-eye glasses and red lips, a pomegranate, a
-  katakana poster, the soda can); no images, characters or brand marks from
-  elsewhere are used. The sign-in screen pins the same pictures around the
-  card when the window is wide enough.
+- A **zero-sugar soda home page from the golden age of the web**, aged: worn
+  black with a faded folk-shawl print (cabbage roses with gold leaves, coin
+  dots, soda fizz, scratches) tiled behind everything. Groups, voice, chat and
+  members sit in square boxes with gold trim and hard shadows. Section titles
+  are crimson-to-plum title strips in gold capitals. Gold coins, corner
+  pieces and shawl fringe decorate cards; the toolbar's red rule has a row
+  of coins. Colours: black, ivory, pomegranate red and berry, with gold.
+- Type: Verdana for text, Times New Roman for headings and the extruded
+  "ZEROCUKRU" masthead (katakana ゼロシュガー, "zero sugar", under it),
+  Georgia italic for asides.
+- The footer has a scrolling ticker (it moves only while the window has
+  focus), a member counter in odometer digits and small two-part badges.
+- With no groups yet, the window is a masonry board: two boxes start or join
+  a group, the others are pictures. All artwork is original and drawn in
+  code (a magazine cover, a pomegranate, a katakana poster, the soda can, the
+  rose print); no images, characters or brand marks from elsewhere are used.
+  The sign-in screen shows the same pictures around the card when the window
+  is wide enough.
+- Files: an attach button by the message box (the Windows "Open" box) and
+  drag-and-drop on the window share files; file messages carry Download,
+  Save to Downloads and Show in folder buttons.
+- Accounts: "Delete account…" removes the account from this PC after the
+  passphrase is entered. With no account on the PC, the sign-in screen looks
+  for account files in Documents, Desktop, Downloads (also under OneDrive)
+  and on USB sticks, and offers the newest one.
 - The icon is a zero-sugar pomegranate soda can, drawn by
   `app/assets/make_icon.py` (plain Python) into the `.ico` for the installer,
   a `.res` linked into the exe and raw pixels for the window icon.
-- Fonts are read from the system at start: Segoe UI and its icon font,
-  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Elsewhere egui's own
-  fonts are used, and icons and katakana are dropped.
+- Fonts are read from Windows at start: Verdana, Segoe UI and its icon font,
+  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Where one is
+  missing, egui's own fonts stand in.
 - Built with `egui` and a custom theme renderer driven by `zc-style`.
 
 ---
@@ -330,8 +352,9 @@ Traits with Windows and Linux backends:
 | File export | MOTW + Defender | no exec bit + ClamAV |
 | Window effects | DWM blur | KWin blur / fallback |
 
-Packaging: MSI / portable exe on Windows; Flatpak and AppImage on Linux.
-CI builds and tests both platforms on every change.
+Packaging: MSI and portable exe on Windows. No Linux packages are made; the
+Linux column above is what someone building it themselves would get.
+CI builds and tests Windows on every change.
 
 ---
 
@@ -377,9 +400,10 @@ extra layer. Who is in voice, who shares a screen, the radio queue and display
 names are signalled inside MLS group messages (`GroupPayload::Signal`).
 
 - **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
-  24 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
-  activity detection gate the mic; jitter buffer with FEC recovery and
-  concealment; full mesh over unreliable QUIC datagrams.
+  40 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
+  activity detection gate the mic, with 60 ms pre-roll; adaptive jitter
+  buffer with FEC recovery and concealment; sinc resampling; optional VHS
+  tone; full mesh over unreliable QUIC datagrams.
 - **Screen sharing** (`zc-video`): a chosen screen or a single window (its
   own Windows Graphics Capture session, so covering windows stay private;
   other systems poll the window), OpenH264

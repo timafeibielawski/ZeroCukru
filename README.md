@@ -1,7 +1,10 @@
 # ZeroCukru
 
 Lightweight, fully peer-to-peer chat, voice, 1080p60 screen sharing, radio and
-file sharing for groups of friends. Written in Rust, for Windows and Linux.
+file sharing for groups of friends. Written in Rust, for Windows.
+
+Only Windows builds are made and tested. The code keeps its Linux paths, so
+others can build it there themselves, but that is unsupported.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
@@ -70,7 +73,8 @@ The terminal client takes the same options; `/help` lists its commands.
 ## Build and test
 
 Rust 1.88+ and, on Windows, the Visual Studio C++ build tools (for OpenH264).
-On Linux also install the ALSA, PipeWire/X11 and Wayland development packages.
+Building on Linux is unsupported; if you try, install the ALSA, PipeWire/X11
+and Wayland development packages.
 
 ```
 cargo test --workspace

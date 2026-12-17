@@ -14,7 +14,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2, pos2,
 };
 use zerocukru::Args;
-use zerocukru::app::{MessageView, ProposalView, Snapshot, VoteResult};
+use zerocukru::app::{FileState, MessageView, ProposalView, Snapshot, VoteResult};
 use zerocukru::media::MediaShared;
 
 use backend::{Handle, ToBackend, ToUi};
@@ -56,6 +56,10 @@ enum Dialog {
         path: String,
         pass: String,
     },
+    DeleteAccount {
+        pass: String,
+        sure: bool,
+    },
     Share {
         sources: Vec<zc_video::SourceInfo>,
         pick: Option<usize>,
@@ -69,6 +73,10 @@ const QUALITIES: [(&str, &str); 3] = [
     ("1080p60", "1080p 60 fps"),
 ];
 const TALK_LEVEL: f32 = 0.02;
+/// The footer ticker.
+const TICKER: &str = "\u{2605} zero sugar \u{00B7} all fizz \u{2605} no servers, no sugar, \
+no snooping \u{2605} talk \u{00B7} stream \u{00B7} share files \u{2605} straight from your PC to \
+your friends' \u{2605} best enjoyed ice cold \u{2605}";
 
 pub struct Gui {
     backend: Handle,
@@ -100,13 +108,40 @@ pub struct Gui {
     preview_tex: Option<(u64, TextureHandle)>,
     fullscreen: bool,
     asked_name: bool,
+    /// Account files found on this PC, for the sign-in screen.
+    found: Vec<std::path::PathBuf>,
+    finding: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
+    /// A Windows Open/Save box that is open, and what its answer is for.
+    picking: Option<(Pick, std::sync::mpsc::Receiver<std::path::PathBuf>)>,
 }
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Import,
+    Export,
+}
+
+/// Looks for account files on a thread of its own (USB sticks can be slow).
+fn find_accounts(ctx: &egui::Context) -> std::sync::mpsc::Receiver<Vec<std::path::PathBuf>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("zc-find-accounts".into())
+        .spawn(move || {
+            let _ = tx.send(zerocukru::store::find_account_files());
+            ctx.request_repaint();
+        });
+    rx
+}
+
+const ACCOUNT_FILTER: [(&str, &str); 2] = [("ZeroCukru account", "*.zca"), ("All files", "*.*")];
 
 impl Gui {
     pub fn new(ctx: egui::Context, args: Args) -> Self {
         let profile_exists = zerocukru::store::exists(&args.data);
         let auto_open = profile_exists && zerocukru::store::is_remembered(&args.data);
         let saved_name = zerocukru::store::saved_name(&args.data);
+        let finding = (!profile_exists).then(|| find_accounts(&ctx));
         Gui {
             backend: backend::spawn(ctx, args),
             screen: Screen::Locked,
@@ -137,6 +172,9 @@ impl Gui {
             preview_tex: None,
             fullscreen: false,
             asked_name: false,
+            found: Vec::new(),
+            finding,
+            picking: None,
         }
     }
 
@@ -146,6 +184,79 @@ impl Gui {
 
     fn note(&mut self, text: String, error: bool) {
         self.status = Some((text, error));
+    }
+
+    fn reset_to_sign_in(&mut self) {
+        self.screen = Screen::Locked;
+        self.login = Login::SignIn;
+        self.auto_open = false;
+        self.busy = false;
+        self.error = None;
+        self.forgot = false;
+        self.media = None;
+        self.dialog = None;
+        self.status = None;
+        self.video = None;
+        self.preview_tex = None;
+        self.fullscreen = false;
+        self.snapshot = Snapshot::default();
+    }
+
+    /// Opens the Windows Open/Save box on its own thread.
+    fn pick(&mut self, ctx: &egui::Context, what: Pick) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("zc-pick-file".into())
+            .spawn(move || {
+                let path = match what {
+                    Pick::Import => {
+                        zc_platform::dialog::open_file("Your account file", &ACCOUNT_FILTER)
+                    }
+                    Pick::Export => zc_platform::dialog::save_file(
+                        "Save your account",
+                        "ZeroCukru account.zca",
+                        &ACCOUNT_FILTER,
+                    ),
+                };
+                if let Some(p) = path {
+                    let _ = tx.send(p);
+                }
+                ctx.request_repaint();
+            });
+        self.picking = Some((what, rx));
+    }
+
+    fn poll_pickers(&mut self) {
+        if let Some(rx) = &self.finding
+            && let Ok(found) = rx.try_recv()
+        {
+            // An account somewhere on this PC: offer it instead of a new one.
+            if !found.is_empty() && !self.profile_exists && self.login == Login::Create {
+                self.login = Login::Import;
+                self.import_path = found[0].display().to_string();
+            }
+            self.found = found;
+            self.finding = None;
+        }
+        if let Some((what, rx)) = &self.picking {
+            match rx.try_recv() {
+                Ok(p) => {
+                    let p = p.display().to_string();
+                    match what {
+                        Pick::Import => self.import_path = p,
+                        Pick::Export => {
+                            if let Some(Dialog::ExportAccount { path, .. }) = &mut self.dialog {
+                                *path = p;
+                            }
+                        }
+                    }
+                    self.picking = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picking = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
     }
 
     fn poll_backend(&mut self) {
@@ -160,20 +271,17 @@ impl Gui {
                     self.passphrase.clear();
                     self.passphrase_repeat.clear();
                 }
+                ToUi::Deleted => {
+                    self.reset_to_sign_in();
+                    self.profile_exists = false;
+                    self.saved_name = None;
+                    self.login = Login::Create;
+                    self.found.clear();
+                    self.note("Your account was removed from this PC.".into(), false);
+                    self.error = Some("Your account was removed from this PC.".into());
+                }
                 ToUi::SignedOut => {
-                    self.screen = Screen::Locked;
-                    self.login = Login::SignIn;
-                    self.auto_open = false;
-                    self.busy = false;
-                    self.error = None;
-                    self.forgot = false;
-                    self.media = None;
-                    self.dialog = None;
-                    self.status = None;
-                    self.video = None;
-                    self.preview_tex = None;
-                    self.fullscreen = false;
-                    self.snapshot = Snapshot::default();
+                    self.reset_to_sign_in();
                 }
                 ToUi::Snapshot(s) => {
                     self.snapshot = *s;
@@ -274,7 +382,9 @@ impl Gui {
                                     });
                                 });
                             });
-                        ui.painter().extend(theme::tape_corners(card.response.rect));
+                        ui.painter()
+                            .extend(theme::ornament_corners(card.response.rect));
+                        ui.painter().extend(theme::fringe(card.response.rect, 14.0));
                         ui.add_space(16.0);
                     });
                 });
@@ -438,13 +548,49 @@ impl Gui {
                     )
                     .color(theme::MUTED),
                 );
+                if !self.found.is_empty() {
+                    Self::field_label(ui, "Found on this PC");
+                    for path in self.found.clone().iter().take(4) {
+                        let label = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let place = path
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let chosen = self.import_path == path.display().to_string();
+                        let text = format!("{label}\n{place}");
+                        if ui
+                            .add(
+                                egui::Button::selectable(
+                                    chosen,
+                                    theme::with_icon(icon::CONTACT, &text),
+                                )
+                                .min_size(Vec2::new(ui.available_width(), 0.0)),
+                            )
+                            .clicked()
+                        {
+                            self.import_path = path.display().to_string();
+                        }
+                    }
+                }
                 Self::field_label(ui, "Account file");
-                ui.add(
-                    TextEdit::singleline(&mut self.import_path)
-                        .hint_text("Drop the file on this window, or paste its path")
-                        .margin(Margin::symmetric(8, 6))
-                        .desired_width(f32::INFINITY),
-                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(theme::with_icon(icon::FOLDER, "Browse…"))
+                        .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.pick(&ctx, Pick::Import);
+                    }
+                    ui.add(
+                        TextEdit::singleline(&mut self.import_path)
+                            .hint_text("Drop the file on this window, or browse")
+                            .margin(Margin::symmetric(8, 6))
+                            .desired_width(f32::INFINITY),
+                    );
+                });
                 Self::field_label(ui, "Passphrase");
                 let r = Self::passphrase_field(ui, &mut self.passphrase, false);
                 submit |= enter(&r, ui);
@@ -669,6 +815,20 @@ impl Gui {
                                     });
                                     ui.close();
                                 }
+                                if ui
+                                    .button(
+                                        RichText::new(theme::with_icon(icon::DELETE, "Delete account…"))
+                                            .color(theme::ERROR),
+                                    )
+                                    .on_hover_text("Remove your account from this PC for good")
+                                    .clicked()
+                                {
+                                    self.dialog = Some(Dialog::DeleteAccount {
+                                        pass: String::new(),
+                                        sure: false,
+                                    });
+                                    ui.close();
+                                }
                                 ui.separator();
                                 if ui
                                     .button(theme::with_icon(icon::LOCK, "Sign out"))
@@ -708,11 +868,19 @@ impl Gui {
                         };
                         ui.label(RichText::new(text).small().color(color));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(theme::with_icon(icon::LOCK, "End-to-end encrypted"))
-                                    .small()
-                                    .color(Color32::from_gray(200)),
-                            );
+                            theme::badge(ui, "E2E", "LOCKED", theme::GOLD)
+                                .on_hover_text("End-to-end encrypted");
+                            theme::badge(ui, "P2P", "NO SERVERS", theme::ROSE)
+                                .on_hover_text("Peer to peer: no server sees your talk");
+                            theme::badge(ui, "0", "SUGAR", theme::PAPER);
+                            let members = self.snapshot.members.len();
+                            theme::counter(ui, members, 3).on_hover_text("Members in this group");
+                            ui.label(RichText::new("members").small().color(theme::MUTED));
+                            let room = ui.available_width() - 12.0;
+                            if room > 120.0 {
+                                ui.add_space(6.0);
+                                theme::marquee(ui, TICKER, room.min(520.0));
+                            }
                         });
                     });
                 });
@@ -885,6 +1053,13 @@ impl Gui {
         {
             media.set_voice_volume(v);
         }
+        let mut tape = media.vhs();
+        if theme::switch(ui, &mut tape, "Old tape tone")
+            .on_hover_text("A faint worn-VHS colour on the voices you hear. Only you hear it.")
+            .changed()
+        {
+            media.set_vhs(tape);
+        }
         ui.label(
             RichText::new("Use headphones: echo cancellation is not in yet.")
                 .small()
@@ -1009,23 +1184,88 @@ impl Gui {
                 bottom: 10,
             }))
             .show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let send = theme::primary(ui, true, theme::with_icon(icon::SEND, "Send"), 86.0)
-                        .clicked();
-                    let edit = ui.add(
-                        TextEdit::singleline(&mut self.input)
-                            .hint_text(format!("Message #{group}"))
-                            .margin(Margin::symmetric(14, 7))
-                            .desired_width(f32::INFINITY),
-                    );
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if (send || enter) && !self.input.trim().is_empty() {
-                        let text = std::mem::take(&mut self.input);
-                        self.backend.send(ToBackend::Say(text));
-                        edit.request_focus();
+                ui.horizontal(|ui| {
+                    if theme::toggle(ui, false, theme::ACCENT, &theme::icon_or(icon::ATTACH, "+"))
+                        .on_hover_text("Share a file (or drop files on the window)")
+                        .clicked()
+                    {
+                        self.pick_file_to_share();
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let send =
+                            theme::primary(ui, true, theme::with_icon(icon::SEND, "Send"), 86.0)
+                                .clicked();
+                        let edit = ui.add(
+                            TextEdit::singleline(&mut self.input)
+                                .hint_text(format!("Message #{group}"))
+                                .margin(Margin::symmetric(14, 7))
+                                .desired_width(f32::INFINITY),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (send || enter) && !self.input.trim().is_empty() {
+                            let text = std::mem::take(&mut self.input);
+                            self.backend.send(ToBackend::Say(text));
+                            edit.request_focus();
+                        }
+                    });
                 });
             });
+    }
+
+    /// The Windows "Open" box, on its own thread so the window keeps
+    /// drawing; the chosen file is shared in the current group.
+    fn pick_file_to_share(&self) {
+        let tx = self.backend.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("zc-open-file".into())
+            .spawn(move || {
+                let filters = [("All files", "*.*")];
+                if let Some(p) = zc_platform::dialog::open_file("Share a file", &filters) {
+                    let _ = tx.send(ToBackend::Command(format!("/file {}", p.display())));
+                }
+            });
+    }
+
+    /// Files dropped on the window are shared in the current group; while
+    /// they hover, the window says so.
+    fn file_drop(&mut self, ui: &egui::Ui) {
+        if self.snapshot.current.is_none() || self.tab == Tab::Admin {
+            return;
+        }
+        let (hovering, dropped) = ui.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for path in dropped {
+            self.command(format!("/file {}", path.display()));
+        }
+        if hovering {
+            let rect = ui.ctx().content_rect();
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("file-drop"),
+            ));
+            painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(8, 4, 8, 200));
+            painter.rect_stroke(
+                rect.shrink(18.0),
+                18,
+                Stroke::new(3.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "drop to share",
+                FontId::new(40.0, theme::serif_italic()),
+                theme::HEADING,
+            );
+        }
     }
 
     /// Uploads the newest frame of the watched screen, if it changed.
@@ -1174,7 +1414,7 @@ impl Gui {
                     let area = Vec2::new(ui.available_width(), ui.available_height() * 0.62);
                     Frame::new()
                         .fill(Color32::BLACK)
-                        .corner_radius(14)
+                        .corner_radius(theme::PIN_RADIUS)
                         .show(ui, |ui| {
                             self.draw_video(ui, area);
                         });
@@ -1495,18 +1735,79 @@ impl Gui {
 
     /// Draws a message; returns a command for a button in it, if clicked.
     fn message_body(ui: &mut egui::Ui, m: &MessageView) -> Option<String> {
-        if m.file.is_some() {
-            ui.label(
-                RichText::new(theme::with_icon(
-                    icon::DOCUMENT,
-                    &format!("Sent a file: {}", m.text),
-                ))
-                .color(theme::MUTED),
-            );
-        } else {
+        let Some(file) = &m.file else {
             ui.label(&m.text);
-        }
-        None
+            return None;
+        };
+        let mut cmd = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(theme::icon_or(icon::DOCUMENT, "[file]"))
+                    .size(26.0)
+                    .color(theme::GOLD),
+            );
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(RichText::new(&m.text).family(theme::semibold())).wrap());
+                let id = &file.id;
+                match &file.state {
+                    FileState::Available => {
+                        if theme::primary(
+                            ui,
+                            true,
+                            theme::with_icon(icon::DOWNLOAD, "Download"),
+                            130.0,
+                        )
+                        .clicked()
+                        {
+                            cmd = Some(format!("/download {id}"));
+                        }
+                    }
+                    FileState::Requested => {
+                        ui.label(
+                            RichText::new("Downloading… it comes while the sender is online.")
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                    }
+                    FileState::Ready if m.mine => {
+                        ui.label(RichText::new("Shared").small().color(theme::MUTED));
+                    }
+                    FileState::Ready => {
+                        if theme::primary(
+                            ui,
+                            true,
+                            theme::with_icon(icon::SAVE, "Save to Downloads"),
+                            170.0,
+                        )
+                        .clicked()
+                        {
+                            cmd = Some(format!("/save {id}"));
+                        }
+                    }
+                    FileState::Saved(path) => {
+                        if ui
+                            .button(theme::with_icon(icon::FOLDER, "Show in folder"))
+                            .on_hover_text(path.as_str())
+                            .clicked()
+                        {
+                            let _ = std::process::Command::new("explorer")
+                                .arg(format!("/select,{path}"))
+                                .spawn();
+                        }
+                    }
+                    FileState::Failed(e) => {
+                        ui.label(RichText::new(e.as_str()).small().color(theme::ERROR));
+                        if ui
+                            .button(theme::with_icon(icon::REFRESH, "Try again"))
+                            .clicked()
+                        {
+                            cmd = Some(format!("/download {id}"));
+                        }
+                    }
+                }
+            });
+        });
+        cmd
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -1535,12 +1836,14 @@ impl Gui {
         let mut close = false;
         let mut send: Option<ToBackend> = None;
         let mut chosen_quality = None;
+        let mut browse_export = false;
         let title = match dialog {
             Dialog::NewGroup { .. } => "new group",
             Dialog::Join { .. } => "join a group",
             Dialog::Ticket(_) => "invite approved",
             Dialog::Name { .. } => "your name",
             Dialog::ExportAccount { .. } => "move account to another pc",
+            Dialog::DeleteAccount { .. } => "delete account",
             Dialog::Share { .. } => "share screen",
         };
         // A one-time ticket must not vanish on a stray click.
@@ -1550,7 +1853,9 @@ impl Gui {
                 Frame::new()
                     .fill(theme::DIALOG)
                     .stroke(Stroke::new(1.0, theme::LINE))
-                    .corner_radius(20),
+                    .stroke(Stroke::new(1.0, theme::TRIM))
+                    .corner_radius(4)
+                    .shadow(theme::HARD_SHADOW),
             )
             .backdrop_color(Color32::from_rgba_unmultiplied(6, 3, 6, 200))
             .show(ctx, |ui| {
@@ -1805,7 +2110,15 @@ impl Gui {
                                 );
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("Save to").color(theme::MUTED));
-                                ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(theme::with_icon(icon::FOLDER, "Browse…"))
+                                        .clicked()
+                                    {
+                                        browse_export = true;
+                                    }
+                                    ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
+                                });
                                 ui.label(RichText::new("Your passphrase").color(theme::MUTED));
                                 let r = ui.add(
                                     TextEdit::singleline(pass)
@@ -1837,11 +2150,59 @@ impl Gui {
                                     }
                                 });
                             }
+                            Dialog::DeleteAccount { pass, sure } => {
+                                ui.label(
+                                    "Removes your account from this PC for good: your identity, \
+                                     groups, chat history and received files. Your groups keep \
+                                     the messages you already sent.",
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "There is no server and no backup. Unless you saved an \
+                                         account file with \"Move account to another PC\", it \
+                                         can't be brought back.",
+                                    )
+                                    .color(theme::ERROR),
+                                );
+                                ui.add_space(6.0);
+                                theme::switch(ui, sure, "I understand, delete it");
+                                ui.label(RichText::new("Your passphrase").color(theme::MUTED));
+                                let r = ui.add(
+                                    TextEdit::singleline(pass)
+                                        .password(true)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                let enter =
+                                    r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let ok = *sure && !pass.is_empty();
+                                    let button = egui::Button::new(
+                                        RichText::new(theme::with_icon(
+                                            icon::DELETE,
+                                            "Delete for good",
+                                        ))
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(theme::DANGER)
+                                    .corner_radius(theme::PILL);
+                                    if ui.add_enabled(ok, button).clicked() || (enter && ok) {
+                                        send = Some(ToBackend::DeleteAccount {
+                                            passphrase: std::mem::take(pass),
+                                        });
+                                        close = true;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            }
                         }
                     });
             });
         ctx.layer_painter(modal.response.layer_id)
-            .extend(theme::tape_corners(modal.response.rect));
+            .extend(theme::ornament_corners(modal.response.rect));
         if modal.should_close() && !sticky {
             close = true;
         }
@@ -1854,6 +2215,9 @@ impl Gui {
         if close {
             self.dialog = None;
         }
+        if browse_export {
+            self.pick(ctx, Pick::Export);
+        }
     }
 }
 
@@ -1862,7 +2226,8 @@ fn vote_card(ui: &mut egui::Ui, p: &ProposalView) -> Option<String> {
     let mut cmd = None;
     let card = Frame::new()
         .fill(theme::RAISED)
-        .corner_radius(16)
+        .stroke(Stroke::new(1.0, theme::TRIM))
+        .corner_radius(theme::PIN_RADIUS)
         .inner_margin(Margin {
             left: 18,
             right: 12,
@@ -1924,33 +2289,26 @@ fn vote_card(ui: &mut egui::Ui, p: &ProposalView) -> Option<String> {
                 }
             }
         });
-    // Pinned up: this waits for a decision.
-    ui.painter().extend(theme::push_pin(
+    // A coin on top: this waits for a decision.
+    ui.painter().extend(theme::coin(
         card.response.rect.center_top() + Vec2::new(0.0, 3.0),
+        6.0,
     ));
     cmd
 }
 
-/// Tape or a push pin on a picture pin, so the board looks put together by
-/// hand.
+/// Gold trim on a picture: corner pieces, or a coin on top.
 fn pin_it(p: &egui::Painter, rect: egui::Rect, art: board::Art) {
+    p.rect_stroke(
+        rect,
+        theme::PIN_RADIUS,
+        Stroke::new(1.0, theme::TRIM),
+        egui::StrokeKind::Inside,
+    );
     match art {
-        board::Art::Cover => {
-            p.add(theme::tape(
-                rect.center_top() + Vec2::new(0.0, 2.0),
-                72.0,
-                -0.05,
-            ));
-        }
-        board::Art::Can => {
-            p.add(theme::tape(
-                rect.right_top() + Vec2::new(-16.0, 8.0),
-                60.0,
-                0.6,
-            ));
-        }
+        board::Art::Cover | board::Art::Can => p.extend(theme::ornament_corners(rect)),
         board::Art::Pomegranate | board::Art::Poster => {
-            p.extend(theme::push_pin(rect.center_top() + Vec2::new(0.0, 12.0)));
+            p.extend(theme::coin(rect.center_top() + Vec2::new(0.0, 10.0), 6.5));
         }
     }
 }
@@ -1984,7 +2342,7 @@ fn group_row(ui: &mut egui::Ui, name: &str, members: usize, selected: bool) -> e
             (Color32::TRANSPARENT, theme::TEXT, theme::MUTED)
         };
         let p = ui.painter();
-        p.rect_filled(rect, 12.0, fill);
+        p.rect_filled(rect, theme::PIN_RADIUS, fill);
         let count = p.layout_no_wrap(
             theme::with_icon(icon::PEOPLE, &members.to_string()),
             FontId::proportional(12.0),
@@ -2077,7 +2435,10 @@ fn draw_fitted(ui: &mut egui::Ui, tex: &TextureHandle, area: Vec2) {
     let scale = (area.x / w as f32).min(area.y / h as f32);
     let size = Vec2::new(w as f32 * scale, h as f32 * scale);
     ui.vertical_centered(|ui| {
-        ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), size)).corner_radius(12));
+        ui.add(
+            egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
+                .corner_radius(theme::PIN_RADIUS),
+        );
     });
 }
 
@@ -2094,6 +2455,7 @@ fn default_export_path() -> String {
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_backend();
+        self.poll_pickers();
         if !self.fullscreen {
             let rect = ui.max_rect();
             theme::backdrop(ui.ctx(), ui.painter(), rect);
@@ -2117,6 +2479,7 @@ impl eframe::App for Gui {
                 self.composer(ui);
                 self.central(ui);
                 self.dialogs(&ctx);
+                self.file_drop(ui);
             }
         }
     }

@@ -13,12 +13,16 @@ use crate::opus::{Encoder, FRAME, Mode, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::{Error, Result};
 
-/// Default voice bitrate: fullband speech at 24 kbps (DESIGN §8).
-pub const VOICE_BITRATE: i32 = 24_000;
-/// Keep sending this many frames after speech stops (300 ms), so word
+/// Voice bitrate: fullband speech at 40 kbps, room for clear voices plus
+/// the redundancy that recovers lost packets (DESIGN §8).
+pub const VOICE_BITRATE: i32 = 40_000;
+/// Keep sending this many frames after speech stops (400 ms), so word
 /// endings are not cut off.
-const HANGOVER_FRAMES: u32 = 15;
-const VOICE_PROBABILITY: f32 = 0.6;
+const HANGOVER_FRAMES: u32 = 20;
+/// Frames from just before speech is detected (60 ms), sent first so the
+/// start of the first word is not cut off.
+const PRE_ROLL: usize = 3;
+const VOICE_PROBABILITY: f32 = 0.5;
 
 /// Switches the UI can flip while a call runs.
 #[derive(Default)]
@@ -234,6 +238,10 @@ fn encoder_loop(
     let mut pending: Vec<f32> = Vec::new();
     let mut seq: u32 = 0;
     let mut hangover = 0u32;
+    // The encoder runs on every frame, talking or not, so its state is
+    // warm when speech starts; only what we send is gated.
+    let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
+        std::collections::VecDeque::with_capacity(PRE_ROLL + 1);
     let half = nnnoiseless::FRAME_SIZE;
     let mut scratch_in = vec![0f32; half];
     let mut scratch_out = vec![0f32; half];
@@ -260,19 +268,36 @@ fn encoder_loop(
             let level = if muted { 0.0 } else { crate::rms(&frame) };
             settings.mic_level.store(level.to_bits(), Ordering::Relaxed);
             if muted {
+                recent.clear();
+                hangover = 0;
                 continue;
             }
-            if voice >= VOICE_PROBABILITY {
+            // Packets of 2 bytes or less are DTX silence; no need to send.
+            let pkt = match encoder.encode(&frame) {
+                Ok(p) if p.len() > 2 => Some(p),
+                _ => None,
+            };
+            let speaking = voice >= VOICE_PROBABILITY;
+            if speaking && hangover == 0 {
+                for (s, p) in recent.drain(..) {
+                    on_packet(s, p);
+                }
+            }
+            if speaking {
                 hangover = HANGOVER_FRAMES;
             } else if hangover > 0 {
                 hangover -= 1;
             } else {
+                if let Some(p) = pkt {
+                    if recent.len() == PRE_ROLL {
+                        recent.pop_front();
+                    }
+                    recent.push_back((seq, p));
+                }
                 continue;
             }
-            match encoder.encode(&frame) {
-                // Packets of 2 bytes or less are DTX silence; no need to send.
-                Ok(pkt) if pkt.len() > 2 => on_packet(seq, pkt),
-                _ => {}
+            if let Some(p) = pkt {
+                on_packet(seq, p);
             }
         }
     }

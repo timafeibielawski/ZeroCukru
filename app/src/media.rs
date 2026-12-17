@@ -94,6 +94,9 @@ pub struct MediaShared {
     video_gen: AtomicU64,
     muted: AtomicBool,
     deafened: AtomicBool,
+    vhs: AtomicBool,
+    /// Where the tape-effect choice is kept between runs.
+    prefs: Mutex<Option<std::path::PathBuf>>,
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -111,6 +114,8 @@ impl MediaShared {
             video_gen: AtomicU64::new(0),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            vhs: AtomicBool::new(true),
+            prefs: Mutex::new(None),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             repaint: Mutex::new(None),
@@ -151,12 +156,35 @@ impl MediaShared {
             .unwrap_or(0.0)
     }
 
+    /// Whether the microphone is off: muted, or deafened (which mutes too).
     pub fn muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
+        self.muted.load(Ordering::Relaxed) || self.deafened()
     }
 
     pub fn deafened(&self) -> bool {
         self.deafened.load(Ordering::Relaxed)
+    }
+
+    /// The faint worn-tape colour on voices we hear; on by default.
+    pub fn vhs(&self) -> bool {
+        self.vhs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_vhs(&self, v: bool) {
+        self.vhs.store(v, Ordering::Relaxed);
+        self.with_mixer(|m| m.vhs = v);
+        if let Some(path) = &*self.prefs.lock().unwrap() {
+            let _ = std::fs::write(path, if v { "vhs=on\n" } else { "vhs=off\n" });
+        }
+    }
+
+    /// Reads the saved audio choices from `dir` and saves changes there.
+    pub fn load_prefs(&self, dir: &std::path::Path) {
+        let path = dir.join("audio.prefs");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            self.vhs.store(!text.contains("vhs=off"), Ordering::Relaxed);
+        }
+        *self.prefs.lock().unwrap() = Some(path);
     }
 
     pub fn voice_volume(&self) -> f32 {
@@ -167,16 +195,27 @@ impl MediaShared {
         f32::from_bits(self.radio_volume.load(Ordering::Relaxed))
     }
 
+    /// Unmuting while deafened undeafens too, as in other voice apps.
     pub fn set_muted(&self, v: bool) {
         self.muted.store(v, Ordering::Relaxed);
-        if let Some(a) = &*self.audio.lock().unwrap() {
-            a.muted.store(v, Ordering::Relaxed);
+        if !v && self.deafened() {
+            self.set_deafened(false);
         }
+        self.apply_mic();
     }
 
+    /// Deafening also mutes the microphone; undeafening gives back whatever
+    /// mute was set before.
     pub fn set_deafened(&self, v: bool) {
         self.deafened.store(v, Ordering::Relaxed);
         self.with_mixer(|m| m.deafened = v);
+        self.apply_mic();
+    }
+
+    fn apply_mic(&self) {
+        if let Some(a) = &*self.audio.lock().unwrap() {
+            a.muted.store(self.muted(), Ordering::Relaxed);
+        }
     }
 
     pub fn set_voice_volume(&self, v: f32) {
@@ -223,6 +262,7 @@ impl MediaShared {
         {
             let mut m = audio.mixer.lock().unwrap();
             m.deafened = self.deafened();
+            m.vhs = self.vhs();
             m.voice_volume = self.voice_volume();
             m.radio_volume = self.radio_volume();
         }
