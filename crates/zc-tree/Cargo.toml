@@ -1,0 +1,6 @@
+[package]
+name = "zc-tree"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

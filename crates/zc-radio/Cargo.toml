@@ -1,0 +1,6 @@
+[package]
+name = "zc-radio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

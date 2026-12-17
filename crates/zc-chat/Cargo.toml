@@ -1,0 +1,6 @@
+[package]
+name = "zc-chat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

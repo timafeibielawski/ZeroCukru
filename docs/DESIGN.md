@@ -1,0 +1,339 @@
+# ZeroCukru — Design
+
+A lightweight, fully peer-to-peer chat, voice, streaming and file-sharing app for
+groups of friends, written in Rust. No central server: every client is a peer.
+
+Status: design approved, workspace scaffolded. Open questions are listed at the end.
+
+---
+
+## 1. Goals
+
+| Goal | Target |
+|---|---|
+| Lightweight | Native Rust binary, low idle CPU/RAM, no bundled browser engine |
+| Strong channel security | End-to-end encrypted groups with forward secrecy and post-compromise security |
+| Streaming | Screen/game share up to 1080p60 to friends |
+| Voice | Best perceived quality at the lowest practical bitrate |
+| Files | Verified, resumable file sharing between peers |
+| Radio | Shared music queue from links, heard in sync by the channel |
+| Platforms | Windows and Linux from day one (macOS later via the same platform layer) |
+| Group size | Up to ~25 members per group |
+
+Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
+
+---
+
+## 2. Architecture
+
+```
+app (egui UI, Aero-style theme)
+ ├─ zc-chat    channel logs, sync, retention, history sharing
+ ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
+ ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
+ ├─ zc-video   capture → HW encode → simulcast → packetize → decode
+ ├─ zc-radio   shared queue, DJ host, Opus music stream
+ ├─ zc-files   encrypted vault + iroh-blobs transfers
+ ├─ zc-style   profile/app style language + Rhai scripting sandbox
+ ├─ zc-tree    forwarding tree for streams (video + radio)
+ ├─ zc-core    identity, MLS groups, proposals & votes, invites
+ ├─ zc-net     iroh endpoint, gossip, datagrams, peer allowlist
+ └─ zc-platform  OS-specific backends (capture, encode, keystore, sandbox, export)
+```
+
+### Planned dependencies (added per milestone)
+
+| Area | Crate |
+|---|---|
+| P2P transport, NAT traversal, relays | `iroh` |
+| Gossip | `iroh-gossip` |
+| File transfer | `iroh-blobs` (BLAKE3-verified, resumable) |
+| Group E2E encryption | `openmls` (RFC 9420) |
+| Audio I/O | `cpal` |
+| Voice/music codec | Opus 1.5+ (`opus` bindings) |
+| Noise suppression | `nnnoiseless` |
+| Echo cancellation | `webrtc-audio-processing` |
+| UI | `egui` / `eframe` with a custom renderer theme |
+| Scripting | `rhai` |
+| Key storage | `keyring` (DPAPI / Secret Service) |
+
+---
+
+## 3. Networking
+
+- Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
+- All links are QUIC with TLS 1.3, authenticated by peer key.
+- **Only peers whose keys you have accepted can connect** (allowlist). Strangers
+  cannot open a connection at all.
+- Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
+  carrier-grade NAT) need a **relay**; relays only see ciphertext, and users can
+  self-host one.
+- **Relay-only privacy mode** hides your IP from friends at the cost of latency.
+- Size and rate limits on every message type; all network parsers are fuzzed
+  (`cargo-fuzz`).
+
+---
+
+## 4. Identity
+
+- One identity = one Ed25519 key pair = **one device**.
+- Keys are stored with DPAPI (Windows) or Secret Service (Linux).
+- **Backup:** passphrase-encrypted export file. Losing the device without a
+  backup loses the account; the group must vote the new identity in. The app
+  pushes users to make a backup on first run.
+
+---
+
+## 5. Groups, channels and security
+
+### 5.1 Encryption
+- Each group (a set of channels) is an **MLS group** (`openmls`).
+- Forward secrecy and post-compromise security: removing a member rotates keys.
+- Voice, video and radio frames are encrypted per frame with keys exported from
+  the MLS epoch (SFrame-style), so forwarders never see plaintext.
+
+### 5.2 Message history
+- **Default:** a member can read only messages sent while they were a member.
+  This is enforced cryptographically by MLS.
+- **"Keep history for everyone"** is a per-channel setting, changed by group vote.
+  It covers only messages sent while the setting is on, so nobody's earlier
+  messages are exposed retroactively. A banner shows while it is on.
+- When on, an online member re-encrypts the shared history to each new member.
+
+### 5.3 Offline delivery
+- Every member stores the channel's encrypted log, including MLS commits.
+- When a member reconnects, any online member sends what they missed; it is
+  applied in order.
+- Retention: last 90 days by default (configurable). Files are kept by the
+  sender and by peers who opened them.
+
+### 5.4 Governance: voting
+- Actions that need a vote: **invite, kick, create/delete channel, change group
+  rules** (including the history setting).
+- A member publishes a **signed proposal**; members publish **signed votes**,
+  spread via gossip like chat messages. Every peer verifies the tally itself.
+- Passes with a **majority of all active members**; expires after 72 hours.
+- **Inactive members** (not seen for 30 days) stop counting toward the majority
+  until they return, so idle members cannot block the group.
+- **Instant self-protection:** anyone can mute/block a person for themselves
+  immediately; the vote only decides group-wide removal.
+- **Commit ordering without a server:** after a vote passes, the online member
+  with the **lowest key ID** issues the MLS commit. If two commits collide in the
+  same epoch, every peer keeps the one with the **lower hash** and the losing
+  change is re-issued. The rule is deterministic, so peers converge without
+  coordination.
+
+---
+
+## 6. Text chat
+
+- Each channel is a signed, append-only log synced over `iroh-gossip`.
+- Full mesh at ≤ 25 members; no special tuning needed.
+- **No automatic link previews** (fetching a URL would leak the reader's IP).
+
+---
+
+## 7. Mail (1-on-1 messages)
+
+1-on-1 messaging works and looks like a classic mail client.
+
+- Folders: **Inbox, Sent, Outbox, Drafts**. Message list (subject, sender, date)
+  with a preview pane.
+- Messages have a subject, rich text, attachments (from the vault), reply,
+  forward and threaded conversations.
+- **Delivery:** a message waits in the **Outbox** until the recipient is online,
+  then moves to **Sent ✔**.
+- **Optional relay via mutual friends:** they hold a sealed blob encrypted to the
+  recipient's key and see only "a blob for key X".
+- Encryption: each conversation is a two-member MLS group (same code as channels).
+
+---
+
+## 8. Voice
+
+- Opus 1.5+ (internally 48 kHz). The tuning knob is **bitrate**, not sample rate.
+- Fullband speech at **20–28 kbps** by default; adaptive range **12–32 kbps**
+  based on measured loss. Opus 1.5 neural enhancement (NoLACE) keeps 9–12 kbps
+  usable on bad links.
+- **DRED + in-band FEC** recover lost packets without retransmission.
+- **DTX**: near-zero traffic while silent.
+- Pipeline: `cpal` capture → `nnnoiseless` → WebRTC AEC → Opus → unreliable QUIC
+  datagrams → jitter buffer (≈ 40–60 ms end-to-end).
+- Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
+  since only a few people talk at once.
+
+---
+
+## 9. Screen sharing (up to 1080p60)
+
+- Capture: Windows Graphics Capture; PipeWire + xdg-desktop-portal (Wayland) or
+  XShm (X11) on Linux.
+- Encode on the GPU: NVENC / AMF / QSV on Windows, VAAPI / NVENC on Linux.
+  **AV1** where supported (~3–5 Mbps at 1080p60), else **H.264** (~6–8 Mbps).
+  Software fallback (x264 / SVT-AV1) after a first-run encoder self-test.
+- **Simulcast:** 1080p60 and 720p30 layers sent together.
+
+### 9.1 Forwarding tree (`zc-tree`)
+
+```
+            Streamer (uploads 2–3 copies)
+           /         |          \
+        Viewer A   Viewer B   Viewer C      ← each also forwards
+        /    \       |
+     V-D    V-E     V-F
+```
+
+- Fan-out 2–3 per node; the streamer's upload stays constant as viewers grow.
+- Peers advertise measured upload and whether they are direct or relayed.
+  Strong, direct peers sit near the top; weak or relayed peers are leaves.
+- Forwarders pass encrypted frames without decoding (≈ 5–20 ms per hop).
+- Frames are AEAD-encrypted and the stream is signed by the streamer, so
+  forwarders cannot read, inject or alter frames.
+- Each viewer has a **backup parent**; on parent loss it reattaches within about
+  a second and requests a keyframe. Parents that drop or delay packets get
+  replaced.
+- Forwarders send only the 720p30 layer to children that cannot keep up, without
+  re-encoding.
+- Build order: direct to each viewer (≤ 3) → tree → simulcast.
+
+---
+
+## 10. Radio
+
+- Each voice channel has a shared **queue** (synced like chat). Anyone can paste
+  a link.
+- One peer is the **DJ host** (whoever started the radio). Only the host fetches
+  audio, via `yt-dlp` for supported sites, or direct audio links / vault files.
+- The host re-encodes to **Opus music mode, stereo, 96 kbps** and sends it over
+  the forwarding tree.
+- Playback is synchronized to the host's clock. Music is a separate track with
+  its own per-listener volume.
+- If the host leaves, the next peer in the queue takes over at the current track.
+- Safety: link site allowlist; `yt-dlp` signature verified before running; runs
+  inside the sandbox (§12.2).
+- Note: downloading from YouTube breaks its terms of service.
+
+---
+
+## 11. File sharing and the vault
+
+- Transfers via `iroh-blobs`: BLAKE3-verified, resumable, multi-source.
+- **Vault:** received files are stored encrypted at rest, named by hash with no
+  extension, so they cannot be executed by double-click.
+- **Export (Save as)** is the only way out of the vault:
+  - Windows: Mark-of-the-Web + Defender scan via `IAttachmentExecute`.
+  - Linux: written without the execute bit; optional ClamAV scan if installed.
+  - Warning on executable types (`.exe .bat .ps1 .lnk .msi .scr`, shell scripts…).
+- File name sanitizing: right-to-left override characters, double extensions,
+  path traversal.
+- Images have metadata (EXIF, incl. GPS) stripped before sending.
+
+---
+
+## 12. Security model summary
+
+### 12.1 Threats and mitigations
+
+| Threat | Mitigation |
+|---|---|
+| Eavesdropping | QUIC/TLS per link + MLS end-to-end + per-frame media encryption |
+| Strangers connecting / spam | Peer key allowlist, rate and size limits |
+| Malicious files | Vault (non-executable, encrypted), MOTW + AV scan on export |
+| Decoder exploits (C codecs, images) | Decoders run in a sandboxed low-privilege process |
+| Malicious profile scripts | Rhai sandbox with op/memory/size limits (§13) |
+| IP leaks | No link previews, no remote fetches in styles, relay-only mode |
+| Tampered updates | Signed updates only |
+| Rogue forwarder | AEAD + signatures; backup parents |
+| Rogue member | Instant local mute/block; kick by vote |
+
+### 12.2 Sandbox
+
+- Windows: AppContainer, no file or network access.
+- Linux: Landlock + seccomp + namespaces.
+- Sandboxed: image/audio/video decoders, `yt-dlp`. A crash only restarts the
+  sandboxed process.
+
+---
+
+## 13. Customization (`zc-style`)
+
+The same engine styles **profile cards** and **skins the whole app**.
+
+### 13.1 Style language (CSS-like subset)
+
+```css
+card {
+  background: gradient(#1a3a6b, #4fa3e0);
+  border: 2px glow #8fd3ff;
+  font: "Pixel" 14;
+  avatar-shape: rounded;
+}
+name { color: #fff; shadow: 0 1 4 #000a; }
+```
+
+- Property allowlist: colors, gradients, borders, glow, bundled fonts, vault
+  images, simple animations.
+- No `url()`, no network fetches of any kind.
+
+### 13.2 Scripting (Rhai)
+
+```rust
+// shows "Good morning!" before noon
+on_render(|card| {
+    if time().hour < 12 { card.status = "Good morning!"; }
+});
+```
+
+- No file, network or system access; can only modify its own card.
+- Limits: operations per frame, memory, 64 KB script size. On a limit hit the
+  script is stopped and the card falls back to its static style.
+- Built-in examples and a live editor.
+
+---
+
+## 14. UI
+
+- Original design **inspired by** the Windows Vista / Aero era. No Microsoft
+  bitmaps, icons or sounds.
+- Translucent glass frame with real blur (DWM on Windows, KWin on KDE); frosted
+  gradient fallback elsewhere (e.g. GNOME).
+- Glossy gradient buttons with hover highlight, crisp 1px borders, icon+label
+  toolbar, status bar, classic menus, tree view for channels.
+- Font: **Selawik** (open source, Segoe UI-metric compatible).
+- Built with `egui` and a custom theme renderer driven by `zc-style`.
+
+---
+
+## 15. Platform layer (`zc-platform`)
+
+Traits with Windows and Linux backends:
+
+| Trait | Windows | Linux |
+|---|---|---|
+| Screen capture | Windows Graphics Capture | PipeWire portal / XShm |
+| Video encode | NVENC / AMF / QSV | VAAPI / NVENC |
+| Key store | DPAPI | Secret Service |
+| Sandbox | AppContainer | Landlock + seccomp |
+| File export | MOTW + Defender | no exec bit + ClamAV |
+| Window effects | DWM blur | KWin blur / fallback |
+
+Packaging: MSI / portable exe on Windows; Flatpak and AppImage on Linux.
+CI builds and tests both platforms on every change.
+
+---
+
+## 16. Milestones
+
+1. Identity, invites, E2E text chat, file vault
+2. Voice
+3. File sharing with Save-as scanning
+4. Screen share (direct → tree → simulcast)
+5. Radio
+6. Sandboxed decoders and `yt-dlp`
+
+---
+
+## 17. Open questions
+
+1. Adding a friend: invite link, QR code, short code, or all three?
+2. Notifications: tray balloons, sounds, do-not-disturb rules.

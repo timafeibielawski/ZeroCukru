@@ -1,0 +1,6 @@
+[package]
+name = "zc-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

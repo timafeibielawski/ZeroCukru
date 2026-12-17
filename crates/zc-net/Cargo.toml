@@ -1,0 +1,6 @@
+[package]
+name = "zc-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

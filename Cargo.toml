@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "app",
+    "crates/zc-core",
+    "crates/zc-net",
+    "crates/zc-chat",
+    "crates/zc-mail",
+    "crates/zc-voice",
+    "crates/zc-video",
+    "crates/zc-tree",
+    "crates/zc-radio",
+    "crates/zc-files",
+    "crates/zc-style",
+    "crates/zc-platform",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,6 @@
+[package]
+name = "zerocukru"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

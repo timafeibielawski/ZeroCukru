@@ -1,0 +1,6 @@
+[package]
+name = "zc-style"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
