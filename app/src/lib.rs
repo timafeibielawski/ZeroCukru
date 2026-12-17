@@ -41,13 +41,13 @@ pub fn parse_args(usage: &str) -> AppResult<Args> {
             "--data" => args.data = it.next().ok_or("--data needs a folder")?.into(),
             "--local" => args.local = true,
             "--restore" => {
-                args.restore = Some(it.next().ok_or("--restore needs a backup file")?.into())
+                args.restore = Some(it.next().ok_or("--restore needs an account file")?.into())
             }
             "--help" | "-h" => {
                 println!(
-                    "{usage} [--data <folder>] [--restore <backup file>] [--local]\n\n  \
+                    "{usage} [--data <folder>] [--restore <account file>] [--local]\n\n  \
                      --data     profile folder (default: {})\n  \
-                     --restore  create this profile from an identity backup\n  \
+                     --restore  set up this PC with an exported account\n  \
                      --local    no relays: direct connections on this network only",
                     default_data_dir().display()
                 );

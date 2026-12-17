@@ -348,8 +348,10 @@ Known gaps, scheduled for later milestones:
   rule (§5.4) and fork resolution are not wired in yet, so two members adding
   people at the same moment could split the group.
 - Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
-- The passphrase is asked on every start; OS keystore unlock comes with
-  `zc-platform`.
+- Windows remembers the account per user with DPAPI, so the passphrase is
+  only asked once per PC; Linux still asks on every start (no keystore yet).
+  To move an account, Export account bundles the sealed identity and state
+  into one file that the passphrase opens on the other PC.
 - The default network preset uses n0's public relays and publishes the
   peer's current address to n0's DNS lookup service. Relay-only privacy mode
   and self-hosted relays come later.
@@ -366,7 +368,9 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
   24 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
   activity detection gate the mic; jitter buffer with FEC recovery and
   concealment; full mesh over unreliable QUIC datagrams.
-- **Screen sharing** (`zc-video`): Windows Graphics Capture (xcap), OpenH264
+- **Screen sharing** (`zc-video`): a chosen screen or a single window (its
+  own Windows Graphics Capture session, so covering windows stay private;
+  other systems poll the window), OpenH264
   in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
   QUIC stream, sent directly to each viewer. A viewer that falls behind skips
   to the next keyframe; viewers ask for one after a loss.

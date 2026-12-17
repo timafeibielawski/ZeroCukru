@@ -8693,6 +8693,9 @@ dependencies = [
 [[package]]
 name = "zc-platform"
 version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "zc-radio"
@@ -8722,6 +8725,7 @@ dependencies = [
  "openh264",
  "thiserror 2.0.21",
  "tracing",
+ "windows",
  "xcap",
 ]
 
@@ -8779,6 +8783,7 @@ dependencies = [
  "zc-core",
  "zc-files",
  "zc-net",
+ "zc-platform",
  "zc-radio",
  "zc-video",
  "zc-voice",

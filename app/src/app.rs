@@ -17,13 +17,12 @@ use zc_core::governance::{self, Action, Outcome, Proposal, Vote};
 use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
 use zc_files::{FileId, Vault};
 use zc_net::{Config, Event, Node};
-use zc_video::Quality;
+use zc_video::{Quality, Source};
 
 use crate::AppResult;
 use crate::media::{Internal, Media, MediaShared};
 use crate::store::{self, Unlocked};
 
-const STATE_FILE: &str = "state.zc";
 const INVITE_VALID_SECS: u64 = 7 * 24 * 3600;
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Messages per sync response, to stay well under the network message limit.
@@ -358,7 +357,7 @@ impl App {
             identity,
             storage_key: key,
         } = unlocked;
-        let (mls, groups, names, my_name) = match std::fs::read(dir.join(STATE_FILE)) {
+        let (mls, groups, names, my_name) = match std::fs::read(dir.join(store::STATE_FILE)) {
             Ok(sealed) => {
                 let plain = crypto::open(&key, b"zc-app-state", &sealed)?;
                 let saved = match postcard::from_bytes::<Saved>(&plain) {
@@ -609,12 +608,7 @@ impl App {
         let bytes = postcard::to_allocvec(&saved);
         self.groups = saved.groups;
         let sealed = crypto::seal(&self.key, b"zc-app-state", &zeroize::Zeroizing::new(bytes?))?;
-        store::write_atomic(&self.dir.join(STATE_FILE), &sealed)?;
-        Ok(())
-    }
-
-    pub fn export_backup(&self, path: &Path, passphrase: &str) -> AppResult<()> {
-        store::write_atomic(path, &self.identity.export_backup(passphrase)?)?;
+        store::write_atomic(&self.dir.join(store::STATE_FILE), &sealed)?;
         Ok(())
     }
 
@@ -1448,6 +1442,14 @@ impl App {
                     vec![format!("Download failed: {e}")]
                 }
             },
+            Internal::ShareEnded { id, reason } => {
+                if self.media.share_id() != Some(id) {
+                    return Ok(vec![]);
+                }
+                let mut out = vec![format!("Sharing stopped: {reason}.")];
+                out.extend(self.share_off().into_iter().skip(1));
+                out
+            }
             Internal::FileSent { name, to, result } => match result {
                 Ok(()) => vec![format!("Sent \"{name}\" to {}.", self.name_of(&to))],
                 Err(e) => vec![format!(
@@ -1516,12 +1518,30 @@ impl App {
         vec!["Left voice.".into()]
     }
 
+    /// `/share [720|1080|1080p60] [screen <id> | window <id>]`; the main
+    /// screen when no source is given.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
-        let q = quality_from(arg);
+        let mut q = Quality::HD_30;
+        let mut source = Source::MainScreen;
+        let usage = "usage: /share [720|1080|1080p60] [screen <id> | window <id>]";
+        let mut words = arg.split_whitespace();
+        while let Some(w) = words.next() {
+            let mut id = || {
+                words
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or(usage)
+            };
+            match w {
+                "screen" => source = Source::Screen(id()?),
+                "window" => source = Source::Window(id()?),
+                other => q = quality_from(other),
+            }
+        }
         self.media
-            .start_share(g, q)
-            .map_err(|e| format!("can't share the screen: {e}"))?;
+            .start_share(g, source, q)
+            .map_err(|e| format!("can't share: {e}"))?;
         let me = self.peer_id();
         self.screens.entry(g).or_default().insert(me, q.label());
         self.send_signal(
@@ -1531,8 +1551,12 @@ impl App {
             },
             None,
         )?;
+        let what = match source {
+            Source::Window(_) => "a window",
+            _ => "your screen",
+        };
         Ok(vec![format!(
-            "Sharing your screen at {}. Members can click Watch.",
+            "Sharing {what} at {}. Members can click Watch.",
             q.label()
         )])
     }
@@ -1952,9 +1976,10 @@ Commands:
   /download <id>      fetch a shared file; /save <id> writes it to Downloads
   /name <name>        set the name others see
   /voice [off]        join (or leave) voice in the current group
-  /share [720|1080|1080p60], /unshare   share your screen
+  /share [720|1080|1080p60] [screen <id> | window <id>], /unshare
+                      share your screen or one window
   /watch <member id>, /unwatch          watch a member's screen
   /radio <link>       queue a song; /skip, /radiostop
-  /backup <path>      write a passphrase-protected identity backup
+  /export <path>      save your account to open on another PC (terminal client)
   /whoami             show your peer id
   /quit               exit";

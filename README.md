@@ -13,7 +13,9 @@ terminal client (`zerocukru-cli`):
 - End-to-end encrypted group chat, invites approved by vote, offline catch-up.
 - Voice: Opus at 24 kbit/s with noise suppression. **Use headphones**: there
   is no echo cancellation yet.
-- Screen sharing at 720p30, 1080p30 or 1080p60.
+- Screen sharing at 720p30, 1080p30 or 1080p60: a whole screen, or one
+  window or app (windows covering it stay private), with a preview of your
+  own stream while ZeroCukru has focus.
 - Radio: paste a song link; everyone in voice hears it.
 - File sharing: drop a file on the window; others click Download, then Save.
 
@@ -24,7 +26,9 @@ Known gaps are listed in [docs/DESIGN.md §16](docs/DESIGN.md#16-milestones).
 1. Both install `ZeroCukru-<version>-x64.msi` (from a release, or build it as
    below). It is unsigned, so Windows SmartScreen warns: click **More info →
    Run anyway**. Allow the firewall prompt on first start.
-2. Both open ZeroCukru, choose a passphrase and a name.
+2. Both open ZeroCukru, choose a passphrase and a name. Each PC remembers its
+   account; to use yours on another PC, click **Export account** and open the
+   file there with your passphrase.
 3. You: **New group**, then **Invite**, then **Copy**. Send your friend the
    ticket over any chat; it works once and expires in 7 days.
 4. Your friend: **Join with ticket**, paste, **Join**.

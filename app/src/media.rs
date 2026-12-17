@@ -68,6 +68,8 @@ pub enum Internal {
         to: PeerId,
         result: Result<(), String>,
     },
+    /// Screen sharing stopped by itself (say, the window was closed).
+    ShareEnded { id: u64, reason: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,6 +97,8 @@ pub struct MediaShared {
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Our own outgoing stream, while sharing.
+    preview: Mutex<Option<Arc<zc_video::Preview>>>,
 }
 
 impl MediaShared {
@@ -110,6 +114,7 @@ impl MediaShared {
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             repaint: Mutex::new(None),
+            preview: Mutex::new(None),
         })
     }
 
@@ -190,6 +195,12 @@ impl MediaShared {
         }
     }
 
+    /// What we are sharing, as we see it; ask it for frames only while it
+    /// is on screen.
+    pub fn preview(&self) -> Option<Arc<zc_video::Preview>> {
+        self.preview.lock().unwrap().clone()
+    }
+
     /// The newest decoded frame of the screen we watch, with a counter that
     /// changes on every new frame.
     pub fn video(&self) -> Option<(u64, Arc<zc_video::Image>)> {
@@ -253,6 +264,7 @@ impl Drop for Viewer {
 }
 
 struct Outgoing {
+    id: u64,
     group: GroupId,
     quality: Quality,
     share: zc_video::Share,
@@ -286,6 +298,7 @@ pub struct Media {
     watch: Option<Watching>,
     radio: Option<RadioPlayer>,
     radio_seq: Arc<AtomicU32>,
+    shares: u64,
     expected: Arc<Mutex<HashMap<FileId, Expected>>>,
 }
 
@@ -309,6 +322,7 @@ impl Media {
             watch: None,
             radio: None,
             radio_seq: Arc::new(AtomicU32::new(0)),
+            shares: 0,
             expected: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -415,14 +429,27 @@ impl Media {
             .map(|s| (s.group, s.quality, s.viewers.lock().unwrap().len()))
     }
 
-    pub fn start_share(&mut self, g: GroupId, quality: Quality) -> AppResult<()> {
+    /// Which share is running, to match [`Internal::ShareEnded`].
+    pub fn share_id(&self) -> Option<u64> {
+        self.share.as_ref().map(|s| s.id)
+    }
+
+    pub fn start_share(
+        &mut self,
+        g: GroupId,
+        source: zc_video::Source,
+        quality: Quality,
+    ) -> AppResult<()> {
         self.stop_share();
+        self.shares += 1;
+        let id = self.shares;
+        let internal = self.internal.clone();
         let viewers: Arc<Mutex<HashMap<PeerId, Viewer>>> = Arc::default();
         let v = viewers.clone();
         let tag = gtag(g);
         let mut seq: u32 = 0;
         let mut last_key = Instant::now() - KEYFRAME_INTERVAL;
-        let share = zc_video::Share::start(quality, move |f| {
+        let on_frame = move |f: zc_video::EncodedFrame| {
             seq = seq.wrapping_add(1);
             let mut b = Vec::with_capacity(FRAME_HEADER + f.data.len());
             b.extend_from_slice(&tag);
@@ -451,8 +478,14 @@ impl Media {
                 return true;
             }
             false
-        })?;
+        };
+        let on_end = move |reason| {
+            let _ = internal.send(Internal::ShareEnded { id, reason });
+        };
+        let share = zc_video::Share::start(source, quality, on_frame, on_end)?;
+        *self.shared.preview.lock().unwrap() = Some(share.preview());
         self.share = Some(Outgoing {
+            id,
             group: g,
             quality,
             share,
@@ -463,6 +496,7 @@ impl Media {
 
     pub fn stop_share(&mut self) {
         self.share = None;
+        *self.shared.preview.lock().unwrap() = None;
     }
 
     pub fn add_viewer(&mut self, g: GroupId, peer: PeerId) {

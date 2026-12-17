@@ -29,19 +29,12 @@ fn unlock(args: &Args) -> AppResult<store::Unlocked> {
         }
         return store::unlock(&args.data, &passphrase("Passphrase: ")?);
     }
-    let identity = match &args.restore {
-        Some(file) => {
-            Identity::import_backup(&passphrase("Backup passphrase: ")?, &std::fs::read(file)?)?
-        }
-        None => {
-            println!("Creating a new identity in {}", args.data.display());
-            Identity::generate()?
-        }
-    };
-    let unlocked = store::create(&args.data, &new_passphrase()?, identity)?;
-    println!(
-        "Tip: make a backup with /backup <file>. Without it, losing this PC loses the account."
-    );
+    if let Some(file) = &args.restore {
+        return store::import_account(&args.data, file, &passphrase("Passphrase: ")?);
+    }
+    println!("Creating a new account in {}", args.data.display());
+    let unlocked = store::create(&args.data, &new_passphrase()?, Identity::generate()?)?;
+    println!("Tip: /export <file> saves your account to open on another PC.");
     Ok(unlocked)
 }
 
@@ -82,11 +75,11 @@ async fn run() -> AppResult<()> {
                 if trimmed == "/quit" {
                     break;
                 }
-                let result = match trimmed.strip_prefix("/backup") {
+                let result = match trimmed.strip_prefix("/export") {
                     Some(path) if !path.trim().is_empty() => {
-                        new_passphrase()
-                            .and_then(|p| app.export_backup(path.trim().as_ref(), &p))
-                            .map(|_| vec!["Backup written. Keep it somewhere safe.".to_string()])
+                        passphrase("Passphrase: ")
+                            .and_then(|p| store::export_account(&args.data, &p, path.trim().as_ref()))
+                            .map(|_| vec!["Account saved. Open it on the other PC with your passphrase.".to_string()])
                     }
                     _ => app.command(trimmed).await,
                 };

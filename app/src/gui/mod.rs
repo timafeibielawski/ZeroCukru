@@ -34,11 +34,14 @@ enum Dialog {
     Name {
         name: String,
     },
-    Backup {
+    ExportAccount {
         path: String,
         pass: String,
-        repeat: String,
-        error: Option<String>,
+    },
+    Share {
+        sources: Vec<zc_video::SourceInfo>,
+        pick: Option<usize>,
+        quality: usize,
     },
 }
 
@@ -54,6 +57,11 @@ pub struct Gui {
     backend: Handle,
     screen: Screen,
     profile_exists: bool,
+    /// Opening an account this PC remembers: no passphrase box.
+    auto_open: bool,
+    /// First start: setting up with an account from another PC.
+    importing: bool,
+    import_path: String,
     passphrase: String,
     passphrase_repeat: String,
     busy: bool,
@@ -67,6 +75,8 @@ pub struct Gui {
     quality: usize,
     dialog: Option<Dialog>,
     video: Option<(u64, TextureHandle)>,
+    /// Our own stream, as the preview shows it.
+    preview_tex: Option<(u64, TextureHandle)>,
     fullscreen: bool,
     asked_name: bool,
 }
@@ -74,13 +84,17 @@ pub struct Gui {
 impl Gui {
     pub fn new(ctx: egui::Context, args: Args) -> Self {
         let profile_exists = zerocukru::store::exists(&args.data);
+        let auto_open = profile_exists && zerocukru::store::is_remembered(&args.data);
         Gui {
             backend: backend::spawn(ctx, args),
             screen: Screen::Locked,
             profile_exists,
+            auto_open,
+            importing: false,
+            import_path: String::new(),
             passphrase: String::new(),
             passphrase_repeat: String::new(),
-            busy: false,
+            busy: auto_open,
             error: None,
             snapshot: Snapshot::default(),
             media: None,
@@ -91,6 +105,7 @@ impl Gui {
             quality: 0,
             dialog: None,
             video: None,
+            preview_tex: None,
             fullscreen: false,
             asked_name: false,
         }
@@ -134,6 +149,7 @@ impl Gui {
                 ToUi::Notice(_) => {}
                 ToUi::Error(e) => {
                     self.busy = false;
+                    self.auto_open = false;
                     match self.screen {
                         Screen::Locked => self.error = Some(e),
                         Screen::Main => self.note(e, true),
@@ -147,6 +163,18 @@ impl Gui {
     // ---- unlock screen ----------------------------------------------------
 
     fn locked_ui(&mut self, ui: &mut egui::Ui) {
+        // An account file dropped on the first-start screen fills the path.
+        if !self.profile_exists
+            && let Some(path) = ui.input(|i| {
+                i.raw
+                    .dropped_files
+                    .first()
+                    .map(|f| f.path().display().to_string())
+            })
+        {
+            self.importing = true;
+            self.import_path = path;
+        }
         egui::CentralPanel::default_margins().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.2);
@@ -163,77 +191,114 @@ impl Gui {
                                 .color(theme::MUTED),
                         );
                         ui.add_space(16.0);
-                        let creating = !self.profile_exists;
-                        ui.label(if creating {
-                            "Choose a passphrase to protect your new identity:"
-                        } else {
-                            "Enter your passphrase:"
-                        });
-                        let first = ui.add(
-                            TextEdit::singleline(&mut self.passphrase)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if !self.busy && self.passphrase.is_empty() && !first.has_focus() {
-                            first.request_focus();
-                        }
-                        let mut submit =
-                            first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if creating {
-                            ui.label("Repeat it:");
-                            let second = ui.add(
-                                TextEdit::singleline(&mut self.passphrase_repeat)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            submit = second.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        }
-                        ui.add_space(8.0);
-                        let label = if creating {
-                            "Create identity"
-                        } else {
-                            "Unlock"
-                        };
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new(label))
-                            .clicked()
-                            || (submit && !self.busy)
-                        {
-                            if creating && self.passphrase != self.passphrase_repeat {
-                                self.error = Some("The passphrases don't match.".into());
-                            } else {
-                                self.error = None;
-                                self.busy = true;
-                                self.backend.send(ToBackend::Open {
-                                    passphrase: self.passphrase.clone(),
-                                });
-                            }
-                        }
-                        if self.busy {
-                            ui.add_space(6.0);
+                        if self.auto_open {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Starting…");
+                                ui.label("Opening your account…");
                             });
+                            return;
                         }
-                        if let Some(e) = &self.error {
-                            ui.add_space(6.0);
-                            ui.colored_label(theme::ERROR, e);
-                        }
-                        if creating {
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(
-                                    "There is no account server: if you forget this passphrase \
-                                     and have no backup, the identity is gone.",
-                                )
-                                .small()
-                                .color(theme::MUTED),
-                            );
-                        }
+                        self.account_form(ui);
                     });
             });
         });
+    }
+
+    fn account_form(&mut self, ui: &mut egui::Ui) {
+        let first_start = !self.profile_exists;
+        if first_start {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.importing, false, "New account");
+                ui.selectable_value(&mut self.importing, true, "Account from another PC");
+            });
+            ui.add_space(8.0);
+        }
+        let creating = first_start && !self.importing;
+        let mut submit = false;
+        if self.importing && first_start {
+            ui.label("Account file:");
+            ui.add(
+                TextEdit::singleline(&mut self.import_path)
+                    .hint_text("Drop the file here, or paste its path")
+                    .desired_width(f32::INFINITY),
+            );
+        }
+        ui.label(if creating {
+            "Choose a passphrase for your account:"
+        } else {
+            "Passphrase:"
+        });
+        let first = ui.add(
+            TextEdit::singleline(&mut self.passphrase)
+                .password(true)
+                .desired_width(f32::INFINITY),
+        );
+        if !self.busy && self.passphrase.is_empty() && !first.has_focus() && !self.importing {
+            first.request_focus();
+        }
+        submit |= first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if creating {
+            ui.label("Repeat it:");
+            let second = ui.add(
+                TextEdit::singleline(&mut self.passphrase_repeat)
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            );
+            submit = second.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        }
+        ui.add_space(8.0);
+        let label = match (first_start, self.importing) {
+            (false, _) => "Open",
+            (true, false) => "Create account",
+            (true, true) => "Open account",
+        };
+        if (ui
+            .add_enabled(!self.busy, egui::Button::new(label))
+            .clicked()
+            || submit)
+            && !self.busy
+        {
+            self.error = None;
+            if creating && self.passphrase != self.passphrase_repeat {
+                self.error = Some("The passphrases don't match.".into());
+            } else if first_start && self.importing && self.import_path.trim().is_empty() {
+                self.error = Some("Choose the account file first.".into());
+            } else {
+                self.busy = true;
+                let passphrase = self.passphrase.clone();
+                self.backend.send(if first_start && self.importing {
+                    ToBackend::Import {
+                        path: self.import_path.clone(),
+                        passphrase,
+                    }
+                } else {
+                    ToBackend::Open { passphrase }
+                });
+            }
+        }
+        if self.busy {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Opening…");
+            });
+        }
+        if let Some(e) = &self.error {
+            ui.add_space(6.0);
+            ui.colored_label(theme::ERROR, e);
+        }
+        if first_start {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(
+                    "This PC remembers your account. To use it on another PC, use Export \
+                     account and open the file there with this passphrase. Nobody can reset \
+                     a forgotten passphrase.",
+                )
+                .small()
+                .color(theme::MUTED),
+            );
+        }
     }
 
     // ---- main screen ------------------------------------------------------
@@ -275,32 +340,20 @@ impl Gui {
                                 }
                             }
                             None => {
-                                egui::ComboBox::from_id_salt("quality")
-                                    .width(110.0)
-                                    .selected_text(QUALITIES[self.quality].1)
-                                    .show_ui(ui, |ui| {
-                                        for (i, (_, label)) in QUALITIES.iter().enumerate() {
-                                            ui.selectable_value(&mut self.quality, i, *label);
-                                        }
-                                    });
                                 if ui
                                     .add_enabled(in_group, egui::Button::new("Share screen"))
+                                    .on_hover_text("A whole screen, or one window or app")
                                     .clicked()
                                 {
-                                    self.command(format!("/share {}", QUALITIES[self.quality].0));
+                                    self.dialog = Some(share_dialog(self.quality));
                                 }
                             }
                         }
                         ui.separator();
-                        if ui.button("Backup identity").clicked() {
-                            self.dialog = Some(Dialog::Backup {
-                                path: zerocukru::default_data_dir()
-                                    .with_file_name("ZeroCukru-backup.zcb")
-                                    .display()
-                                    .to_string(),
+                        if ui.button("Export account").clicked() {
+                            self.dialog = Some(Dialog::ExportAccount {
+                                path: default_export_path(),
                                 pass: String::new(),
-                                repeat: String::new(),
-                                error: None,
                             });
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -347,10 +400,12 @@ impl Gui {
         ui.painter().circle_filled(rect.center(), 4.5, color);
     }
 
-    fn left_panel(&mut self, ui: &mut egui::Ui) {
+    /// Returns where the panel ended up (the layout test checks it).
+    fn left_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         egui::Panel::left("groups")
             .resizable(true)
             .default_size(210.0)
+            .size_range(170.0..=360.0)
             .frame(Frame::new().inner_margin(Margin::same(8)))
             .show(ui, |ui| {
                 theme::with_gradient(ui, theme::SIDEBAR_TOP, theme::SIDEBAR_BOTTOM, |ui| {
@@ -378,7 +433,9 @@ impl Gui {
                     }
                     ui.allocate_space(ui.available_size());
                 });
-            });
+            })
+            .response
+            .rect
     }
 
     fn voice_section(&mut self, ui: &mut egui::Ui) {
@@ -471,10 +528,12 @@ impl Gui {
         );
     }
 
-    fn right_panel(&mut self, ui: &mut egui::Ui) {
+    /// Returns where the panel ended up (the layout test checks it).
+    fn right_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         egui::Panel::right("info")
             .resizable(true)
             .default_size(250.0)
+            .size_range(200.0..=420.0)
             .frame(Frame::new().inner_margin(Margin::same(8)))
             .show(ui, |ui| {
                 theme::with_gradient(ui, theme::SIDEBAR_TOP, theme::SIDEBAR_BOTTOM, |ui| {
@@ -499,7 +558,9 @@ impl Gui {
                     });
                     ui.allocate_space(ui.available_size());
                 });
-            });
+            })
+            .response
+            .rect
     }
 
     fn members_section(&mut self, ui: &mut egui::Ui) {
@@ -507,7 +568,7 @@ impl Gui {
         let watching = self.snapshot.watching.as_ref().map(|w| w.1.clone());
         let mut cmd = None;
         for m in &self.snapshot.members {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let name = if m.me {
                     format!("{} (you)", m.name)
                 } else {
@@ -550,7 +611,6 @@ impl Gui {
             Frame::group(ui.style())
                 .fill(Color32::WHITE)
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
                     ui.label(format!("{} wants to {}", p.author, p.action));
                     ui.label(RichText::new(&p.status).small().color(theme::MUTED));
                     ui.horizontal(|ui| {
@@ -615,14 +675,17 @@ impl Gui {
                 ui.label(RichText::new("Off. Paste a song link to start it.").color(theme::MUTED));
             }
         }
-        ui.horizontal(|ui| {
+        // Button first, right to left, so the field takes exactly the width
+        // left over; sizing it by hand made the panel grow every frame.
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let add = ui.button("Add").clicked();
             let edit = ui.add(
                 TextEdit::singleline(&mut self.radio_link)
                     .hint_text("Song link")
-                    .desired_width(ui.available_width() - 50.0),
+                    .desired_width(f32::INFINITY),
             );
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (ui.button("Add").clicked() || enter) && !self.radio_link.trim().is_empty() {
+            if (add || enter) && !self.radio_link.trim().is_empty() {
                 let link = std::mem::take(&mut self.radio_link);
                 self.command(format!("/radio {}", link.trim()));
             }
@@ -648,20 +711,17 @@ impl Gui {
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let send_width = 70.0;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let send = ui
+                        .add_sized([70.0, 24.0], egui::Button::new("Send"))
+                        .clicked();
                     let edit = ui.add(
                         TextEdit::singleline(&mut self.input)
                             .hint_text("Message — or drop a file onto the window to share it")
-                            .desired_width(ui.available_width() - send_width - 8.0),
+                            .desired_width(f32::INFINITY),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if (ui
-                        .add_sized([send_width, 24.0], egui::Button::new("Send"))
-                        .clicked()
-                        || enter)
-                        && !self.input.trim().is_empty()
-                    {
+                    if (send || enter) && !self.input.trim().is_empty() {
                         let text = std::mem::take(&mut self.input);
                         self.backend.send(ToBackend::Say(text));
                         edit.request_focus();
@@ -673,43 +733,50 @@ impl Gui {
     /// Uploads the newest frame of the watched screen, if it changed.
     fn video_texture(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
         let (gen_id, img) = self.media.as_ref()?.video()?;
-        if self.video.as_ref().map(|v| v.0) != Some(gen_id) {
-            let image =
-                egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
-            match &mut self.video {
-                Some((g, tex)) => {
-                    tex.set(image, TextureOptions::LINEAR);
-                    *g = gen_id;
-                }
-                None => {
-                    let tex = ctx.load_texture("screen", image, TextureOptions::LINEAR);
-                    self.video = Some((gen_id, tex));
-                }
-            }
-        }
-        self.video.as_ref().map(|v| v.1.clone())
+        Some(upload(ctx, &mut self.video, "screen", gen_id, &img))
     }
 
     fn draw_video(&mut self, ui: &mut egui::Ui, area: Vec2) {
         let ctx = ui.ctx().clone();
         match self.video_texture(&ctx) {
-            Some(tex) => {
-                let [w, h] = tex.resolution();
-                let scale = (area.x / w as f32).min(area.y / h as f32);
-                let size = Vec2::new(w as f32 * scale, h as f32 * scale);
-                ui.vertical_centered(|ui| {
-                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                        tex.id(),
-                        size,
-                    )));
-                });
-            }
+            Some(tex) => draw_fitted(ui, &tex, area),
             None => {
                 ui.allocate_ui(area, |ui| {
                     ui.centered_and_justified(|ui| {
                         ui.label("Waiting for the first frame…");
                     });
                 });
+            }
+        }
+    }
+
+    /// Our own stream. Frames are made only while the app has focus.
+    fn draw_preview(&mut self, ui: &mut egui::Ui, area: Vec2) {
+        let Some(preview) = self.media.as_ref().and_then(|m| m.preview()) else {
+            return;
+        };
+        let focused = ui.input(|i| i.focused);
+        preview.set_wanted(focused);
+        if !focused {
+            ui.label(
+                RichText::new("Preview paused while ZeroCukru is in the background.")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        match preview.latest() {
+            Some((gen_id, img)) => {
+                let tex = upload(ui.ctx(), &mut self.preview_tex, "preview", gen_id, &img);
+                draw_fitted(ui, &tex, area);
+            }
+            None => {
+                ui.label(
+                    RichText::new("Starting preview…")
+                        .small()
+                        .color(theme::MUTED),
+                );
             }
         }
     }
@@ -725,6 +792,20 @@ impl Gui {
                 if self.snapshot.groups.is_empty() {
                     self.welcome(ui);
                     return;
+                }
+                let watching = self.snapshot.watching.is_some();
+                if let Some((q, viewers)) = self.snapshot.sharing.clone() {
+                    ui.label(
+                        RichText::new(format!("Your stream ({q}, {viewers} watching)"))
+                            .strong()
+                            .color(theme::HEADING),
+                    );
+                    let share = if watching { 0.25 } else { 0.4 };
+                    let area = Vec2::new(ui.available_width(), ui.available_height() * share);
+                    self.draw_preview(ui, area);
+                    ui.separator();
+                } else {
+                    self.preview_tex = None;
                 }
                 if let Some((name, _)) = self.snapshot.watching.clone() {
                     ui.horizontal(|ui| {
@@ -889,12 +970,14 @@ impl Gui {
         };
         let mut close = false;
         let mut send: Option<ToBackend> = None;
+        let mut chosen_quality = None;
         let title = match dialog {
             Dialog::NewGroup { .. } => "New group",
             Dialog::Join { .. } => "Join a group",
             Dialog::Ticket(_) => "Invite approved",
             Dialog::Name { .. } => "Your name",
-            Dialog::Backup { .. } => "Back up your identity",
+            Dialog::ExportAccount { .. } => "Export account",
+            Dialog::Share { .. } => "Share screen",
         };
         egui::Window::new(title)
             .collapsible(false)
@@ -986,42 +1069,119 @@ impl Gui {
                             }
                         });
                     }
-                    Dialog::Backup {
-                        path,
-                        pass,
-                        repeat,
-                        error,
+                    Dialog::Share {
+                        sources,
+                        pick,
+                        quality,
                     } => {
+                        ui.label("Choose what to share:");
+                        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            if sources.is_empty() {
+                                ui.label(
+                                    RichText::new("Nothing to share was found.")
+                                        .color(theme::MUTED),
+                                );
+                            }
+                            let mut heading = None;
+                            for (i, src) in sources.iter().enumerate() {
+                                let window = matches!(src.source, zc_video::Source::Window(_));
+                                if heading != Some(window) {
+                                    heading = Some(window);
+                                    ui.add_space(4.0);
+                                    let h = if window {
+                                        "Windows and apps"
+                                    } else {
+                                        "Screens"
+                                    };
+                                    ui.label(RichText::new(h).strong().color(theme::HEADING));
+                                }
+                                let text = format!(
+                                    "{}  -  {}  ({}x{})",
+                                    shorten(&src.title, 48),
+                                    shorten(&src.detail, 24),
+                                    src.width,
+                                    src.height
+                                );
+                                if ui.selectable_label(*pick == Some(i), text).clicked() {
+                                    *pick = Some(i);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Quality:");
+                            egui::ComboBox::from_id_salt("share-quality")
+                                .selected_text(QUALITIES[*quality].1)
+                                .show_ui(ui, |ui| {
+                                    for (i, (_, label)) in QUALITIES.iter().enumerate() {
+                                        ui.selectable_value(quality, i, *label);
+                                    }
+                                });
+                        });
+                        ui.label(
+                            RichText::new(
+                                "A window is shared on its own: whatever covers it stays \
+                                 private. Minimized windows can't be shared.",
+                            )
+                            .small()
+                            .color(theme::MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            let picked = pick.and_then(|i| sources.get(i));
+                            if ui
+                                .add_enabled(picked.is_some(), egui::Button::new("Share"))
+                                .clicked()
+                                && let Some(src) = picked
+                            {
+                                let q = QUALITIES[*quality].0;
+                                let line = match src.source {
+                                    zc_video::Source::Screen(id) => {
+                                        format!("/share {q} screen {id}")
+                                    }
+                                    zc_video::Source::Window(id) => {
+                                        format!("/share {q} window {id}")
+                                    }
+                                    zc_video::Source::MainScreen => format!("/share {q}"),
+                                };
+                                send = Some(ToBackend::Command(line));
+                                chosen_quality = Some(*quality);
+                                close = true;
+                            }
+                            if ui.button("Refresh").clicked() {
+                                *sources = zc_video::sources();
+                                *pick = default_pick(sources);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    Dialog::ExportAccount { path, pass } => {
+                        ui.label(
+                            "Saves your account (identity, groups and names) as one encrypted \
+                             file. On the other PC choose \"Account from another PC\" and enter \
+                             your passphrase. Use the account on one PC at a time.",
+                        );
+                        ui.add_space(4.0);
                         ui.label("Save to:");
                         ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
-                        ui.label("Backup passphrase (8+ characters):");
-                        ui.add(
+                        ui.label("Your passphrase:");
+                        let r = ui.add(
                             TextEdit::singleline(pass)
                                 .password(true)
                                 .desired_width(f32::INFINITY),
                         );
-                        ui.label("Repeat it:");
-                        ui.add(
-                            TextEdit::singleline(repeat)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if let Some(e) = error {
-                            ui.colored_label(theme::ERROR, e.as_str());
-                        }
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         ui.horizontal(|ui| {
-                            if ui.button("Save backup").clicked() {
-                                if pass.chars().count() < 8 {
-                                    *error = Some("Use at least 8 characters.".into());
-                                } else if pass != repeat {
-                                    *error = Some("The passphrases don't match.".into());
-                                } else {
-                                    send = Some(ToBackend::Backup {
-                                        path: path.clone(),
-                                        passphrase: pass.clone(),
-                                    });
-                                    close = true;
-                                }
+                            let ok = !pass.is_empty() && !path.trim().is_empty();
+                            if ui.add_enabled(ok, egui::Button::new("Export")).clicked()
+                                || (enter && ok)
+                            {
+                                send = Some(ToBackend::ExportAccount {
+                                    path: path.trim().to_string(),
+                                    passphrase: std::mem::take(pass),
+                                });
+                                close = true;
                             }
                             if ui.button("Cancel").clicked() {
                                 close = true;
@@ -1032,6 +1192,9 @@ impl Gui {
             });
         if let Some(msg) = send {
             self.backend.send(msg);
+        }
+        if let Some(q) = chosen_quality {
+            self.quality = q;
         }
         if close {
             self.dialog = None;
@@ -1057,6 +1220,84 @@ impl Gui {
             self.command(format!("/file {}", path.display()));
         }
     }
+}
+
+fn share_dialog(quality: usize) -> Dialog {
+    let sources = zc_video::sources();
+    let pick = default_pick(&sources);
+    Dialog::Share {
+        sources,
+        pick,
+        quality,
+    }
+}
+
+/// The main screen, else the first thing listed.
+fn default_pick(sources: &[zc_video::SourceInfo]) -> Option<usize> {
+    sources
+        .iter()
+        .position(|s| s.title.ends_with("(main)"))
+        .or((!sources.is_empty()).then_some(0))
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Puts a frame into a texture, re-uploading only when it changed.
+fn upload(
+    ctx: &egui::Context,
+    slot: &mut Option<(u64, TextureHandle)>,
+    name: &str,
+    gen_id: u64,
+    img: &zc_video::Image,
+) -> TextureHandle {
+    if let Some((g, tex)) = slot
+        && *g == gen_id
+    {
+        return tex.clone();
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+    match slot {
+        Some((g, tex)) => {
+            tex.set(image, TextureOptions::LINEAR);
+            *g = gen_id;
+            tex.clone()
+        }
+        None => {
+            let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+            *slot = Some((gen_id, tex.clone()));
+            tex
+        }
+    }
+}
+
+/// Draws a texture as large as fits in `area`, keeping its shape, centred.
+fn draw_fitted(ui: &mut egui::Ui, tex: &TextureHandle, area: Vec2) {
+    let [w, h] = tex.resolution();
+    let scale = (area.x / w as f32).min(area.y / h as f32);
+    let size = Vec2::new(w as f32 * scale, h as f32 * scale);
+    ui.vertical_centered(|ui| {
+        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+            tex.id(),
+            size,
+        )));
+    });
+}
+
+/// Documents\ZeroCukru account.zca, or next to the profile without a home.
+fn default_export_path() -> String {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let dir = match home {
+        Some(h) => std::path::PathBuf::from(h).join("Documents"),
+        None => zerocukru::default_data_dir(),
+    };
+    dir.join("ZeroCukru account.zca").display().to_string()
 }
 
 /// Opens the file manager with the saved file selected.
@@ -1089,12 +1330,117 @@ impl eframe::App for Gui {
                 self.handle_dropped_files(&ctx);
                 self.toolbar(ui);
                 self.status_bar(ui);
-                self.left_panel(ui);
-                self.right_panel(ui);
+                let _ = self.left_panel(ui);
+                let _ = self.right_panel(ui);
                 self.composer(ui);
                 self.central(ui);
                 self.dialogs(&ctx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerocukru::app::{GroupView, MemberView, ProposalView, RadioView};
+
+    /// Draws one frame of the main screen; returns the side panels' rects.
+    fn frame(ctx: &egui::Context, gui: &mut Gui) -> (egui::Rect, egui::Rect) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut out = ctx.run_ui(input, |ui| {
+            gui.toolbar(ui);
+            gui.status_bar(ui);
+            let left = gui.left_panel(ui);
+            let right = gui.right_panel(ui);
+            gui.composer(ui);
+            gui.central(ui);
+            rects = (left, right);
+        });
+        // No GPU here: drop the font atlas uploads.
+        out.textures_delta.clear();
+        rects
+    }
+
+    fn member(name: &str, me: bool) -> MemberView {
+        MemberView {
+            id: format!("{name}-id"),
+            key: [0; 32],
+            name: name.into(),
+            me,
+            in_voice: true,
+            sharing: (!me).then(|| "1080p 60 fps".to_string()),
+        }
+    }
+
+    /// A widget a little wider than its panel used to widen the panel on
+    /// every frame until it filled the window.
+    #[test]
+    fn side_panels_keep_their_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.radio_link = "https://example.com/a/rather/long/link/to/some/song.mp3".into();
+        gui.snapshot = Snapshot {
+            me: "tim".into(),
+            groups: vec![GroupView {
+                name: "cool kids".into(),
+                members: 2,
+            }],
+            current: Some(0),
+            members: vec![
+                member("tim", true),
+                member("a friend with a long name", false),
+            ],
+            proposals: vec![ProposalView {
+                number: 1,
+                author: "tim".into(),
+                action: "invite someone new".into(),
+                status: "1 yes / 0 no, needs 2".into(),
+            }],
+            in_call: true,
+            radio: Some(RadioView {
+                dj: "tim".into(),
+                dj_is_me: true,
+                now: Some("some song".into()),
+                loading: false,
+                queue: vec!["next song".into()],
+            }),
+            ..Default::default()
+        };
+        let _ = frame(&ctx, &mut gui);
+        let (left0, right0) = frame(&ctx, &mut gui);
+        let mut last = (left0, right0);
+        for _ in 0..30 {
+            last = frame(&ctx, &mut gui);
+        }
+        let (left, right) = last;
+        assert!(
+            (right.width() - right0.width()).abs() < 0.5,
+            "{right0:?} -> {right:?}"
+        );
+        assert!(
+            (left.width() - left0.width()).abs() < 0.5,
+            "{left0:?} -> {left:?}"
+        );
+        assert!(
+            right.width() < 300.0,
+            "right panel grew to {}",
+            right.width()
+        );
     }
 }
