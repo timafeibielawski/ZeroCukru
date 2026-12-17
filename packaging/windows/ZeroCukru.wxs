@@ -21,6 +21,9 @@
 
     <Property Id="ARPCOMMENTS" Value="Peer-to-peer encrypted chat for friends." />
 
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+
     <!-- Per-user installs can't write to Program Files, so install under
          %LOCALAPPDATA%\Programs like other per-user apps. Files in the user
          profile need a registry key path and explicit folder removal. -->
@@ -50,7 +53,7 @@
     </ComponentGroup>
 
     <Component Id="StartMenuShortcut" Directory="MenuFolder">
-      <Shortcut Id="AppShortcut" Name="ZeroCukru" Target="[#ZeroCukruExe]"
+      <Shortcut Id="AppShortcut" Name="ZeroCukru" Target="[#ZeroCukruExe]" Icon="AppIcon.ico"
                 WorkingDirectory="INSTALLFOLDER" Description="Peer-to-peer encrypted chat" />
       <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\ZeroCukru" Name="StartMenuShortcut"

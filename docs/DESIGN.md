@@ -28,7 +28,7 @@ Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
 ## 2. Architecture
 
 ```
-app (egui UI, dark Metro-style theme)
+app (egui UI, dark mood-board theme)
  ├─ zc-chat    channel logs, sync, retention, history sharing
  ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
@@ -294,15 +294,25 @@ on_render(|card| {
 
 ## 14. UI
 
-- Original dark design **inspired by** Metro: flat near-black surfaces, square
-  corners, light lowercase section headings, Metro-coloured squares for people
-  and a safety-yellow accent. No Microsoft bitmaps or sounds are shipped.
-- Industrial touches: a brushed-metal toolbar and status bar with rivets, and
-  yellow/black hazard stripes under the toolbar, on dialogs, on "stop" buttons
-  (stop sharing, leave voice), on open votes and on the LIVE tag.
-- Fonts: Segoe UI (regular, light, semibold) and the Segoe icon font, read from
-  the system at start. Elsewhere egui's own fonts are used and icons are
-  dropped; **Selawik** remains the open fallback to bundle later.
+- A dark **mood board**, laid out like a Pinterest board: black lace behind
+  everything, and the groups, voice, chat and members on rounded "pins" with
+  soft shadows. Paper tape and push pins hold some of them; dialogs are taped
+  on too. Colours: black, ivory, pomegranate red and berry, with gold details.
+- Magazine type: Georgia (italic for headings), a Times masthead for
+  "ZEROCUKRU" with the katakana ゼロシュガー ("zero sugar") under it.
+  Buttons and text boxes are pills; avatars are round, cut out like stickers.
+- With no groups yet, the window is a masonry board: two pins start or join a
+  group, the others are pictures. All artwork is original and drawn in code
+  (a magazine cover with cat-eye glasses and red lips, a pomegranate, a
+  katakana poster, the soda can); no images, characters or brand marks from
+  elsewhere are used. The sign-in screen pins the same pictures around the
+  card when the window is wide enough.
+- The icon is a zero-sugar pomegranate soda can, drawn by
+  `app/assets/make_icon.py` (plain Python) into the `.ico` for the installer,
+  a `.res` linked into the exe and raw pixels for the window icon.
+- Fonts are read from the system at start: Segoe UI and its icon font,
+  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Elsewhere egui's own
+  fonts are used, and icons and katakana are dropped.
 - Built with `egui` and a custom theme renderer driven by `zc-style`.
 
 ---

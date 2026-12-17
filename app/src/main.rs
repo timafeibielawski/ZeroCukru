@@ -21,7 +21,12 @@ fn main() -> eframe::Result {
             .with_title("ZeroCukru")
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([640.0, 420.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon-128.rgba").to_vec(),
+                width: 128,
+                height: 128,
+            }),
         ..Default::default()
     };
     eframe::run_native(

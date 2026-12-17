@@ -88,8 +88,9 @@ $msi = Join-Path $outDir "ZeroCukru-$version-x64.msi"
 Write-Host "Packaging $msi ..."
 $wxs = Join-Path $PSScriptRoot 'ZeroCukru.wxs'
 $license = Join-Path $root 'LICENSE'
+$icon = Join-Path $root 'app\assets\icon.ico'
 Invoke-Native 'wix build' {
-    & $wix build $wxs -arch x64 -d "Version=$version" -d "ExePath=$exe" -d "CliExePath=$cliExe" -d "LicensePath=$license" -o $msi
+    & $wix build $wxs -arch x64 -d "Version=$version" -d "ExePath=$exe" -d "CliExePath=$cliExe" -d "LicensePath=$license" -d "IconPath=$icon" -o $msi
 }
 
 if ($signed) {
