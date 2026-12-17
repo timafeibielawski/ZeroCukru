@@ -208,7 +208,10 @@ pub struct Snapshot {
     pub current: Option<usize>,
     pub messages: Vec<MessageView>,
     pub members: Vec<MemberView>,
+    /// Open votes.
     pub proposals: Vec<ProposalView>,
+    /// Decided votes, newest first.
+    pub vote_history: Vec<ProposalView>,
     /// We are in voice in the current group.
     pub in_call: bool,
     /// We are in voice in another group (its name).
@@ -262,13 +265,30 @@ pub struct MessageView {
     pub file: Option<FileView>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoteResult {
+    #[default]
+    Open,
+    Passed,
+    Rejected,
+    Expired,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ProposalView {
-    /// 1-based, as used by `/vote <n>`.
+    /// 1-based, as used by `/vote <n>`; 0 once decided.
     pub number: usize,
     pub author: String,
     pub action: String,
     pub status: String,
+    pub yes: usize,
+    pub no: usize,
+    /// Yes votes it needs to pass.
+    pub needed: usize,
+    pub result: VoteResult,
+    /// How we voted; whoever proposed counts as a yes.
+    pub my_vote: Option<bool>,
+    pub created_unix: u64,
 }
 
 /// Output lines that are chat messages (the window shows those from the
@@ -337,6 +357,9 @@ fn quality_from(arg: &str) -> Quality {
         _ => Quality::HD_30,
     }
 }
+
+/// Decided votes kept in a snapshot.
+const VOTE_HISTORY: usize = 100;
 
 fn describe(action: &Action) -> String {
     match action {
@@ -540,18 +563,17 @@ impl App {
             .open_proposals(g)
             .iter()
             .enumerate()
-            .map(|(i, p)| ProposalView {
-                number: i + 1,
-                author: self.name_of(&p.author),
-                action: describe(&p.body.action),
-                status: match governance::tally(p, &st.votes, &active, now()) {
-                    Outcome::Pending { yes, no, needed } => {
-                        format!("{yes} yes / {no} no, needs {needed}")
-                    }
-                    o => format!("{o:?}"),
-                },
-            })
+            .map(|(i, p)| self.proposal_view(g, p, i + 1, &active))
             .collect();
+        let mut history: Vec<ProposalView> = st
+            .proposals
+            .iter()
+            .filter(|p| st.decided.contains(&p.body.id))
+            .map(|p| self.proposal_view(g, p, 0, &active))
+            .collect();
+        history.sort_by_key(|v| std::cmp::Reverse(v.created_unix));
+        history.truncate(VOTE_HISTORY);
+        snap.vote_history = history;
         snap.radio = match &self.radio_host {
             Some(h) if h.group == g => Some(RadioView {
                 dj: self.name_of(&me),
@@ -914,6 +936,71 @@ impl App {
             out.push("Invite proposed. It needs a majority vote; the ticket appears here once it passes.".into());
         }
         Ok(out)
+    }
+
+    fn proposal_view(
+        &self,
+        g: GroupId,
+        p: &Proposal,
+        number: usize,
+        active: &BTreeSet<PeerId>,
+    ) -> ProposalView {
+        let st = &self.groups[&g];
+        // Every ballot cast counts here, not only those of members active
+        // now: the history shows how the vote went. Someone who voted both
+        // ways has no ballot, as in the tally.
+        let mut ballots: BTreeMap<PeerId, Option<bool>> = BTreeMap::new();
+        for v in st.votes.iter().filter(|v| v.body.proposal == p.body.id) {
+            let b = ballots.entry(v.author).or_insert(Some(v.body.approve));
+            if *b != Some(v.body.approve) {
+                *b = None;
+            }
+        }
+        ballots.insert(p.author, Some(true));
+        let mut yes = ballots.values().filter(|b| **b == Some(true)).count();
+        let mut no = ballots.values().filter(|b| **b == Some(false)).count();
+        let my_vote = ballots.get(&self.peer_id()).copied().flatten();
+        let mut needed = active.len() / 2 + 1;
+        let decided = st.decided.contains(&p.body.id);
+        let outcome = governance::tally(p, &st.votes, active, now());
+        let result = match outcome {
+            Outcome::Pending {
+                yes: y,
+                no: n,
+                needed: k,
+            } if !decided => {
+                (yes, no, needed) = (y, n, k);
+                VoteResult::Open
+            }
+            // An invite passed if its ticket was approved; the members
+            // active now may differ from those who decided it.
+            _ if matches!(p.body.action, Action::Invite { token } if st.approved_tokens.contains(&token)) => {
+                VoteResult::Passed
+            }
+            Outcome::Passed => VoteResult::Passed,
+            Outcome::Rejected => VoteResult::Rejected,
+            Outcome::Expired => VoteResult::Expired,
+            Outcome::Pending { .. } if yes > no => VoteResult::Passed,
+            Outcome::Pending { .. } => VoteResult::Rejected,
+        };
+        let status = match result {
+            VoteResult::Open => format!("{yes} yes / {no} no, needs {needed}"),
+            VoteResult::Passed => "passed".into(),
+            VoteResult::Rejected => "rejected".into(),
+            VoteResult::Expired => "expired".into(),
+        };
+        ProposalView {
+            number,
+            author: self.name_of(&p.author),
+            action: describe(&p.body.action),
+            status,
+            yes,
+            no,
+            needed,
+            result,
+            my_vote,
+            created_unix: p.body.created_unix,
+        }
     }
 
     fn open_proposals(&self, g: GroupId) -> Vec<&Proposal> {

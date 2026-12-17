@@ -630,7 +630,10 @@ mod tests {
         let before = frames.load(Ordering::Relaxed);
         share.request_keyframe();
         std::thread::sleep(Duration::from_millis(300));
-        assert!(frames.load(Ordering::Relaxed) > before, "keyframe not re-sent");
+        assert!(
+            frames.load(Ordering::Relaxed) > before,
+            "keyframe not re-sent"
+        );
     }
 
     #[test]

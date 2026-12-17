@@ -12,14 +12,22 @@ use zerocukru::media::MediaShared;
 use zerocukru::{AppResult, Args, store};
 
 pub enum ToBackend {
-    /// Unlock the account, or create it if there is none yet.
-    Open {
+    /// Sign in to the account on this PC.
+    SignIn {
         passphrase: String,
+        remember: bool,
     },
-    /// Set up this PC with an account exported from another one.
+    /// Create the account on this PC.
+    Create {
+        name: String,
+        passphrase: String,
+        remember: bool,
+    },
+    /// Set up this PC with an account file from another one.
     Import {
         path: String,
         passphrase: String,
+        remember: bool,
     },
     Command(String),
     /// A chat message, sent as typed.
@@ -28,11 +36,15 @@ pub enum ToBackend {
         path: String,
         passphrase: String,
     },
+    /// Closes the account; this PC asks for the passphrase next time.
+    SignOut,
 }
 
 pub enum ToUi {
     /// Unlocked; the window reads talk levels and video from this.
     Opened(Arc<MediaShared>),
+    /// Back to the sign-in screen.
+    SignedOut,
     Snapshot(Box<Snapshot>),
     Notice(String),
     Error(String),
@@ -92,15 +104,26 @@ impl Ui {
     }
 }
 
-fn unlock_or_create(args: &Args, passphrase: &str) -> AppResult<store::Unlocked> {
+fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocked> {
     if store::exists(&args.data) {
-        return store::unlock(&args.data, passphrase).map_err(|_| "wrong passphrase".into());
+        return Err("This PC already has an account. Sign in instead.".into());
+    }
+    if name.trim().is_empty() {
+        return Err("Choose a username.".into());
     }
     if passphrase.chars().count() < 8 {
-        return Err("use at least 8 characters".into());
+        return Err("Use at least 8 characters for the passphrase.".into());
     }
     store::create(&args.data, passphrase, Identity::generate()?)
 }
+
+/// What ended a signed-in session.
+enum End {
+    Quit,
+    SignedOut,
+}
+
+type Opened = (App, Streams, Option<String>);
 
 async fn run(
     ctx: egui::Context,
@@ -109,57 +132,109 @@ async fn run(
     tx: std_mpsc::Sender<ToUi>,
 ) {
     let ui = Ui { ctx, tx };
-    let config = || zc_net::Config {
-        use_relays: !args.local,
-    };
-
-    // A profile remembered on this PC opens without asking.
-    let mut remembered = None;
-    if store::is_remembered(&args.data) {
-        match store::unlock_remembered(&args.data) {
-            Some(unlocked) => match App::open(&args.data, unlocked, config()).await {
-                Ok(v) => remembered = Some(v),
-                Err(e) => ui.send(ToUi::Error(e.to_string())),
+    // A remembered account opens without asking, but only at start: after
+    // signing out the window asks again.
+    let mut opened = open_remembered(&ui, &args).await;
+    loop {
+        let session = match opened.take() {
+            Some(v) => v,
+            None => match sign_in(&ui, &args, &mut rx).await {
+                Some(v) => v,
+                None => return,
             },
-            None => ui.send(ToUi::Error(
-                "This PC can't open the profile by itself any more. Enter your passphrase.".into(),
-            )),
+        };
+        match run_session(&ui, &args, &mut rx, session).await {
+            End::Quit => return,
+            End::SignedOut => ui.send(ToUi::SignedOut),
         }
     }
-    let (mut app, streams) = match remembered {
-        Some(v) => v,
-        None => loop {
-            match rx.recv().await {
-                Some(msg @ (ToBackend::Open { .. } | ToBackend::Import { .. })) => {
-                    let unlocked = match msg {
-                        ToBackend::Import { path, passphrase } => {
-                            store::import_account(&args.data, path.trim().as_ref(), &passphrase)
-                        }
-                        ToBackend::Open { passphrase } => unlock_or_create(&args, &passphrase),
-                        _ => unreachable!(),
-                    };
-                    let opened = match unlocked {
-                        Ok(unlocked) => {
-                            // From now on this PC opens the account by itself.
-                            if zc_platform::keystore::available()
-                                && let Err(e) = store::remember(&args.data, &unlocked)
-                            {
-                                ui.send(ToUi::Notice(format!("Couldn't remember this PC: {e}")));
-                            }
-                            App::open(&args.data, unlocked, config()).await
-                        }
-                        Err(e) => Err(e),
-                    };
-                    match opened {
-                        Ok(v) => break v,
-                        Err(e) => ui.send(ToUi::Error(e.to_string())),
-                    }
-                }
-                Some(_) => {}
-                None => return,
-            }
-        },
+}
+
+fn config(args: &Args) -> zc_net::Config {
+    zc_net::Config {
+        use_relays: !args.local,
+    }
+}
+
+async fn open_remembered(ui: &Ui, args: &Args) -> Option<Opened> {
+    if !store::is_remembered(&args.data) {
+        return None;
+    }
+    let Some(unlocked) = store::unlock_remembered(&args.data) else {
+        ui.send(ToUi::Error(
+            "This PC can't sign you in by itself any more. Enter your passphrase.".into(),
+        ));
+        return None;
     };
+    match App::open(&args.data, unlocked, config(args)).await {
+        Ok((app, streams)) => Some((app, streams, None)),
+        Err(e) => {
+            ui.send(ToUi::Error(e.to_string()));
+            None
+        }
+    }
+}
+
+/// Waits for the window's sign-in, account creation or account file.
+async fn sign_in(
+    ui: &Ui,
+    args: &Args,
+    rx: &mut mpsc::UnboundedReceiver<ToBackend>,
+) -> Option<Opened> {
+    loop {
+        let (unlocked, remember, name) = match rx.recv().await? {
+            ToBackend::SignIn {
+                passphrase,
+                remember,
+            } => (
+                store::unlock(&args.data, &passphrase)
+                    .map_err(|_| "That passphrase isn't right.".into()),
+                remember,
+                None,
+            ),
+            ToBackend::Create {
+                name,
+                passphrase,
+                remember,
+            } => (create(args, &name, &passphrase), remember, Some(name)),
+            ToBackend::Import {
+                path,
+                passphrase,
+                remember,
+            } => (
+                store::import_account(&args.data, path.trim().as_ref(), &passphrase),
+                remember,
+                None,
+            ),
+            _ => continue,
+        };
+        let unlocked = match unlocked {
+            Ok(u) => u,
+            Err(e) => {
+                ui.send(ToUi::Error(e.to_string()));
+                continue;
+            }
+        };
+        if !remember {
+            let _ = store::forget(&args.data);
+        } else if zc_platform::keystore::available()
+            && let Err(e) = store::remember(&args.data, &unlocked)
+        {
+            ui.send(ToUi::Notice(format!("Couldn't keep you signed in: {e}")));
+        }
+        match App::open(&args.data, unlocked, config(args)).await {
+            Ok((app, streams)) => return Some((app, streams, name)),
+            Err(e) => ui.send(ToUi::Error(e.to_string())),
+        }
+    }
+}
+
+async fn run_session(
+    ui: &Ui,
+    args: &Args,
+    rx: &mut mpsc::UnboundedReceiver<ToBackend>,
+    (mut app, streams, name): Opened,
+) -> End {
     let Streams {
         mut events,
         mut media,
@@ -171,10 +246,23 @@ async fn run(
         shared.set_repaint(move || ctx.request_repaint());
     }
     ui.send(ToUi::Opened(shared));
+    // A new account takes the username it was created with.
+    if let Some(name) = name {
+        ui.deliver(app.command(&format!("/name {}", name.trim())).await);
+    }
     if let Err(e) = app.startup_sync() {
         ui.send(ToUi::Error(e.to_string()));
     }
-    ui.send(ToUi::Snapshot(Box::new(app.snapshot())));
+    let mut shown_name = String::new();
+    let mut publish = |app: &App| {
+        let snap = app.snapshot();
+        if snap.me != shown_name {
+            let _ = store::save_name(&args.data, &snap.me);
+            shown_name = snap.me.clone();
+        }
+        ui.send(ToUi::Snapshot(Box::new(snap)));
+    };
+    publish(&app);
 
     loop {
         tokio::select! {
@@ -191,13 +279,18 @@ async fn run(
                     .await;
                     match done {
                         Ok(Ok(path)) => ui.send(ToUi::Notice(format!(
-                            "Account saved to {path}. Open it on the other PC with your passphrase."
+                            "Account saved to {path}. On the other PC, sign in with this file."
                         ))),
                         Ok(Err(e)) => ui.send(ToUi::Error(e.to_string())),
                         Err(e) => ui.send(ToUi::Error(e.to_string())),
                     }
                 }
-                Some(ToBackend::Open { .. } | ToBackend::Import { .. }) => {}
+                Some(ToBackend::SignOut) => {
+                    let _ = store::forget(&args.data);
+                    app.shutdown().await;
+                    return End::SignedOut;
+                }
+                Some(ToBackend::SignIn { .. } | ToBackend::Create { .. } | ToBackend::Import { .. }) => {}
             },
             Some(event) = events.recv() => ui.deliver(app.handle(event)),
             Some(ev) = internal.recv() => ui.deliver(app.internal_event(ev)),
@@ -207,7 +300,8 @@ async fn run(
                 continue;
             }
         }
-        ui.send(ToUi::Snapshot(Box::new(app.snapshot())));
+        publish(&app);
     }
     app.shutdown().await;
+    End::Quit
 }

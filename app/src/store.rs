@@ -25,6 +25,9 @@ use crate::AppResult;
 const KEY_FILE: &str = "identity.zc";
 const DEVICE_FILE: &str = "device.zc";
 pub const STATE_FILE: &str = "state.zc";
+/// The name shown on the sign-in screen: the one thing kept unencrypted,
+/// like the user name on a PC's own sign-in screen.
+const NAME_FILE: &str = "name.txt";
 const ACCOUNT_MAGIC: &[u8; 8] = b"ZCACCT01";
 
 /// An account carried to another PC.
@@ -171,6 +174,17 @@ pub fn forget(dir: &Path) -> AppResult<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// The account's name, for the sign-in screen.
+pub fn saved_name(dir: &Path) -> Option<String> {
+    let name = std::fs::read_to_string(dir.join(NAME_FILE)).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+pub fn save_name(dir: &Path, name: &str) -> std::io::Result<()> {
+    write_atomic(&dir.join(NAME_FILE), name.as_bytes())
 }
 
 /// Write to a temp file, then rename: a crash never leaves a torn file.

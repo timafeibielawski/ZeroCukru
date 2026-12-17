@@ -28,7 +28,7 @@ Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
 ## 2. Architecture
 
 ```
-app (egui UI, Aero-style theme)
+app (egui UI, dark Metro-style theme)
  ├─ zc-chat    channel logs, sync, retention, history sharing
  ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
@@ -294,13 +294,15 @@ on_render(|card| {
 
 ## 14. UI
 
-- Original design **inspired by** the Windows Vista / Aero era. No Microsoft
-  bitmaps, icons or sounds.
-- Translucent glass frame with real blur (DWM on Windows, KWin on KDE); frosted
-  gradient fallback elsewhere (e.g. GNOME).
-- Glossy gradient buttons with hover highlight, crisp 1px borders, icon+label
-  toolbar, status bar, classic menus, tree view for channels.
-- Font: **Selawik** (open source, Segoe UI-metric compatible).
+- Original dark design **inspired by** Metro: flat near-black surfaces, square
+  corners, light lowercase section headings, Metro-coloured squares for people
+  and a safety-yellow accent. No Microsoft bitmaps or sounds are shipped.
+- Industrial touches: a brushed-metal toolbar and status bar with rivets, and
+  yellow/black hazard stripes under the toolbar, on dialogs, on "stop" buttons
+  (stop sharing, leave voice), on open votes and on the LIVE tag.
+- Fonts: Segoe UI (regular, light, semibold) and the Segoe icon font, read from
+  the system at start. Elsewhere egui's own fonts are used and icons are
+  dropped; **Selawik** remains the open fallback to bundle later.
 - Built with `egui` and a custom theme renderer driven by `zc-style`.
 
 ---

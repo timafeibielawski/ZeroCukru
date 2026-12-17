@@ -16,8 +16,10 @@ terminal client (`zerocukru-cli`):
 - Screen sharing at 720p30, 1080p30 or 1080p60: a whole screen, or one
   window or app (windows covering it stay private), with a preview of your
   own stream while ZeroCukru has focus.
-- Radio: paste a song link; everyone in voice hears it.
-- File sharing: drop a file on the window; others click Download, then Save.
+- Votes: open votes, their results and history are in each group's
+  **admin** tab.
+- Radio and file sharing exist in the terminal client only; the window keeps
+  to talking and streaming.
 
 Known gaps are listed in [docs/DESIGN.md §16](docs/DESIGN.md#16-milestones).
 
@@ -26,21 +28,22 @@ Known gaps are listed in [docs/DESIGN.md §16](docs/DESIGN.md#16-milestones).
 1. Both install `ZeroCukru-<version>-x64.msi` (from a release, or build it as
    below). It is unsigned, so Windows SmartScreen warns: click **More info →
    Run anyway**. Allow the firewall prompt on first start.
-2. Both open ZeroCukru, choose a passphrase and a name. Each PC remembers its
-   account; to use yours on another PC, click **Export account** and open the
-   file there with your passphrase.
+2. Both open ZeroCukru and **Create account** with a username and a
+   passphrase. With **Keep me signed in** ticked, the PC signs you in by
+   itself. To use your account on another PC, open your name in the toolbar,
+   choose **Move account to another PC**, and there pick **Sign in with your
+   account file**.
 3. You: **New group**, then **Invite**, then **Copy**. Send your friend the
    ticket over any chat; it works once and expires in 7 days.
-4. Your friend: **Join with ticket**, paste, **Join**.
-5. Both click **Join voice** on the left. Share a screen from the toolbar;
-   the other clicks **Watch** next to your name. Paste a song link in the
-   Radio box on the right. Drop a file on the window to share it.
+4. Your friend: **Join**, paste, **Join**.
+5. Both click **Join voice** on the left. Click **Share screen** and pick a
+   screen or a window; the other clicks **Watch** next to your name.
 
 You connect directly when your networks allow it, and through encrypted
 public relays otherwise; relays can't read anything.
 
-Radio plays direct `.mp3`, `.ogg`, `.flac`, `.m4a` and `.wav` links. For
-YouTube, SoundCloud and similar, install
+In the terminal client, the radio plays direct `.mp3`, `.ogg`, `.flac`,
+`.m4a` and `.wav` links. For YouTube, SoundCloud and similar, install
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the DJ's PC (the member who
 started the radio), e.g. `winget install yt-dlp`.
 
@@ -50,7 +53,7 @@ started the radio), e.g. `winget install yt-dlp`.
 cargo run -p zerocukru --bin zerocukru
 ```
 
-The first start creates an identity, protected by a passphrase you choose.
+The first start creates an account, protected by a passphrase you choose.
 Run a second profile with `--data <folder>` to chat with yourself:
 
 ```
@@ -59,7 +62,7 @@ cargo run -p zerocukru --bin zerocukru -- --data ./bob
 ```
 
 In the first window click **New group**, then **Invite** and copy the ticket.
-In the second, click **Join with ticket** and paste it. Then just type.
+In the second, click **Join** and paste it. Then just type.
 The terminal client takes the same options; `/help` lists its commands.
 
 `--local` skips public relays and only connects directly (same machine or LAN).

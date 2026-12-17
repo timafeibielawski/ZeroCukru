@@ -9,18 +9,35 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Color32, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextEdit, TextureHandle, TextureOptions, Vec2,
+    self, Align, Color32, FontId, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
+    TextEdit, TextureHandle, TextureOptions, Vec2, pos2,
 };
 use zerocukru::Args;
-use zerocukru::app::{FileState, MessageView, Snapshot};
+use zerocukru::app::{MessageView, ProposalView, Snapshot, VoteResult};
 use zerocukru::media::MediaShared;
 
 use backend::{Handle, ToBackend, ToUi};
+use theme::icon;
 
 enum Screen {
     Locked,
     Main,
+}
+
+/// What the sign-in screen shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// The account on this PC.
+    SignIn,
+    Create,
+    /// An account file from another PC.
+    Import,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Admin,
 }
 
 enum Dialog {
@@ -51,17 +68,23 @@ const QUALITIES: [(&str, &str); 3] = [
     ("1080p60", "1080p 60 fps"),
 ];
 const TALK_LEVEL: f32 = 0.02;
-const ACTIVITY_KEEP: usize = 8;
+/// Height of the hazard stripes under the toolbar.
+const HAZARD: f32 = 6.0;
 
 pub struct Gui {
     backend: Handle,
     screen: Screen,
     profile_exists: bool,
-    /// Opening an account this PC remembers: no passphrase box.
+    /// Signing in to an account this PC remembers: no passphrase box.
     auto_open: bool,
-    /// First start: setting up with an account from another PC.
-    importing: bool,
+    login: Login,
+    /// The account's name, shown on the sign-in screen.
+    saved_name: Option<String>,
+    username: String,
     import_path: String,
+    keep_signed_in: bool,
+    /// "Forgot your passphrase?" is open.
+    forgot: bool,
     passphrase: String,
     passphrase_repeat: String,
     busy: bool,
@@ -69,9 +92,8 @@ pub struct Gui {
     snapshot: Snapshot,
     media: Option<Arc<MediaShared>>,
     status: Option<(String, bool)>,
-    activity: Vec<(String, bool)>,
     input: String,
-    radio_link: String,
+    tab: Tab,
     quality: usize,
     dialog: Option<Dialog>,
     video: Option<(u64, TextureHandle)>,
@@ -85,13 +107,22 @@ impl Gui {
     pub fn new(ctx: egui::Context, args: Args) -> Self {
         let profile_exists = zerocukru::store::exists(&args.data);
         let auto_open = profile_exists && zerocukru::store::is_remembered(&args.data);
+        let saved_name = zerocukru::store::saved_name(&args.data);
         Gui {
             backend: backend::spawn(ctx, args),
             screen: Screen::Locked,
             profile_exists,
             auto_open,
-            importing: false,
+            login: if profile_exists {
+                Login::SignIn
+            } else {
+                Login::Create
+            },
+            saved_name,
+            username: String::new(),
             import_path: String::new(),
+            keep_signed_in: true,
+            forgot: false,
             passphrase: String::new(),
             passphrase_repeat: String::new(),
             busy: auto_open,
@@ -99,9 +130,8 @@ impl Gui {
             snapshot: Snapshot::default(),
             media: None,
             status: None,
-            activity: Vec::new(),
             input: String::new(),
-            radio_link: String::new(),
+            tab: Tab::Chat,
             quality: 0,
             dialog: None,
             video: None,
@@ -116,11 +146,7 @@ impl Gui {
     }
 
     fn note(&mut self, text: String, error: bool) {
-        self.status = Some((text.clone(), error));
-        self.activity.push((text, error));
-        if self.activity.len() > ACTIVITY_KEEP {
-            self.activity.remove(0);
-        }
+        self.status = Some((text, error));
     }
 
     fn poll_backend(&mut self) {
@@ -130,11 +156,29 @@ impl Gui {
                     self.screen = Screen::Main;
                     self.media = Some(media);
                     self.busy = false;
+                    self.profile_exists = true;
+                    self.tab = Tab::Chat;
                     self.passphrase.clear();
                     self.passphrase_repeat.clear();
                 }
+                ToUi::SignedOut => {
+                    self.screen = Screen::Locked;
+                    self.login = Login::SignIn;
+                    self.auto_open = false;
+                    self.busy = false;
+                    self.error = None;
+                    self.forgot = false;
+                    self.media = None;
+                    self.dialog = None;
+                    self.status = None;
+                    self.video = None;
+                    self.preview_tex = None;
+                    self.fullscreen = false;
+                    self.snapshot = Snapshot::default();
+                }
                 ToUi::Snapshot(s) => {
                     self.snapshot = *s;
+                    self.saved_name = Some(self.snapshot.me.clone());
                     // First run: ask for the name others will see.
                     if !self.asked_name {
                         self.asked_name = true;
@@ -151,7 +195,13 @@ impl Gui {
                     self.busy = false;
                     self.auto_open = false;
                     match self.screen {
-                        Screen::Locked => self.error = Some(e),
+                        Screen::Locked => {
+                            // Like any sign-in page: a failed attempt clears
+                            // the passphrase.
+                            self.passphrase.clear();
+                            self.passphrase_repeat.clear();
+                            self.error = Some(e);
+                        }
                         Screen::Main => self.note(e, true),
                     }
                 }
@@ -160,10 +210,10 @@ impl Gui {
         }
     }
 
-    // ---- unlock screen ----------------------------------------------------
+    // ---- sign-in screen ---------------------------------------------------
 
     fn locked_ui(&mut self, ui: &mut egui::Ui) {
-        // An account file dropped on the first-start screen fills the path.
+        // An account file dropped before there is an account: sign in with it.
         if !self.profile_exists
             && let Some(path) = ui.input(|i| {
                 i.raw
@@ -172,156 +222,340 @@ impl Gui {
                     .map(|f| f.path().display().to_string())
             })
         {
-            self.importing = true;
+            self.login = Login::Import;
             self.import_path = path;
+            self.error = None;
         }
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.2);
-                Frame::new()
-                    .fill(Color32::from_rgb(248, 251, 255))
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(6)
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(360.0);
-                        ui.label(RichText::new("ZeroCukru").size(28.0).color(theme::HEADING));
-                        ui.label(
-                            RichText::new("Peer-to-peer, end-to-end encrypted.")
-                                .color(theme::MUTED),
-                        );
-                        ui.add_space(16.0);
-                        if self.auto_open {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Opening your account…");
+        egui::CentralPanel::default_margins()
+            .frame(Frame::new().fill(theme::BG))
+            .show(ui, |ui| {
+                theme::hazard_strip(ui, 6.0);
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.1).max(16.0));
+                        Frame::new()
+                            .fill(theme::DIALOG)
+                            .stroke(Stroke::new(1.0, theme::LINE))
+                            .show(ui, |ui| {
+                                ui.set_width(400.0);
+                                theme::metal_plate(ui, 78.0, |ui| {
+                                    theme::logo(ui, 40.0);
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("zerocukru")
+                                                .family(theme::light())
+                                                .size(32.0)
+                                                .color(Color32::WHITE),
+                                        );
+                                        ui.label(
+                                            RichText::new("talk and stream with your friends")
+                                                .small()
+                                                .color(Color32::from_gray(205)),
+                                        );
+                                    });
+                                });
+                                theme::hazard_strip(ui, 6.0);
+                                Frame::new().inner_margin(Margin::same(24)).show(ui, |ui| {
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        self.sign_in_form(ui);
+                                    });
+                                });
                             });
-                            return;
-                        }
-                        self.account_form(ui);
+                        ui.add_space(16.0);
                     });
+                });
             });
-        });
     }
 
-    fn account_form(&mut self, ui: &mut egui::Ui) {
-        let first_start = !self.profile_exists;
-        if first_start {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.importing, false, "New account");
-                ui.selectable_value(&mut self.importing, true, "Account from another PC");
-            });
-            ui.add_space(8.0);
-        }
-        let creating = first_start && !self.importing;
-        let mut submit = false;
-        if self.importing && first_start {
-            ui.label("Account file:");
-            ui.add(
-                TextEdit::singleline(&mut self.import_path)
-                    .hint_text("Drop the file here, or paste its path")
-                    .desired_width(f32::INFINITY),
-            );
-        }
-        ui.label(if creating {
-            "Choose a passphrase for your account:"
-        } else {
-            "Passphrase:"
-        });
-        let first = ui.add(
-            TextEdit::singleline(&mut self.passphrase)
+    fn heading(ui: &mut egui::Ui, text: &str) {
+        ui.label(
+            RichText::new(text)
+                .family(theme::light())
+                .size(26.0)
+                .color(theme::HEADING),
+        );
+        ui.add_space(8.0);
+    }
+
+    fn field_label(ui: &mut egui::Ui, text: &str) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(text).color(theme::MUTED));
+    }
+
+    /// A text link, as on a web sign-in page.
+    fn link(ui: &mut egui::Ui, text: &str) -> bool {
+        ui.add(egui::Link::new(RichText::new(text).color(theme::ACCENT)))
+            .clicked()
+    }
+
+    fn passphrase_field(ui: &mut egui::Ui, text: &mut String, focus: bool) -> egui::Response {
+        let r = ui.add(
+            TextEdit::singleline(text)
                 .password(true)
+                .margin(Margin::symmetric(8, 6))
                 .desired_width(f32::INFINITY),
         );
-        if !self.busy && self.passphrase.is_empty() && !first.has_focus() && !self.importing {
-            first.request_focus();
+        if focus && text.is_empty() && !r.has_focus() && !r.lost_focus() {
+            r.request_focus();
         }
-        submit |= first.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if creating {
-            ui.label("Repeat it:");
-            let second = ui.add(
-                TextEdit::singleline(&mut self.passphrase_repeat)
-                    .password(true)
-                    .desired_width(f32::INFINITY),
-            );
-            submit = second.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        r
+    }
+
+    fn sign_in_form(&mut self, ui: &mut egui::Ui) {
+        if self.auto_open {
+            let name = self.saved_name.clone().unwrap_or_default();
+            ui.horizontal(|ui| {
+                theme::avatar(ui, &name, 44.0, false);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(&name)
+                            .family(theme::light())
+                            .size(24.0)
+                            .color(theme::HEADING),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Signing in…").color(theme::MUTED));
+                    });
+                });
+            });
+            return;
+        }
+        let enter = |r: &egui::Response, ui: &egui::Ui| {
+            r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+        };
+        let mut submit = false;
+        match self.login {
+            Login::SignIn => {
+                let name = self.saved_name.clone();
+                ui.horizontal(|ui| {
+                    theme::avatar(ui, name.as_deref().unwrap_or("?"), 44.0, false);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(name.as_deref().unwrap_or("your account"))
+                                .family(theme::light())
+                                .size(24.0)
+                                .color(theme::HEADING),
+                        );
+                        ui.label(RichText::new("Sign in to continue").color(theme::MUTED));
+                    });
+                });
+                ui.add_space(6.0);
+                Self::field_label(ui, "Passphrase");
+                let r = Self::passphrase_field(ui, &mut self.passphrase, !self.busy);
+                submit |= enter(&r, ui);
+            }
+            Login::Create => {
+                Self::heading(ui, "create your account");
+                Self::field_label(ui, "Username");
+                let r = ui.add(
+                    TextEdit::singleline(&mut self.username)
+                        .hint_text("The name your friends see")
+                        .char_limit(32)
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY),
+                );
+                if self.username.is_empty() && !r.has_focus() && !r.lost_focus() && !self.busy {
+                    r.request_focus();
+                }
+                Self::field_label(ui, "Passphrase");
+                let _ = Self::passphrase_field(ui, &mut self.passphrase, false);
+                ui.label(
+                    RichText::new("At least 8 characters. A few words you can remember work well.")
+                        .small()
+                        .color(theme::MUTED),
+                );
+                Self::field_label(ui, "Confirm passphrase");
+                let r = Self::passphrase_field(ui, &mut self.passphrase_repeat, false);
+                submit |= enter(&r, ui);
+            }
+            Login::Import => {
+                Self::heading(ui, "sign in");
+                ui.label(
+                    RichText::new(
+                        "Use the account file you saved on your other PC with \
+                         \"Move account to another PC\".",
+                    )
+                    .color(theme::MUTED),
+                );
+                Self::field_label(ui, "Account file");
+                ui.add(
+                    TextEdit::singleline(&mut self.import_path)
+                        .hint_text("Drop the file on this window, or paste its path")
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY),
+                );
+                Self::field_label(ui, "Passphrase");
+                let r = Self::passphrase_field(ui, &mut self.passphrase, false);
+                submit |= enter(&r, ui);
+            }
         }
         ui.add_space(8.0);
-        let label = match (first_start, self.importing) {
-            (false, _) => "Open",
-            (true, false) => "Create account",
-            (true, true) => "Open account",
+        ui.checkbox(&mut self.keep_signed_in, "Keep me signed in on this PC");
+        ui.add_space(10.0);
+        let label = match self.login {
+            Login::SignIn | Login::Import => "Sign in",
+            Login::Create => "Create account",
         };
-        if (ui
-            .add_enabled(!self.busy, egui::Button::new(label))
-            .clicked()
-            || submit)
-            && !self.busy
-        {
-            self.error = None;
-            if creating && self.passphrase != self.passphrase_repeat {
-                self.error = Some("The passphrases don't match.".into());
-            } else if first_start && self.importing && self.import_path.trim().is_empty() {
-                self.error = Some("Choose the account file first.".into());
-            } else {
-                self.busy = true;
-                let passphrase = self.passphrase.clone();
-                self.backend.send(if first_start && self.importing {
-                    ToBackend::Import {
-                        path: self.import_path.clone(),
-                        passphrase,
-                    }
-                } else {
-                    ToBackend::Open { passphrase }
-                });
-            }
+        let width = ui.available_width();
+        if (theme::primary(ui, !self.busy, label, width).clicked() || submit) && !self.busy {
+            self.submit_sign_in();
         }
         if self.busy {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Opening…");
+                ui.label(RichText::new("Signing in…").color(theme::MUTED));
             });
         }
         if let Some(e) = &self.error {
             ui.add_space(6.0);
             ui.colored_label(theme::ERROR, e);
         }
-        if first_start {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "This PC remembers your account. To use it on another PC, use Export \
-                     account and open the file there with this passphrase. Nobody can reset \
-                     a forgotten passphrase.",
-                )
-                .small()
-                .color(theme::MUTED),
-            );
+        ui.add_space(14.0);
+        match self.login {
+            Login::SignIn => {
+                if Self::link(ui, "Forgot your passphrase?") {
+                    self.forgot = !self.forgot;
+                }
+                if self.forgot {
+                    ui.label(
+                        RichText::new(
+                            "It can't be reset. There is no server: the passphrase is the \
+                             only key to your account, and nobody else has a copy.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                }
+            }
+            Login::Create => {
+                ui.label(
+                    RichText::new("Already have an account on another PC?").color(theme::MUTED),
+                );
+                if Self::link(ui, "Sign in with your account file") {
+                    self.switch_login(Login::Import);
+                }
+            }
+            Login::Import => {
+                ui.label(RichText::new("New here?").color(theme::MUTED));
+                if Self::link(ui, "Create an account") {
+                    self.switch_login(Login::Create);
+                }
+            }
         }
+    }
+
+    fn switch_login(&mut self, to: Login) {
+        self.login = to;
+        self.error = None;
+        self.passphrase.clear();
+        self.passphrase_repeat.clear();
+        // The file "Move account to another PC" saves by default.
+        let default = default_export_path();
+        if to == Login::Import
+            && self.import_path.is_empty()
+            && std::path::Path::new(&default).exists()
+        {
+            self.import_path = default;
+        }
+    }
+
+    fn submit_sign_in(&mut self) {
+        self.error = None;
+        let remember = self.keep_signed_in;
+        let passphrase = self.passphrase.clone();
+        let msg = match self.login {
+            Login::SignIn => ToBackend::SignIn {
+                passphrase,
+                remember,
+            },
+            Login::Create => {
+                if self.username.trim().is_empty() {
+                    self.error = Some("Choose a username.".into());
+                    return;
+                }
+                if self.passphrase.chars().count() < 8 {
+                    self.error = Some("Use at least 8 characters for the passphrase.".into());
+                    return;
+                }
+                if self.passphrase != self.passphrase_repeat {
+                    self.error = Some("The passphrases don't match.".into());
+                    return;
+                }
+                ToBackend::Create {
+                    name: self.username.trim().to_string(),
+                    passphrase,
+                    remember,
+                }
+            }
+            Login::Import => {
+                if self.import_path.trim().is_empty() {
+                    self.error = Some("Choose your account file first.".into());
+                    return;
+                }
+                ToBackend::Import {
+                    path: self.import_path.clone(),
+                    passphrase,
+                    remember,
+                }
+            }
+        };
+        if self.passphrase.is_empty() {
+            self.error = Some("Enter your passphrase.".into());
+            return;
+        }
+        self.busy = true;
+        self.backend.send(msg);
     }
 
     // ---- main screen ------------------------------------------------------
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let margin = Margin {
+            left: 20,
+            right: 20,
+            top: 9,
+            bottom: 9 + HAZARD as i8,
+        };
         egui::Panel::top("toolbar")
-            .frame(Frame::new().inner_margin(Margin::symmetric(8, 6)))
+            .frame(Frame::new().inner_margin(margin))
             .show(ui, |ui| {
-                theme::with_gradient(ui, theme::TOOLBAR_TOP, theme::TOOLBAR_BOTTOM, |ui| {
+                theme::metal_bar(ui, margin, HAZARD, true, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("New group").clicked() {
+                        theme::logo(ui, 26.0);
+                        ui.label(
+                            RichText::new("zerocukru")
+                                .family(theme::light())
+                                .size(21.0)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(14.0);
+                        if ui
+                            .button(theme::with_icon(icon::ADD, "New group"))
+                            .on_hover_text("Start a group for your friends")
+                            .clicked()
+                        {
                             self.dialog = Some(Dialog::NewGroup {
                                 name: String::new(),
                             });
                         }
-                        if ui.button("Join with ticket").clicked() {
+                        if ui
+                            .button(theme::with_icon(icon::LINK, "Join"))
+                            .on_hover_text("Join a group with a ticket a friend sent you")
+                            .clicked()
+                        {
                             self.dialog = Some(Dialog::Join {
                                 ticket: String::new(),
                             });
                         }
                         let in_group = self.snapshot.current.is_some();
                         if ui
-                            .add_enabled(in_group, egui::Button::new("Invite"))
+                            .add_enabled(
+                                in_group,
+                                egui::Button::new(theme::with_icon(icon::ADD_FRIEND, "Invite")),
+                            )
                             .on_hover_text(
                                 "Starts a vote. You get a ticket to send once it passes.",
                             )
@@ -329,43 +563,69 @@ impl Gui {
                         {
                             self.command("/invite");
                         }
-                        ui.separator();
+                        ui.add_space(14.0);
                         match self.snapshot.sharing.clone() {
                             Some((q, viewers)) => {
-                                if ui
-                                    .button(format!("Stop sharing ({q}, {viewers} watching)"))
+                                let text = format!("Stop sharing  ·  {viewers} watching");
+                                if theme::hazard_button(ui, theme::with_icon(icon::STOP, &text))
+                                    .on_hover_text(format!("Sharing at {q}"))
                                     .clicked()
                                 {
                                     self.command("/unshare");
                                 }
                             }
                             None => {
-                                if ui
-                                    .add_enabled(in_group, egui::Button::new("Share screen"))
-                                    .on_hover_text("A whole screen, or one window or app")
-                                    .clicked()
+                                if theme::primary(
+                                    ui,
+                                    in_group,
+                                    theme::with_icon(icon::SCREEN, "Share screen"),
+                                    0.0,
+                                )
+                                .on_hover_text("A whole screen, or one window or app")
+                                .clicked()
                                 {
                                     self.dialog = Some(share_dialog(self.quality));
                                 }
                             }
                         }
-                        ui.separator();
-                        if ui.button("Export account").clicked() {
-                            self.dialog = Some(Dialog::ExportAccount {
-                                path: default_export_path(),
-                                pass: String::new(),
-                            });
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .button(format!("You: {}", self.snapshot.me))
-                                .on_hover_text("Change the name others see")
-                                .clicked()
-                            {
-                                self.dialog = Some(Dialog::Name {
-                                    name: self.snapshot.me.clone(),
-                                });
-                            }
+                            let me = theme::with_icon(icon::CONTACT, &self.snapshot.me);
+                            ui.menu_button(me, |ui| {
+                                if ui
+                                    .button(theme::with_icon(icon::EDIT, "Change name"))
+                                    .clicked()
+                                {
+                                    self.dialog = Some(Dialog::Name {
+                                        name: self.snapshot.me.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                if ui
+                                    .button(theme::with_icon(
+                                        icon::EXPORT,
+                                        "Move account to another PC…",
+                                    ))
+                                    .on_hover_text("Save your account as a file you can sign in with on another PC")
+                                    .clicked()
+                                {
+                                    self.dialog = Some(Dialog::ExportAccount {
+                                        path: default_export_path(),
+                                        pass: String::new(),
+                                    });
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(theme::with_icon(icon::LOCK, "Sign out"))
+                                    .on_hover_text("This PC will ask for your passphrase next time")
+                                    .clicked()
+                                {
+                                    self.backend.send(ToBackend::SignOut);
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("Your name and account");
                         });
                     });
                 });
@@ -373,75 +633,92 @@ impl Gui {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let margin = Margin::symmetric(12, 4);
         egui::Panel::bottom("status")
-            .frame(Frame::new().inner_margin(Margin::symmetric(8, 3)))
+            .frame(Frame::new().inner_margin(margin))
             .show(ui, |ui| {
-                theme::with_gradient(ui, theme::STATUS_TOP, theme::STATUS_BOTTOM, |ui| {
-                    ui.horizontal(|ui| match &self.status {
-                        Some((text, err)) => {
-                            let color = if *err { theme::ERROR } else { theme::TEXT };
+                theme::metal_bar(ui, margin, 0.0, false, |ui| {
+                    ui.horizontal(|ui| {
+                        let (text, color) = match &self.status {
+                            Some((text, err)) => (
+                                text.lines().next().unwrap_or("").to_string(),
+                                if *err {
+                                    theme::ERROR
+                                } else {
+                                    Color32::from_gray(225)
+                                },
+                            ),
+                            None => ("Ready".to_string(), Color32::from_gray(200)),
+                        };
+                        ui.label(RichText::new(text).small().color(color));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(text.lines().next().unwrap_or(""))
+                                RichText::new(theme::with_icon(icon::LOCK, "End-to-end encrypted"))
                                     .small()
-                                    .color(color),
+                                    .color(Color32::from_gray(200)),
                             );
-                        }
-                        None => {
-                            ui.label(RichText::new("Ready").small().color(theme::MUTED));
-                        }
+                        });
                     });
                 });
             });
-    }
-
-    fn light(ui: &mut egui::Ui, on: bool) {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-        let color = if on { theme::TALKING } else { theme::QUIET };
-        ui.painter().circle_filled(rect.center(), 4.5, color);
     }
 
     /// Returns where the panel ended up (the layout test checks it).
     fn left_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         egui::Panel::left("groups")
             .resizable(true)
-            .default_size(210.0)
-            .size_range(170.0..=360.0)
-            .frame(Frame::new().inner_margin(Margin::same(8)))
+            .default_size(220.0)
+            .size_range(180.0..=360.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(Margin::same(10)),
+            )
             .show(ui, |ui| {
-                theme::with_gradient(ui, theme::SIDEBAR_TOP, theme::SIDEBAR_BOTTOM, |ui| {
-                    ui.label(RichText::new("Groups").strong().color(theme::HEADING));
-                    ui.add_space(4.0);
-                    if self.snapshot.groups.is_empty() {
-                        ui.label(RichText::new("None yet").color(theme::MUTED));
-                    }
-                    let mut pick = None;
-                    for (i, g) in self.snapshot.groups.iter().enumerate() {
-                        let selected = self.snapshot.current == Some(i);
-                        let text = format!("# {}   ({})", g.name, g.members);
-                        if ui.selectable_label(selected, text).clicked() && !selected {
-                            pick = Some(i);
+                ui.horizontal(|ui| {
+                    theme::section(ui, "groups");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button(theme::icon_or(icon::ADD, "+"))
+                            .on_hover_text("New group")
+                            .clicked()
+                        {
+                            self.dialog = Some(Dialog::NewGroup {
+                                name: String::new(),
+                            });
                         }
-                    }
-                    if let Some(i) = pick {
-                        self.snapshot.current = Some(i);
-                        self.command(format!("/use {}", i + 1));
-                    }
-                    if self.snapshot.current.is_some() {
-                        ui.add_space(12.0);
-                        ui.separator();
-                        self.voice_section(ui);
-                    }
-                    ui.allocate_space(ui.available_size());
+                    });
                 });
+                ui.add_space(2.0);
+                if self.snapshot.groups.is_empty() {
+                    ui.label(RichText::new("No groups yet.").color(theme::MUTED));
+                }
+                let mut pick = None;
+                for (i, g) in self.snapshot.groups.iter().enumerate() {
+                    let selected = self.snapshot.current == Some(i);
+                    if group_row(ui, &g.name, g.members, selected).clicked() && !selected {
+                        pick = Some(i);
+                    }
+                }
+                if let Some(i) = pick {
+                    self.snapshot.current = Some(i);
+                    self.command(format!("/use {}", i + 1));
+                }
+                if self.snapshot.current.is_some() {
+                    ui.add_space(16.0);
+                    self.voice_section(ui);
+                }
+                ui.allocate_space(ui.available_size());
             })
             .response
             .rect
     }
 
     fn voice_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Voice").strong().color(theme::HEADING));
+        theme::section(ui, "voice");
         let levels = self.media.as_ref().map(|m| m.levels()).unwrap_or_default();
         let mic = self.media.as_ref().map(|m| m.mic_level()).unwrap_or(0.0);
+        let muted = self.media.as_ref().is_some_and(|m| m.muted());
         let in_voice: Vec<_> = self
             .snapshot
             .members
@@ -450,25 +727,30 @@ impl Gui {
             .cloned()
             .collect();
         if in_voice.is_empty() {
-            ui.label(RichText::new("Nobody is in voice").color(theme::MUTED));
+            ui.label(RichText::new("Nobody is in voice.").color(theme::MUTED));
         }
         for m in &in_voice {
             ui.horizontal(|ui| {
                 let talking = if m.me {
-                    self.snapshot.in_call && mic > TALK_LEVEL
+                    self.snapshot.in_call && !muted && mic > TALK_LEVEL
                 } else {
                     levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL)
                 };
-                Self::light(ui, talking);
-                let name = if m.me {
-                    format!("{} (you)", m.name)
-                } else {
-                    m.name.clone()
-                };
-                ui.label(name);
+                theme::avatar(ui, &m.name, 24.0, talking);
+                ui.add(egui::Label::new(&m.name).truncate());
+                if m.me {
+                    ui.label(RichText::new("you").small().color(theme::MUTED));
+                    if muted {
+                        ui.label(
+                            RichText::new(theme::icon_or(icon::MIC_OFF, "muted"))
+                                .small()
+                                .color(theme::ERROR),
+                        );
+                    }
+                }
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         if !self.snapshot.in_call {
             if let Some(other) = &self.snapshot.call_elsewhere {
                 ui.label(
@@ -477,7 +759,9 @@ impl Gui {
                         .color(theme::MUTED),
                 );
             }
-            if ui.button("Join voice").clicked() {
+            let width = ui.available_width();
+            if theme::primary(ui, true, theme::with_icon(icon::MIC, "Join voice"), width).clicked()
+            {
                 self.command("/voice");
             }
             return;
@@ -485,41 +769,57 @@ impl Gui {
         let Some(media) = self.media.clone() else {
             return;
         };
-        ui.add(
-            egui::ProgressBar::new((mic * 6.0).min(1.0))
-                .desired_width(150.0)
-                .desired_height(6.0),
-        )
-        .on_hover_text("Your microphone");
+        let width = ui.available_width();
+        theme::meter(ui, (mic * 6.0).min(1.0), width).on_hover_text("Your microphone");
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let muted = media.muted();
-            if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+            let (glyph, word) = if muted {
+                (icon::MIC_OFF, "Unmute")
+            } else {
+                (icon::MIC, "Mute")
+            };
+            if theme::toggle(ui, muted, theme::DANGER, &theme::icon_or(glyph, word))
+                .on_hover_text(if muted {
+                    "Unmute"
+                } else {
+                    "Mute your microphone"
+                })
+                .clicked()
+            {
                 media.set_muted(!muted);
             }
             let deaf = media.deafened();
-            if ui
-                .button(if deaf { "Undeafen" } else { "Deafen" })
+            let (glyph, word) = if deaf {
+                (icon::SPEAKER_OFF, "Undeafen")
+            } else {
+                (icon::HEADPHONES, "Deafen")
+            };
+            if theme::toggle(ui, deaf, theme::DANGER, &theme::icon_or(glyph, word))
+                .on_hover_text(if deaf {
+                    "Hear everyone again"
+                } else {
+                    "Hear nobody"
+                })
                 .clicked()
             {
                 media.set_deafened(!deaf);
             }
-            if ui.button("Leave").clicked() {
-                self.command("/voice off");
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::hazard_button(ui, theme::with_icon(icon::HANG_UP, "Leave"))
+                    .on_hover_text("Leave voice")
+                    .clicked()
+                {
+                    self.command("/voice off");
+                }
+            });
         });
+        ui.add_space(4.0);
         let mut v = media.voice_volume();
         if ui
-            .add(egui::Slider::new(&mut v, 0.0..=2.0).text("Voices"))
+            .add(egui::Slider::new(&mut v, 0.0..=2.0).text("voices"))
             .changed()
         {
             media.set_voice_volume(v);
-        }
-        let mut r = media.radio_volume();
-        if ui
-            .add(egui::Slider::new(&mut r, 0.0..=1.5).text("Radio"))
-            .changed()
-        {
-            media.set_radio_volume(r);
         }
         ui.label(
             RichText::new("Use headphones: echo cancellation is not in yet.")
@@ -532,68 +832,85 @@ impl Gui {
     fn right_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         egui::Panel::right("info")
             .resizable(true)
-            .default_size(250.0)
-            .size_range(200.0..=420.0)
-            .frame(Frame::new().inner_margin(Margin::same(8)))
+            .default_size(240.0)
+            .size_range(200.0..=400.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(Margin::same(10)),
+            )
             .show(ui, |ui| {
-                theme::with_gradient(ui, theme::SIDEBAR_TOP, theme::SIDEBAR_BOTTOM, |ui| {
-                    ScrollArea::vertical().show(ui, |ui| {
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         if self.snapshot.current.is_some() {
                             self.members_section(ui);
-                            ui.add_space(10.0);
-                            self.votes_section(ui);
-                            ui.add_space(10.0);
-                            self.radio_section(ui);
-                            ui.add_space(10.0);
-                        }
-                        ui.label(RichText::new("Activity").strong().color(theme::HEADING));
-                        for (text, err) in self.activity.iter().rev() {
-                            let color = if *err { theme::ERROR } else { theme::MUTED };
-                            ui.label(
-                                RichText::new(text.lines().next().unwrap_or(""))
-                                    .small()
-                                    .color(color),
-                            );
                         }
                     });
-                    ui.allocate_space(ui.available_size());
-                });
             })
             .response
             .rect
     }
 
     fn members_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Members").strong().color(theme::HEADING));
+        ui.horizontal(|ui| {
+            theme::section(ui, "members");
+            ui.label(RichText::new(self.snapshot.members.len().to_string()).color(theme::MUTED));
+        });
         let watching = self.snapshot.watching.as_ref().map(|w| w.1.clone());
+        let levels = self.media.as_ref().map(|m| m.levels()).unwrap_or_default();
         let mut cmd = None;
         for m in &self.snapshot.members {
-            ui.horizontal_wrapped(|ui| {
-                let name = if m.me {
-                    format!("{} (you)", m.name)
-                } else {
-                    m.name.clone()
-                };
-                ui.label(name).on_hover_text(&m.id);
-                if m.in_voice {
-                    ui.label(RichText::new("voice").small().color(theme::TALKING));
-                }
-                if let Some(q) = &m.sharing {
-                    ui.label(
-                        RichText::new(format!("screen {q}"))
-                            .small()
-                            .color(theme::AUTHOR),
-                    );
-                    if !m.me {
+            ui.horizontal(|ui| {
+                let talking = !m.me && levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL);
+                theme::avatar(ui, &m.name, 30.0, talking).on_hover_text(&m.id);
+                // The button goes in first, right to left, so the name gets
+                // exactly the width that is left.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(q) = &m.sharing
+                        && !m.me
+                    {
                         if watching.as_deref() == Some(m.id.as_str()) {
-                            if ui.small_button("Stop").clicked() {
+                            if theme::hazard_button(ui, "Stop").clicked() {
                                 cmd = Some("/unwatch".to_string());
                             }
-                        } else if ui.small_button("Watch").clicked() {
+                        } else if theme::primary(
+                            ui,
+                            true,
+                            theme::with_icon(icon::VIEW, "Watch"),
+                            0.0,
+                        )
+                        .on_hover_text(format!("Watch their screen ({q})"))
+                        .clicked()
+                        {
                             cmd = Some(format!("/watch {}", m.id));
                         }
                     }
-                }
+                    ui.vertical(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        let name = if m.me {
+                            format!("{} (you)", m.name)
+                        } else {
+                            m.name.clone()
+                        };
+                        ui.add(egui::Label::new(name).truncate());
+                        let mut state = vec![];
+                        if m.in_voice {
+                            state.push(theme::with_icon(icon::MIC, "in voice"));
+                        }
+                        if m.sharing.is_some() {
+                            state.push(theme::with_icon(icon::SCREEN, "sharing"));
+                        }
+                        if !state.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(state.join("   ")).small().color(theme::MUTED),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                });
             });
         }
         if let Some(c) = cmd {
@@ -601,123 +918,33 @@ impl Gui {
         }
     }
 
-    fn votes_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Votes").strong().color(theme::HEADING));
-        if self.snapshot.proposals.is_empty() {
-            ui.label(RichText::new("No open votes").color(theme::MUTED));
-        }
-        let mut votes = vec![];
-        for p in &self.snapshot.proposals {
-            Frame::group(ui.style())
-                .fill(Color32::WHITE)
-                .show(ui, |ui| {
-                    ui.label(format!("{} wants to {}", p.author, p.action));
-                    ui.label(RichText::new(&p.status).small().color(theme::MUTED));
-                    ui.horizontal(|ui| {
-                        if ui.button("Yes").clicked() {
-                            votes.push(format!("/vote {} yes", p.number));
-                        }
-                        if ui.button("No").clicked() {
-                            votes.push(format!("/vote {} no", p.number));
-                        }
-                    });
-                });
-        }
-        for v in votes {
-            self.command(v);
-        }
-    }
-
-    fn radio_section(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Radio").strong().color(theme::HEADING));
-        match self.snapshot.radio.clone() {
-            Some(r) => {
-                let dj = if r.dj_is_me {
-                    "you".to_string()
-                } else {
-                    r.dj.clone()
-                };
-                ui.label(
-                    RichText::new(format!("DJ: {dj}"))
-                        .small()
-                        .color(theme::MUTED),
-                );
-                match (&r.now, r.loading) {
-                    (Some(t), true) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(format!("Loading {t}"));
-                        });
-                    }
-                    (Some(t), false) => {
-                        ui.label(RichText::new(format!("Now: {t}")).color(theme::AUTHOR));
-                    }
-                    (None, _) => {
-                        ui.label(RichText::new("Nothing playing").color(theme::MUTED));
-                    }
-                }
-                for (i, q) in r.queue.iter().take(5).enumerate() {
-                    ui.label(RichText::new(format!("{}. {q}", i + 1)).small());
-                }
-                if r.queue.len() > 5 {
-                    ui.label(RichText::new(format!("…and {} more", r.queue.len() - 5)).small());
-                }
-                ui.horizontal(|ui| {
-                    if ui.small_button("Skip").clicked() {
-                        self.command("/skip");
-                    }
-                    if ui.small_button("Stop radio").clicked() {
-                        self.command("/radiostop");
-                    }
-                });
-            }
-            None => {
-                ui.label(RichText::new("Off. Paste a song link to start it.").color(theme::MUTED));
-            }
-        }
-        // Button first, right to left, so the field takes exactly the width
-        // left over; sizing it by hand made the panel grow every frame.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let add = ui.button("Add").clicked();
-            let edit = ui.add(
-                TextEdit::singleline(&mut self.radio_link)
-                    .hint_text("Song link")
-                    .desired_width(f32::INFINITY),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (add || enter) && !self.radio_link.trim().is_empty() {
-                let link = std::mem::take(&mut self.radio_link);
-                self.command(format!("/radio {}", link.trim()));
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Direct .mp3/.ogg/.flac/.m4a links work; YouTube and SoundCloud need yt-dlp. \
-                 Join voice to listen.",
-            )
-            .small()
-            .color(theme::MUTED),
-        );
-    }
-
     fn composer(&mut self, ui: &mut egui::Ui) {
-        if self.snapshot.current.is_none() {
+        let Some(current) = self.snapshot.current else {
+            return;
+        };
+        if self.tab == Tab::Admin {
             return;
         }
+        let group = self
+            .snapshot
+            .groups
+            .get(current)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
         egui::Panel::bottom("composer")
             .frame(
                 Frame::new()
-                    .fill(ui.visuals().panel_fill)
-                    .inner_margin(Margin::same(8)),
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let send = ui
-                        .add_sized([70.0, 24.0], egui::Button::new("Send"))
+                    let send = theme::primary(ui, true, theme::with_icon(icon::SEND, "Send"), 86.0)
                         .clicked();
                     let edit = ui.add(
                         TextEdit::singleline(&mut self.input)
-                            .hint_text("Message — or drop a file onto the window to share it")
+                            .hint_text(format!("Message #{group}"))
+                            .margin(Margin::symmetric(8, 6))
                             .desired_width(f32::INFINITY),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -785,21 +1012,55 @@ impl Gui {
         egui::CentralPanel::default_margins()
             .frame(
                 Frame::new()
-                    .fill(Color32::WHITE)
-                    .inner_margin(Margin::same(10)),
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(16, 10)),
             )
             .show(ui, |ui| {
                 if self.snapshot.groups.is_empty() {
                     self.welcome(ui);
                     return;
                 }
+                if let Some(g) = self
+                    .snapshot
+                    .current
+                    .and_then(|i| self.snapshot.groups.get(i))
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("# {}", g.name))
+                                .family(theme::light())
+                                .size(30.0)
+                                .color(theme::HEADING),
+                        );
+                        let people = if g.members == 1 { "member" } else { "members" };
+                        ui.label(
+                            RichText::new(format!("{} {people}", g.members)).color(theme::MUTED),
+                        );
+                    });
+                    self.tabs(ui);
+                    ui.separator();
+                    if self.tab == Tab::Admin {
+                        self.admin(ui);
+                        return;
+                    }
+                }
                 let watching = self.snapshot.watching.is_some();
                 if let Some((q, viewers)) = self.snapshot.sharing.clone() {
-                    ui.label(
-                        RichText::new(format!("Your stream ({q}, {viewers} watching)"))
-                            .strong()
-                            .color(theme::HEADING),
-                    );
+                    ui.horizontal(|ui| {
+                        theme::hazard_tag(ui, "live");
+                        ui.label(
+                            RichText::new("your stream")
+                                .family(theme::light())
+                                .size(19.0)
+                                .color(theme::HEADING),
+                        );
+                        let people = if viewers == 1 { "viewer" } else { "viewers" };
+                        ui.label(
+                            RichText::new(format!("{q}  ·  {viewers} {people}"))
+                                .small()
+                                .color(theme::MUTED),
+                        );
+                    });
                     let share = if watching { 0.25 } else { 0.4 };
                     let area = Vec2::new(ui.available_width(), ui.available_height() * share);
                     self.draw_preview(ui, area);
@@ -809,140 +1070,305 @@ impl Gui {
                 }
                 if let Some((name, _)) = self.snapshot.watching.clone() {
                     ui.horizontal(|ui| {
+                        theme::avatar(ui, &name, 22.0, false);
                         ui.label(
                             RichText::new(format!("{name}'s screen"))
-                                .strong()
+                                .family(theme::light())
+                                .size(19.0)
                                 .color(theme::HEADING),
                         );
-                        if ui.small_button("Full screen").clicked() {
-                            self.set_fullscreen(ui.ctx(), true);
-                        }
-                        if ui.small_button("Stop watching").clicked() {
-                            self.command("/unwatch");
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::hazard_button(ui, "Stop watching").clicked() {
+                                self.command("/unwatch");
+                            }
+                            if ui
+                                .button(theme::with_icon(icon::FULL_SCREEN, "Full screen"))
+                                .on_hover_text("Esc leaves full screen")
+                                .clicked()
+                            {
+                                self.set_fullscreen(ui.ctx(), true);
+                            }
+                        });
                     });
                     let area = Vec2::new(ui.available_width(), ui.available_height() * 0.62);
-                    self.draw_video(ui, area);
+                    Frame::new().fill(Color32::BLACK).show(ui, |ui| {
+                        self.draw_video(ui, area);
+                    });
                     ui.separator();
                 }
                 self.chat(ui);
             });
     }
 
-    fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            ui.label(
-                RichText::new("Welcome to ZeroCukru")
-                    .size(22.0)
-                    .color(theme::HEADING),
-            );
-            ui.label(
-                RichText::new("Create a group for your friends, or join one with a ticket.")
-                    .color(theme::MUTED),
-            );
-            ui.add_space(12.0);
-            if ui.button("New group").clicked() {
-                self.dialog = Some(Dialog::NewGroup {
-                    name: String::new(),
-                });
-            }
-            if ui.button("Join with ticket").clicked() {
-                self.dialog = Some(Dialog::Join {
-                    ticket: String::new(),
-                });
+    /// Chat or admin, as Metro pivot headers; admin shows how many votes
+    /// wait.
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        let open = self.snapshot.proposals.len();
+        ui.horizontal(|ui| {
+            for (tab, label) in [(Tab::Chat, "chat"), (Tab::Admin, "admin")] {
+                let on = self.tab == tab;
+                let text = RichText::new(label)
+                    .family(theme::light())
+                    .size(19.0)
+                    .color(if on { theme::HEADING } else { theme::MUTED });
+                let r = ui
+                    .add(egui::Label::new(text).sense(Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if on {
+                    ui.painter().hline(
+                        r.rect.x_range(),
+                        r.rect.bottom() + 2.0,
+                        Stroke::new(2.0, theme::ACCENT),
+                    );
+                }
+                if r.clicked() {
+                    self.tab = tab;
+                }
+                if tab == Tab::Admin && open > 0 {
+                    let galley = ui.painter().layout_no_wrap(
+                        open.to_string(),
+                        FontId::new(11.0, theme::semibold()),
+                        theme::ON_ACCENT,
+                    );
+                    let (rect, _) = ui
+                        .allocate_exact_size(galley.size() + Vec2::new(10.0, 2.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 0.0, theme::ACCENT);
+                    ui.painter().galley(
+                        rect.center() - galley.size() / 2.0,
+                        galley,
+                        theme::ON_ACCENT,
+                    );
+                    r.on_hover_text(if open == 1 {
+                        "1 vote waits for you".to_string()
+                    } else {
+                        format!("{open} votes wait for you")
+                    });
+                }
+                ui.add_space(12.0);
             }
         });
     }
 
-    fn chat(&mut self, ui: &mut egui::Ui) {
+    /// Invites, open votes and the results of past ones.
+    fn admin(&mut self, ui: &mut egui::Ui) {
         let mut cmd = None;
         ScrollArea::vertical()
-            .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.snapshot.messages.is_empty() {
-                    ui.label(RichText::new("No messages yet. Say hi!").color(theme::MUTED));
+                ui.add_space(6.0);
+                theme::section(ui, "invite friends");
+                ui.label(
+                    RichText::new(
+                        "New members join by vote. Start an invite vote; once most members \
+                         say yes, you get a one-time ticket to send to your friend.",
+                    )
+                    .color(theme::MUTED),
+                );
+                ui.add_space(4.0);
+                if theme::primary(
+                    ui,
+                    true,
+                    theme::with_icon(icon::ADD_FRIEND, "Invite someone"),
+                    0.0,
+                )
+                .clicked()
+                {
+                    cmd = Some("/invite".to_string());
                 }
-                for m in &self.snapshot.messages {
-                    let layout = if m.mine {
-                        Layout::right_to_left(Align::Min)
-                    } else {
-                        Layout::left_to_right(Align::Min)
-                    };
-                    ui.with_layout(layout, |ui| {
-                        let (fill, stroke) = if m.mine {
-                            (theme::MINE_FILL, theme::MINE_STROKE)
-                        } else {
-                            (Color32::WHITE, theme::OTHER_STROKE)
-                        };
-                        Frame::new()
-                            .fill(fill)
-                            .stroke(Stroke::new(1.0, stroke))
-                            .corner_radius(6)
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.set_max_width(ui.available_width() * 0.7);
-                                ui.vertical(|ui| {
-                                    let who = if m.mine { "You" } else { m.author.as_str() };
-                                    ui.label(
-                                        RichText::new(who).small().strong().color(theme::AUTHOR),
-                                    );
-                                    if let Some(c) = Self::message_body(ui, m) {
-                                        cmd = Some(c);
-                                    }
-                                });
-                            });
+                ui.add_space(20.0);
+                theme::section(ui, "open votes");
+                if self.snapshot.proposals.is_empty() {
+                    ui.label(RichText::new("Nothing to vote on right now.").color(theme::MUTED));
+                }
+                for p in &self.snapshot.proposals {
+                    if let Some(c) = vote_card(ui, p) {
+                        cmd = Some(c);
+                    }
+                    ui.add_space(8.0);
+                }
+                ui.add_space(20.0);
+                theme::section(ui, "results");
+                if self.snapshot.vote_history.is_empty() {
+                    ui.label(RichText::new("No vote has been decided yet.").color(theme::MUTED));
+                }
+                egui::Grid::new("vote-results")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        for h in &self.snapshot.vote_history {
+                            let (word, color) = match h.result {
+                                VoteResult::Passed => ("PASSED", theme::TALKING),
+                                VoteResult::Rejected => ("REJECTED", theme::ERROR),
+                                VoteResult::Expired => ("EXPIRED", theme::MUTED),
+                                VoteResult::Open => ("OPEN", theme::ACCENT),
+                            };
+                            ui.label(
+                                RichText::new(word)
+                                    .small()
+                                    .family(theme::semibold())
+                                    .color(color),
+                            );
+                            ui.label(&h.action);
+                            ui.label(RichText::new(format!("by {}", h.author)).color(theme::MUTED));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} yes · {} no  ·  {}",
+                                    h.yes,
+                                    h.no,
+                                    ago(h.created_unix)
+                                ))
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                            ui.end_row();
+                        }
                     });
-                    ui.add_space(4.0);
-                }
             });
         if let Some(c) = cmd {
             self.command(c);
         }
     }
 
-    /// Draws a message; returns a command when a file button is clicked.
-    fn message_body(ui: &mut egui::Ui, m: &MessageView) -> Option<String> {
-        let Some(file) = &m.file else {
-            ui.label(&m.text);
-            return None;
-        };
-        ui.label(format!("File: {}", m.text));
-        let mut cmd = None;
-        ui.horizontal(|ui| match &file.state {
-            FileState::Available => {
-                if ui.small_button("Download").clicked() {
-                    cmd = Some(format!("/download {}", file.id));
-                }
-            }
-            FileState::Requested => {
-                ui.spinner();
-                ui.label(RichText::new("Downloading…").small().color(theme::MUTED));
-            }
-            FileState::Ready => {
-                if ui.small_button("Save to Downloads").clicked() {
-                    cmd = Some(format!("/save {}", file.id));
-                }
-            }
-            FileState::Saved(path) => {
-                ui.label(RichText::new("Saved").small().color(theme::TALKING));
-                if ui.small_button("Show in folder").clicked() {
-                    show_in_folder(path);
-                }
-            }
-            FileState::Failed(e) => {
-                ui.label(
-                    RichText::new(format!("Failed: {e}"))
-                        .small()
-                        .color(theme::ERROR),
-                );
-                if ui.small_button("Retry").clicked() {
-                    cmd = Some(format!("/download {}", file.id));
-                }
-            }
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.2);
+            ui.label(
+                RichText::new("welcome to zerocukru")
+                    .family(theme::light())
+                    .size(38.0)
+                    .color(theme::HEADING),
+            );
+            ui.label(
+                RichText::new("Create a group for your friends, or join one with a ticket.")
+                    .color(theme::MUTED),
+            );
+            ui.add_space(26.0);
+            let tile = Vec2::new(200.0, 130.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(tile.x * 2.0 + 12.0, tile.y),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if theme::tile(ui, tile, icon::ADD, "new group", true).clicked() {
+                        self.dialog = Some(Dialog::NewGroup {
+                            name: String::new(),
+                        });
+                    }
+                    if theme::tile(ui, tile, icon::LINK, "join with a ticket", false).clicked() {
+                        self.dialog = Some(Dialog::Join {
+                            ticket: String::new(),
+                        });
+                    }
+                },
+            );
         });
-        cmd
+    }
+
+    fn chat(&mut self, ui: &mut egui::Ui) {
+        let mut cmd = None;
+        let group = self
+            .snapshot
+            .current
+            .and_then(|i| self.snapshot.groups.get(i))
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.snapshot.messages.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new(theme::icon_or(icon::MESSAGE, ""))
+                                .size(40.0)
+                                .color(theme::QUIET),
+                        );
+                        ui.label(
+                            RichText::new("no messages yet")
+                                .family(theme::light())
+                                .size(24.0)
+                                .color(theme::MUTED),
+                        );
+                        ui.label(RichText::new(format!("Say hi to #{group}.")).color(theme::MUTED));
+                    });
+                }
+                let mut previous: Option<(&str, bool)> = None;
+                for m in &self.snapshot.messages {
+                    // Several messages in a row from one person share a header.
+                    let follow_up = previous == Some((m.author.as_str(), m.mine));
+                    previous = Some((m.author.as_str(), m.mine));
+                    ui.add_space(if follow_up { 2.0 } else { 8.0 });
+                    let layout = if m.mine {
+                        Layout::right_to_left(Align::Min)
+                    } else {
+                        Layout::left_to_right(Align::Min)
+                    };
+                    ui.with_layout(layout, |ui| {
+                        if !m.mine {
+                            if follow_up {
+                                ui.add_space(30.0 + ui.spacing().item_spacing.x);
+                            } else {
+                                theme::avatar(ui, &m.author, 30.0, false);
+                            }
+                        }
+                        let fill = if m.mine {
+                            theme::MINE_FILL
+                        } else {
+                            theme::RAISED
+                        };
+                        let card = Frame::new()
+                            .fill(fill)
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width() * 0.7);
+                                ui.vertical(|ui| {
+                                    if !m.mine && !follow_up {
+                                        ui.label(
+                                            RichText::new(&m.author)
+                                                .small()
+                                                .family(theme::semibold())
+                                                .color(theme::person_color(&m.author)),
+                                        );
+                                    }
+                                    if let Some(c) = Self::message_body(ui, m) {
+                                        cmd = Some(c);
+                                    }
+                                });
+                            });
+                        // Your own messages carry the accent on their edge.
+                        if m.mine {
+                            let r = card.response.rect;
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(pos2(r.right() - 3.0, r.top()), r.max),
+                                0.0,
+                                theme::ACCENT,
+                            );
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+            });
+        if let Some(c) = cmd {
+            self.command(c);
+        }
+    }
+
+    /// Draws a message; returns a command for a button in it, if clicked.
+    fn message_body(ui: &mut egui::Ui, m: &MessageView) -> Option<String> {
+        if m.file.is_some() {
+            ui.label(
+                RichText::new(theme::with_icon(
+                    icon::DOCUMENT,
+                    &format!("Sent a file: {}", m.text),
+                ))
+                .color(theme::MUTED),
+            );
+        } else {
+            ui.label(&m.text);
+        }
+        None
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -972,224 +1398,294 @@ impl Gui {
         let mut send: Option<ToBackend> = None;
         let mut chosen_quality = None;
         let title = match dialog {
-            Dialog::NewGroup { .. } => "New group",
-            Dialog::Join { .. } => "Join a group",
-            Dialog::Ticket(_) => "Invite approved",
-            Dialog::Name { .. } => "Your name",
-            Dialog::ExportAccount { .. } => "Export account",
-            Dialog::Share { .. } => "Share screen",
+            Dialog::NewGroup { .. } => "new group",
+            Dialog::Join { .. } => "join a group",
+            Dialog::Ticket(_) => "invite approved",
+            Dialog::Name { .. } => "your name",
+            Dialog::ExportAccount { .. } => "move account to another pc",
+            Dialog::Share { .. } => "share screen",
         };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        // A one-time ticket must not vanish on a stray click.
+        let sticky = matches!(dialog, Dialog::Ticket(_));
+        let modal = egui::Modal::new(egui::Id::unique("dialog"))
+            .frame(
+                Frame::new()
+                    .fill(theme::DIALOG)
+                    .stroke(Stroke::new(1.0, theme::LINE)),
+            )
+            .backdrop_color(Color32::from_black_alpha(160))
             .show(ctx, |ui| {
-                ui.set_width(420.0);
-                match dialog {
-                    Dialog::NewGroup { name } => {
-                        ui.label("Name:");
-                        let r = ui.add(
-                            TextEdit::singleline(name)
-                                .hint_text("friends")
-                                .desired_width(f32::INFINITY),
-                        );
-                        // Focus once; re-focusing every frame would eat Enter.
-                        if name.is_empty() && !r.has_focus() && !r.lost_focus() {
-                            r.request_focus();
-                        }
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        ui.horizontal(|ui| {
-                            if ui.button("Create").clicked() || enter {
-                                send = Some(ToBackend::Command(format!("/create {}", name.trim())));
-                                close = true;
+                ui.set_width(460.0);
+                theme::hazard_strip(ui, 6.0);
+                Frame::new().inner_margin(Margin::same(20)).show(ui, |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .family(theme::light())
+                            .size(28.0)
+                            .color(theme::HEADING),
+                    );
+                    ui.add_space(6.0);
+                    match dialog {
+                        Dialog::NewGroup { name } => {
+                            ui.label(RichText::new("Name").color(theme::MUTED));
+                            let r = ui.add(
+                                TextEdit::singleline(name)
+                                    .hint_text("friends")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            // Focus once; re-focusing every frame would eat Enter.
+                            if name.is_empty() && !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
                             }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                    Dialog::Name { name } => {
-                        ui.label("The name your friends see:");
-                        let r = ui.add(
-                            TextEdit::singleline(name)
-                                .char_limit(32)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if name.is_empty() && !r.has_focus() && !r.lost_focus() {
-                            r.request_focus();
-                        }
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        ui.horizontal(|ui| {
-                            let ok = !name.trim().is_empty();
-                            if ui.add_enabled(ok, egui::Button::new("Save")).clicked()
-                                || (enter && ok)
-                            {
-                                send = Some(ToBackend::Command(format!("/name {}", name.trim())));
-                                close = true;
-                            }
-                            if ui.button("Later").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                    Dialog::Join { ticket } => {
-                        ui.label("Paste the ticket (starts with zc1) a friend sent you:");
-                        ui.add(
-                            TextEdit::multiline(ticket)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.horizontal(|ui| {
-                            let ok = ticket.trim().starts_with("zc1");
-                            if ui.add_enabled(ok, egui::Button::new("Join")).clicked() {
-                                send = Some(ToBackend::Command(format!("/join {}", ticket.trim())));
-                                close = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                    Dialog::Ticket(t) => {
-                        ui.label(
-                            "Send this one-time ticket to your friend. It is valid for 7 days.",
-                        );
-                        let mut shown = t.clone();
-                        ui.add(
-                            TextEdit::multiline(&mut shown)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Copy").clicked() {
-                                ui.ctx().copy_text(t.clone());
-                            }
-                            if ui.button("Close").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                    Dialog::Share {
-                        sources,
-                        pick,
-                        quality,
-                    } => {
-                        ui.label("Choose what to share:");
-                        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                            if sources.is_empty() {
-                                ui.label(
-                                    RichText::new("Nothing to share was found.")
-                                        .color(theme::MUTED),
-                                );
-                            }
-                            let mut heading = None;
-                            for (i, src) in sources.iter().enumerate() {
-                                let window = matches!(src.source, zc_video::Source::Window(_));
-                                if heading != Some(window) {
-                                    heading = Some(window);
-                                    ui.add_space(4.0);
-                                    let h = if window {
-                                        "Windows and apps"
-                                    } else {
-                                        "Screens"
-                                    };
-                                    ui.label(RichText::new(h).strong().color(theme::HEADING));
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let ok = !name.trim().is_empty();
+                                if theme::primary(ui, ok, "Create", 90.0).clicked() || (enter && ok)
+                                {
+                                    send = Some(ToBackend::Command(format!(
+                                        "/create {}",
+                                        name.trim()
+                                    )));
+                                    close = true;
                                 }
-                                let text = format!(
-                                    "{}  -  {}  ({}x{})",
-                                    shorten(&src.title, 48),
-                                    shorten(&src.detail, 24),
-                                    src.width,
-                                    src.height
-                                );
-                                if ui.selectable_label(*pick == Some(i), text).clicked() {
-                                    *pick = Some(i);
+                                if ui.button("Cancel").clicked() {
+                                    close = true;
                                 }
+                            });
+                        }
+                        Dialog::Name { name } => {
+                            ui.label(
+                                RichText::new("The name your friends see").color(theme::MUTED),
+                            );
+                            let r = ui.add(
+                                TextEdit::singleline(name)
+                                    .char_limit(32)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if name.is_empty() && !r.has_focus() && !r.lost_focus() {
+                                r.request_focus();
                             }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Quality:");
-                            egui::ComboBox::from_id_salt("share-quality")
-                                .selected_text(QUALITIES[*quality].1)
-                                .show_ui(ui, |ui| {
-                                    for (i, (_, label)) in QUALITIES.iter().enumerate() {
-                                        ui.selectable_value(quality, i, *label);
-                                    }
-                                });
-                        });
-                        ui.label(
-                            RichText::new(
-                                "A window is shared on its own: whatever covers it stays \
-                                 private. Minimized windows can't be shared.",
-                            )
-                            .small()
-                            .color(theme::MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            let picked = pick.and_then(|i| sources.get(i));
-                            if ui
-                                .add_enabled(picked.is_some(), egui::Button::new("Share"))
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let ok = !name.trim().is_empty();
+                                if theme::primary(ui, ok, "Save", 90.0).clicked() || (enter && ok) {
+                                    send =
+                                        Some(ToBackend::Command(format!("/name {}", name.trim())));
+                                    close = true;
+                                }
+                                if ui.button("Later").clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
+                        Dialog::Join { ticket } => {
+                            ui.label(
+                                RichText::new(
+                                    "Paste the ticket (starts with zc1) a friend sent you",
+                                )
+                                .color(theme::MUTED),
+                            );
+                            ui.add(
+                                TextEdit::multiline(ticket)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let ok = ticket.trim().starts_with("zc1");
+                                if theme::primary(ui, ok, "Join", 90.0).clicked() {
+                                    send = Some(ToBackend::Command(format!(
+                                        "/join {}",
+                                        ticket.trim()
+                                    )));
+                                    close = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
+                        Dialog::Ticket(t) => {
+                            ui.label(
+                                "Send this one-time ticket to your friend. It is valid for 7 days.",
+                            );
+                            let mut shown = t.clone();
+                            ui.add(
+                                TextEdit::multiline(&mut shown)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if theme::primary(
+                                    ui,
+                                    true,
+                                    theme::with_icon(icon::COPY, "Copy"),
+                                    90.0,
+                                )
                                 .clicked()
-                                && let Some(src) = picked
-                            {
-                                let q = QUALITIES[*quality].0;
-                                let line = match src.source {
-                                    zc_video::Source::Screen(id) => {
-                                        format!("/share {q} screen {id}")
+                                {
+                                    ui.ctx().copy_text(t.clone());
+                                }
+                                if ui.button("Close").clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
+                        Dialog::Share {
+                            sources,
+                            pick,
+                            quality,
+                        } => {
+                            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                if sources.is_empty() {
+                                    ui.label(
+                                        RichText::new("Nothing to share was found.")
+                                            .color(theme::MUTED),
+                                    );
+                                }
+                                let mut heading = None;
+                                for (i, src) in sources.iter().enumerate() {
+                                    let window = matches!(src.source, zc_video::Source::Window(_));
+                                    if heading != Some(window) {
+                                        heading = Some(window);
+                                        ui.add_space(4.0);
+                                        let h = if window {
+                                            "windows and apps"
+                                        } else {
+                                            "screens"
+                                        };
+                                        ui.label(
+                                            RichText::new(h)
+                                                .family(theme::light())
+                                                .size(18.0)
+                                                .color(theme::HEADING),
+                                        );
                                     }
-                                    zc_video::Source::Window(id) => {
-                                        format!("/share {q} window {id}")
+                                    let glyph = if window { icon::APP } else { icon::SCREEN };
+                                    let text = format!(
+                                        "{}  -  {}  ({}x{})",
+                                        shorten(&src.title, 44),
+                                        shorten(&src.detail, 22),
+                                        src.width,
+                                        src.height
+                                    );
+                                    let row = egui::Button::selectable(
+                                        *pick == Some(i),
+                                        theme::with_icon(glyph, &text),
+                                    )
+                                    .min_size(Vec2::new(ui.available_width(), 28.0))
+                                    .truncate();
+                                    if ui.add(row).clicked() {
+                                        *pick = Some(i);
                                     }
-                                    zc_video::Source::MainScreen => format!("/share {q}"),
-                                };
-                                send = Some(ToBackend::Command(line));
-                                chosen_quality = Some(*quality);
-                                close = true;
-                            }
-                            if ui.button("Refresh").clicked() {
-                                *sources = zc_video::sources();
-                                *pick = default_pick(sources);
-                            }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                        });
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Quality").color(theme::MUTED));
+                                egui::ComboBox::from_id_salt("share-quality")
+                                    .selected_text(QUALITIES[*quality].1)
+                                    .show_ui(ui, |ui| {
+                                        for (i, (_, label)) in QUALITIES.iter().enumerate() {
+                                            ui.selectable_value(quality, i, *label);
+                                        }
+                                    });
+                            });
+                            ui.label(
+                                RichText::new(
+                                    "A window is shared on its own: whatever covers it stays \
+                                     private. Minimized windows can't be shared.",
+                                )
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let picked = pick.and_then(|i| sources.get(i));
+                                if theme::primary(
+                                    ui,
+                                    picked.is_some(),
+                                    theme::with_icon(icon::SCREEN, "Share"),
+                                    90.0,
+                                )
+                                .clicked()
+                                    && let Some(src) = picked
+                                {
+                                    let q = QUALITIES[*quality].0;
+                                    let line = match src.source {
+                                        zc_video::Source::Screen(id) => {
+                                            format!("/share {q} screen {id}")
+                                        }
+                                        zc_video::Source::Window(id) => {
+                                            format!("/share {q} window {id}")
+                                        }
+                                        zc_video::Source::MainScreen => format!("/share {q}"),
+                                    };
+                                    send = Some(ToBackend::Command(line));
+                                    chosen_quality = Some(*quality);
+                                    close = true;
+                                }
+                                if ui
+                                    .button(theme::with_icon(icon::REFRESH, "Refresh"))
+                                    .clicked()
+                                {
+                                    *sources = zc_video::sources();
+                                    *pick = default_pick(sources);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
+                        Dialog::ExportAccount { path, pass } => {
+                            ui.label(
+                                "Saves your account (identity, groups and names) as one \
+                                 encrypted file. On the other PC choose \"Sign in with your \
+                                 account file\" and enter your passphrase. Use the account on \
+                                 one PC at a time.",
+                            );
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Save to").color(theme::MUTED));
+                            ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
+                            ui.label(RichText::new("Your passphrase").color(theme::MUTED));
+                            let r = ui.add(
+                                TextEdit::singleline(pass)
+                                    .password(true)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let ok = !pass.is_empty() && !path.trim().is_empty();
+                                if theme::primary(
+                                    ui,
+                                    ok,
+                                    theme::with_icon(icon::EXPORT, "Export"),
+                                    90.0,
+                                )
+                                .clicked()
+                                    || (enter && ok)
+                                {
+                                    send = Some(ToBackend::ExportAccount {
+                                        path: path.trim().to_string(),
+                                        passphrase: std::mem::take(pass),
+                                    });
+                                    close = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    close = true;
+                                }
+                            });
+                        }
                     }
-                    Dialog::ExportAccount { path, pass } => {
-                        ui.label(
-                            "Saves your account (identity, groups and names) as one encrypted \
-                             file. On the other PC choose \"Account from another PC\" and enter \
-                             your passphrase. Use the account on one PC at a time.",
-                        );
-                        ui.add_space(4.0);
-                        ui.label("Save to:");
-                        ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
-                        ui.label("Your passphrase:");
-                        let r = ui.add(
-                            TextEdit::singleline(pass)
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        );
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        ui.horizontal(|ui| {
-                            let ok = !pass.is_empty() && !path.trim().is_empty();
-                            if ui.add_enabled(ok, egui::Button::new("Export")).clicked()
-                                || (enter && ok)
-                            {
-                                send = Some(ToBackend::ExportAccount {
-                                    path: path.trim().to_string(),
-                                    passphrase: std::mem::take(pass),
-                                });
-                                close = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                close = true;
-                            }
-                        });
-                    }
-                }
+                });
             });
+        if modal.should_close() && !sticky {
+            close = true;
+        }
         if let Some(msg) = send {
             self.backend.send(msg);
         }
@@ -1200,26 +1696,142 @@ impl Gui {
             self.dialog = None;
         }
     }
+}
 
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<_> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
+/// An open vote: what, who, how far it got, and Yes/No until you vote.
+fn vote_card(ui: &mut egui::Ui, p: &ProposalView) -> Option<String> {
+    let mut cmd = None;
+    let card = Frame::new()
+        .fill(theme::RAISED)
+        .inner_margin(Margin {
+            left: 18,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::avatar(ui, &p.author, 26.0, false);
+                ui.label(
+                    RichText::new(format!("{} wants to {}", p.author, p.action))
+                        .color(theme::HEADING),
+                );
+            });
+            ui.label(
+                RichText::new(format!("Started {}", ago(p.created_unix)))
+                    .small()
+                    .color(theme::MUTED),
+            );
+            // How close it is to passing.
+            let width = ui.available_width().min(320.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
+            let done = (p.yes as f32 / p.needed.max(1) as f32).min(1.0);
+            ui.painter().rect_filled(rect, 0.0, theme::BG);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rect.min, Vec2::new(width * done, rect.height())),
+                0.0,
+                theme::ACCENT,
+            );
+            ui.label(
+                RichText::new(format!(
+                    "{} yes · {} no · {} yes needed to pass",
+                    p.yes, p.no, p.needed
+                ))
+                .small()
+                .color(theme::MUTED),
+            );
+            match p.my_vote {
+                Some(yes) => {
+                    let text = format!("You voted {}.", if yes { "yes" } else { "no" });
+                    ui.label(
+                        RichText::new(theme::with_icon(icon::CHECK, &text))
+                            .small()
+                            .color(theme::TALKING),
+                    );
+                }
+                None => {
+                    ui.horizontal(|ui| {
+                        if theme::primary(ui, true, theme::with_icon(icon::CHECK, "Yes"), 70.0)
+                            .clicked()
+                        {
+                            cmd = Some(format!("/vote {} yes", p.number));
+                        }
+                        if ui.button(theme::with_icon(icon::CLOSE, "No")).clicked() {
+                            cmd = Some(format!("/vote {} no", p.number));
+                        }
+                    });
+                }
+            }
         });
-        if dropped.is_empty() {
-            return;
-        }
-        if self.snapshot.current.is_none() {
-            self.note("Open a group first, then drop the file.".into(), true);
-            return;
-        }
-        for path in dropped {
-            self.command(format!("/file {}", path.display()));
-        }
+    // Hazard tape on the edge: this waits for a decision.
+    let r = card.response.rect;
+    ui.painter().extend(theme::stripes(
+        egui::Rect::from_min_max(r.left_top(), pos2(r.left() + 6.0, r.bottom())),
+        5.0,
+    ));
+    cmd
+}
+
+/// "5 min ago" and the like.
+fn ago(unix: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let s = now.saturating_sub(unix);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86_400 => format!("{} h ago", s / 3600),
+        86_400..172_800 => "yesterday".into(),
+        _ => format!("{} days ago", s / 86_400),
     }
+}
+
+/// A group in the list: yellow when it is the open one.
+fn group_row(ui: &mut egui::Ui, name: &str, members: usize, selected: bool) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, fg, sub) = if selected {
+            (theme::ACCENT, theme::ON_ACCENT, theme::ON_ACCENT)
+        } else if resp.hovered() {
+            (theme::RAISED, theme::HEADING, theme::MUTED)
+        } else {
+            (Color32::TRANSPARENT, theme::TEXT, theme::MUTED)
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, 0.0, fill);
+        let count = p.layout_no_wrap(
+            theme::with_icon(icon::PEOPLE, &members.to_string()),
+            FontId::proportional(12.0),
+            sub,
+        );
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            format!("# {name}"),
+            FontId::proportional(14.5),
+            fg,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(
+            (rect.width() - count.size().x - 30.0).max(10.0),
+        );
+        let title = p.layout_job(job);
+        p.galley(
+            pos2(rect.left() + 10.0, rect.center().y - title.size().y / 2.0),
+            title,
+            fg,
+        );
+        p.galley(
+            pos2(
+                rect.right() - 10.0 - count.size().x,
+                rect.center().y - count.size().y / 2.0,
+            ),
+            count,
+            sub,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn share_dialog(quality: usize) -> Dialog {
@@ -1300,18 +1912,6 @@ fn default_export_path() -> String {
     dir.join("ZeroCukru account.zca").display().to_string()
 }
 
-/// Opens the file manager with the saved file selected.
-fn show_in_folder(path: &str) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{path}"))
-        .spawn();
-    #[cfg(not(windows))]
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
-    }
-}
-
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_backend();
@@ -1327,7 +1927,6 @@ impl eframe::App for Gui {
                     self.fullscreen_ui(ui);
                     return;
                 }
-                self.handle_dropped_files(&ctx);
                 self.toolbar(ui);
                 self.status_bar(ui);
                 let _ = self.left_panel(ui);
@@ -1394,7 +1993,6 @@ mod tests {
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
-        gui.radio_link = "https://example.com/a/rather/long/link/to/some/song.mp3".into();
         gui.snapshot = Snapshot {
             me: "tim".into(),
             groups: vec![GroupView {
@@ -1411,6 +2009,7 @@ mod tests {
                 author: "tim".into(),
                 action: "invite someone new".into(),
                 status: "1 yes / 0 no, needs 2".into(),
+                ..Default::default()
             }],
             in_call: true,
             radio: Some(RadioView {
