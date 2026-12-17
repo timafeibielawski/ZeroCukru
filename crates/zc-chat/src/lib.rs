@@ -74,6 +74,9 @@ pub enum GroupPayload {
     SyncResponse {
         messages: Vec<Message>,
     },
+    /// Front-end signalling (voice presence, screen shares, the radio queue,
+    /// display names); opaque to this crate.
+    Signal(Vec<u8>),
 }
 
 impl GroupPayload {
@@ -177,6 +180,9 @@ impl ChannelLog {
     /// Messages the requester is missing. `visible_from_unix` enforces the
     /// history rule (DESIGN §5.2): a member only gets messages sent while
     /// they were a member, unless history sharing covered them.
+    ///
+    /// Times are whole seconds, so a message from the second someone joined
+    /// may predate them: it is withheld. They got it live if it came after.
     pub fn missing_for(
         &self,
         since_unix: u64,
@@ -184,9 +190,8 @@ impl ChannelLog {
         visible_from_unix: u64,
     ) -> Vec<Message> {
         let have: BTreeSet<_> = have.iter().collect();
-        let from = since_unix.max(visible_from_unix);
         self.messages()
-            .filter(|m| m.body.sent_unix >= from)
+            .filter(|m| m.body.sent_unix >= since_unix && m.body.sent_unix > visible_from_unix)
             .filter(|m| message_id(m).map(|id| !have.contains(&id)).unwrap_or(false))
             .cloned()
             .collect()
@@ -282,6 +287,8 @@ mod tests {
         let got = full.missing_for(since_unix, &have, joined);
         assert_eq!(got, vec![missed]);
         assert!(!got.contains(&early));
+        // Same second as the join: it may be from before, so it is withheld.
+        assert!(full.missing_for(0, &[], NOW).iter().all(|m| m != &early));
     }
 
     #[test]

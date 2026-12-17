@@ -1,11 +1,13 @@
 //! Application logic, independent of the UI: groups, invites by vote,
-//! encrypted chat with offline catch-up, and the file vault.
+//! encrypted chat with offline catch-up, the file vault, and signalling for
+//! voice, screen sharing and the radio (the media itself is in `media.rs`).
 //!
-//! The terminal front end in `main.rs` feeds it commands and network events
-//! and prints the lines it returns.
+//! Front ends feed it commands and network events and show the lines it
+//! returns; the window also draws from [`App::snapshot`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,10 +15,12 @@ use zc_chat::{ChannelLog, Content, DEFAULT_RETENTION_SECS, GroupPayload, Message
 use zc_core::crypto::SymmetricKey;
 use zc_core::governance::{self, Action, Outcome, Proposal, Vote};
 use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
-use zc_files::Vault;
+use zc_files::{FileId, Vault};
 use zc_net::{Config, Event, Node};
+use zc_video::Quality;
 
 use crate::AppResult;
+use crate::media::{Internal, Media, MediaShared};
 use crate::store::{self, Unlocked};
 
 const STATE_FILE: &str = "state.zc";
@@ -26,6 +30,8 @@ const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const SYNC_CHUNK: usize = 100;
 const MAX_PENDING: usize = 256;
 const MAX_RETRIES: u8 = 5;
+const MAX_NAME: usize = 32;
+const MAX_RADIO_QUEUE: usize = 50;
 
 /// Messages between peers on the main protocol.
 #[derive(Serialize, Deserialize)]
@@ -77,10 +83,95 @@ struct GroupState {
     messages: Vec<Message>,
 }
 
+/// The first state format, still read so older profiles open.
+#[derive(Serialize, Deserialize)]
+struct SavedV1 {
+    mls: Vec<u8>,
+    groups: BTreeMap<GroupId, GroupState>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     mls: Vec<u8>,
     groups: BTreeMap<GroupId, GroupState>,
+    /// Display names members chose for themselves.
+    names: BTreeMap<PeerId, String>,
+    my_name: String,
+}
+
+/// Group messages that coordinate the front end. Sent inside MLS, so they
+/// are encrypted and the sender is authenticated.
+#[derive(Serialize, Deserialize)]
+enum Signal {
+    /// My display name. Members answer a non-reply with their own name and
+    /// what they are doing (voice, screen, radio), so newcomers catch up.
+    Profile {
+        name: String,
+        reply: bool,
+    },
+    Voice {
+        on: bool,
+    },
+    /// `Some(quality)` while sharing my screen.
+    Screen {
+        quality: Option<String>,
+    },
+    /// To a streamer: start or stop sending me frames.
+    Watch {
+        on: bool,
+    },
+    /// To the DJ: add a link to the queue.
+    RadioAdd {
+        url: String,
+    },
+    /// From the DJ.
+    RadioState {
+        on: bool,
+        now: Option<String>,
+        loading: bool,
+        queue: Vec<String>,
+    },
+    RadioSkip,
+    RadioStop,
+    /// To the member who shared a file: please send it to me.
+    FileWant {
+        id: [u8; 32],
+    },
+}
+
+/// The radio as others see it.
+#[derive(Clone)]
+struct RadioInfo {
+    dj: PeerId,
+    now: Option<String>,
+    loading: bool,
+    queue: Vec<String>,
+}
+
+/// When we are the DJ.
+struct RadioHost {
+    group: GroupId,
+    queue: VecDeque<String>,
+    now: Option<String>,
+    loading: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileState {
+    /// Someone shared it; we can download it.
+    Available,
+    Requested,
+    /// In our vault; can be saved.
+    Ready,
+    Saved(String),
+    Failed(String),
+}
+
+/// What [`App::open`] hands back besides the app.
+pub struct Streams {
+    pub events: tokio::sync::mpsc::Receiver<Event>,
+    pub media: tokio::sync::mpsc::Receiver<zc_net::Media>,
+    pub internal: tokio::sync::mpsc::UnboundedReceiver<Internal>,
 }
 
 pub struct App {
@@ -89,12 +180,102 @@ pub struct App {
     dir: PathBuf,
     mls: MlsClient,
     node: Node,
-    vault: Vault,
+    vault: Arc<Vault>,
     groups: BTreeMap<GroupId, GroupState>,
     logs: HashMap<GroupId, ChannelLog>,
     current: Option<GroupId>,
     /// Messages that arrived before the commit they depend on.
     pending: Vec<(PeerId, Vec<u8>, u8)>,
+    names: BTreeMap<PeerId, String>,
+    my_name: String,
+    media: Media,
+    /// Who is in voice, per group (us included). Not saved.
+    voice: HashMap<GroupId, BTreeSet<PeerId>>,
+    /// Who shares a screen, per group, and at what quality.
+    screens: HashMap<GroupId, BTreeMap<PeerId, String>>,
+    radio: HashMap<GroupId, RadioInfo>,
+    radio_host: Option<RadioHost>,
+    downloads: HashMap<FileId, FileState>,
+    internal: tokio::sync::mpsc::UnboundedSender<Internal>,
+}
+
+/// Plain data for a front end to draw; no references into `App`.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    /// Our display name (or short id).
+    pub me: String,
+    pub my_id: String,
+    pub groups: Vec<GroupView>,
+    pub current: Option<usize>,
+    pub messages: Vec<MessageView>,
+    pub members: Vec<MemberView>,
+    pub proposals: Vec<ProposalView>,
+    /// We are in voice in the current group.
+    pub in_call: bool,
+    /// We are in voice in another group (its name).
+    pub call_elsewhere: Option<String>,
+    /// We share our screen in the current group: quality and viewer count.
+    pub sharing: Option<(String, usize)>,
+    /// Whose screen we watch: name and full id.
+    pub watching: Option<(String, String)>,
+    pub radio: Option<RadioView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemberView {
+    /// Full id, as `/watch` takes it.
+    pub id: String,
+    pub key: [u8; 32],
+    pub name: String,
+    pub me: bool,
+    pub in_voice: bool,
+    /// Sharing their screen, at this quality.
+    pub sharing: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RadioView {
+    pub dj: String,
+    pub dj_is_me: bool,
+    pub now: Option<String>,
+    pub loading: bool,
+    pub queue: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileView {
+    /// Hex id, as `/download` and `/save` take it.
+    pub id: String,
+    pub state: FileState,
+}
+
+#[derive(Clone, Debug)]
+pub struct GroupView {
+    pub name: String,
+    pub members: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MessageView {
+    pub author: String,
+    pub mine: bool,
+    pub text: String,
+    pub file: Option<FileView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposalView {
+    /// 1-based, as used by `/vote <n>`.
+    pub number: usize,
+    pub author: String,
+    pub action: String,
+    pub status: String,
+}
+
+/// Output lines that are chat messages (the window shows those from the
+/// snapshot instead).
+pub fn is_chat_line(line: &str) -> bool {
+    line.starts_with('[') && line.contains("] <")
 }
 
 pub fn now() -> u64 {
@@ -113,6 +294,51 @@ fn short(p: &PeerId) -> String {
     p.short()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_file_id(s: &str) -> AppResult<FileId> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return Err("bad file id".into());
+    }
+    let mut id = [0u8; 32];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| "bad file id")?;
+    }
+    Ok(FileId(id))
+}
+
+/// Trims a display name and drops control and direction-override
+/// characters, so names cannot reorder the text around them.
+fn clean_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && !zc_files::is_bidi_control(*c))
+        .take(MAX_NAME)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Where "Save" puts files: the user's Downloads folder.
+fn downloads_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let dir = home
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn quality_from(arg: &str) -> Quality {
+    match arg.trim() {
+        "1080" | "1080p" | "1080p30" => Quality::FULL_HD_30,
+        "1080p60" | "60" => Quality::FULL_HD_60,
+        _ => Quality::HD_30,
+    }
+}
+
 fn describe(action: &Action) -> String {
     match action {
         Action::Invite { .. } => "invite a new member".into(),
@@ -127,28 +353,54 @@ fn describe(action: &Action) -> String {
 }
 
 impl App {
-    pub async fn open(
-        dir: &Path,
-        unlocked: Unlocked,
-        net: Config,
-    ) -> AppResult<(App, tokio::sync::mpsc::Receiver<Event>)> {
+    pub async fn open(dir: &Path, unlocked: Unlocked, net: Config) -> AppResult<(App, Streams)> {
         let Unlocked {
             identity,
             storage_key: key,
         } = unlocked;
-        let (mls, groups) = match std::fs::read(dir.join(STATE_FILE)) {
+        let (mls, groups, names, my_name) = match std::fs::read(dir.join(STATE_FILE)) {
             Ok(sealed) => {
-                let saved: Saved =
-                    postcard::from_bytes(&crypto::open(&key, b"zc-app-state", &sealed)?)?;
-                (MlsClient::load(&identity, &key, &saved.mls)?, saved.groups)
+                let plain = crypto::open(&key, b"zc-app-state", &sealed)?;
+                let saved = match postcard::from_bytes::<Saved>(&plain) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let v1: SavedV1 = postcard::from_bytes(&plain)?;
+                        Saved {
+                            mls: v1.mls,
+                            groups: v1.groups,
+                            names: BTreeMap::new(),
+                            my_name: String::new(),
+                        }
+                    }
+                };
+                (
+                    MlsClient::load(&identity, &key, &saved.mls)?,
+                    saved.groups,
+                    saved.names,
+                    saved.my_name,
+                )
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (MlsClient::new(&identity)?, BTreeMap::new())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                MlsClient::new(&identity)?,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                String::new(),
+            ),
             Err(e) => return Err(e.into()),
         };
-        let vault = Vault::open(dir.join("vault"), &key)?;
-        let (node, events) = Node::spawn(&identity.secret(), net).await?;
+        let vault = Arc::new(Vault::open(dir.join("vault"), &key)?);
+        let zc_net::Spawned {
+            node,
+            events,
+            media: media_rx,
+        } = Node::spawn(&identity.secret(), net).await?;
+        let (internal, internal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let media = Media::new(
+            node.clone(),
+            identity.peer_id(),
+            vault.clone(),
+            internal.clone(),
+        );
         let mut logs = HashMap::new();
         for (g, st) in &groups {
             let mut log = ChannelLog::new(channel_of(*g));
@@ -169,16 +421,176 @@ impl App {
             groups,
             logs,
             pending: Vec::new(),
+            names,
+            my_name,
+            media,
+            voice: HashMap::new(),
+            screens: HashMap::new(),
+            radio: HashMap::new(),
+            radio_host: None,
+            downloads: HashMap::new(),
+            internal,
         };
         app.refresh_allowlist();
-        Ok((app, events))
+        Ok((
+            app,
+            Streams {
+                events,
+                media: media_rx,
+                internal: internal_rx,
+            },
+        ))
+    }
+
+    /// Talk levels, video frames and call controls for the window.
+    pub fn media_shared(&self) -> Arc<MediaShared> {
+        self.media.shared.clone()
+    }
+
+    fn name_of(&self, p: &PeerId) -> String {
+        if *p == self.peer_id() && !self.my_name.is_empty() {
+            return self.my_name.clone();
+        }
+        self.names.get(p).cloned().unwrap_or_else(|| short(p))
     }
 
     pub fn peer_id(&self) -> PeerId {
         self.identity.peer_id()
     }
 
-    pub async fn shutdown(&self) {
+    pub fn snapshot(&self) -> Snapshot {
+        let me = self.peer_id();
+        let groups = self
+            .groups
+            .iter()
+            .map(|(g, st)| GroupView {
+                name: st.name.clone(),
+                members: self.mls.members(*g).map(|m| m.len()).unwrap_or(0),
+            })
+            .collect();
+        let current = self
+            .current
+            .and_then(|c| self.groups.keys().position(|g| *g == c));
+        let call = self.media.call_group();
+        let mut snap = Snapshot {
+            me: self.name_of(&me),
+            my_id: me.to_string(),
+            groups,
+            current,
+            watching: self
+                .media
+                .watching()
+                .map(|(_, p)| (self.name_of(&p), p.to_string())),
+            ..Default::default()
+        };
+        let Some(g) = self.current else {
+            return snap;
+        };
+        snap.in_call = call == Some(g);
+        snap.call_elsewhere = call.filter(|c| *c != g).map(|c| self.group_label(c));
+        snap.sharing = self
+            .media
+            .sharing()
+            .filter(|(sg, _, _)| *sg == g)
+            .map(|(_, q, n)| (q.label(), n));
+        snap.messages = self
+            .logs
+            .get(&g)
+            .map(|log| {
+                log.messages()
+                    .map(|m| {
+                        let (text, file) = match &m.body.content {
+                            Content::Text(t) => (t.clone(), None),
+                            Content::File { id, name, size } => (
+                                format!("{name} ({})", human_size(*size)),
+                                Some(FileView {
+                                    id: hex(&id.0),
+                                    state: self.file_state(*id, m.author == me),
+                                }),
+                            ),
+                        };
+                        MessageView {
+                            author: self.name_of(&m.author),
+                            mine: m.author == me,
+                            text,
+                            file,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let voice = self.voice.get(&g);
+        let screens = self.screens.get(&g);
+        snap.members = self
+            .mls
+            .members(g)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| MemberView {
+                id: p.to_string(),
+                key: p.0,
+                name: self.name_of(p),
+                me: *p == me,
+                in_voice: voice.is_some_and(|v| v.contains(p)),
+                sharing: screens.and_then(|s| s.get(p).cloned()),
+            })
+            .collect();
+        let st = &self.groups[&g];
+        let active = self.active_members(g);
+        snap.proposals = self
+            .open_proposals(g)
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ProposalView {
+                number: i + 1,
+                author: self.name_of(&p.author),
+                action: describe(&p.body.action),
+                status: match governance::tally(p, &st.votes, &active, now()) {
+                    Outcome::Pending { yes, no, needed } => {
+                        format!("{yes} yes / {no} no, needs {needed}")
+                    }
+                    o => format!("{o:?}"),
+                },
+            })
+            .collect();
+        snap.radio = match &self.radio_host {
+            Some(h) if h.group == g => Some(RadioView {
+                dj: self.name_of(&me),
+                dj_is_me: true,
+                now: h.now.clone(),
+                loading: h.loading,
+                queue: h
+                    .queue
+                    .iter()
+                    .map(|u| zc_radio::title_from_url(u))
+                    .collect(),
+            }),
+            _ => self.radio.get(&g).map(|r| RadioView {
+                dj: self.name_of(&r.dj),
+                dj_is_me: false,
+                now: r.now.clone(),
+                loading: r.loading,
+                queue: r.queue.clone(),
+            }),
+        };
+        snap
+    }
+
+    fn file_state(&self, id: FileId, mine: bool) -> FileState {
+        match self.downloads.get(&id) {
+            Some(s @ (FileState::Saved(_) | FileState::Requested | FileState::Failed(_))) => {
+                s.clone()
+            }
+            _ if mine || self.vault.contains(id) => FileState::Ready,
+            _ => FileState::Available,
+        }
+    }
+
+    pub async fn shutdown(&mut self) {
+        self.voice_off();
+        self.share_off();
+        self.media.stop_watch();
+        self.media.radio_stop();
         self.node.shutdown().await;
     }
 
@@ -191,6 +603,8 @@ impl App {
         let saved = Saved {
             mls: self.mls.save(&self.key)?,
             groups: std::mem::take(&mut self.groups),
+            names: self.names.clone(),
+            my_name: self.my_name.clone(),
         };
         let bytes = postcard::to_allocvec(&saved);
         self.groups = saved.groups;
@@ -272,10 +686,26 @@ impl App {
         Ok(())
     }
 
+    fn send_signal(&mut self, g: GroupId, signal: &Signal, to: Option<PeerId>) -> AppResult<()> {
+        let payload = GroupPayload::Signal(postcard::to_allocvec(signal)?);
+        self.send_payload(g, &payload, to)
+    }
+
+    fn send_profile(&mut self, g: GroupId, to: Option<PeerId>, reply: bool) -> AppResult<()> {
+        let name = self.my_name.clone();
+        self.send_signal(g, &Signal::Profile { name, reply }, to)
+    }
+
     /// Ask every member for commits and messages we missed while offline.
     pub fn startup_sync(&mut self) -> AppResult<()> {
         let groups: Vec<_> = self.groups.keys().copied().collect();
         for g in groups {
+            for p in self.others(g) {
+                if let Some(a) = self.groups[&g].addrs.get(&p) {
+                    self.node.remember_addr(p, a);
+                }
+            }
+            self.send_profile(g, None, false)?;
             let epoch = self.mls.epoch(g)?;
             self.broadcast_wire(g, &Wire::CatchUp { group: g, epoch }, None);
             let since = now().saturating_sub(DEFAULT_RETENTION_SECS);
@@ -296,13 +726,15 @@ impl App {
         let who = if m.author == self.peer_id() {
             "you".to_string()
         } else {
-            short(&m.author)
+            self.name_of(&m.author)
         };
         match &m.body.content {
             Content::Text(t) => format!("[{}] <{who}> {t}", self.group_label(g)),
-            Content::File { name, size, .. } => format!(
-                "[{}] <{who}> shared file \"{name}\" ({size} bytes) — downloading arrives in milestone 3",
-                self.group_label(g)
+            Content::File { id, name, size } => format!(
+                "[{}] <{who}> shared file \"{name}\" ({}) — /download {}",
+                self.group_label(g),
+                human_size(*size),
+                hex(&id.0)
             ),
         }
     }
@@ -339,6 +771,20 @@ impl App {
             "vote" => self.cast_vote(rest)?,
             "join" => self.join(rest).await?,
             "file" => self.share_file(rest)?,
+            "download" => self.download(rest)?,
+            "save" => self.save_file(rest)?,
+            "name" => self.set_name(rest)?,
+            "voice" => match rest {
+                "off" => self.voice_off(),
+                _ => self.voice_on()?,
+            },
+            "share" => self.share_on(rest)?,
+            "unshare" => self.share_off(),
+            "watch" => self.watch(rest)?,
+            "unwatch" => self.unwatch()?,
+            "radio" => self.radio_add(rest)?,
+            "skip" => self.radio_skip()?,
+            "radiostop" => self.radio_stop()?,
             "say" => self.say(rest)?,
             other => vec![format!("unknown command /{other} — try /help")],
         };
@@ -421,6 +867,13 @@ impl App {
 
     fn say(&mut self, text: &str) -> AppResult<Vec<String>> {
         self.post(Content::Text(text.into()))
+    }
+
+    /// Sends text as-is, even if it starts with `/`.
+    pub fn send_text(&mut self, text: &str) -> AppResult<Vec<String>> {
+        let out = self.say(text)?;
+        self.save()?;
+        Ok(out)
     }
 
     fn post(&mut self, content: Content) -> AppResult<Vec<String>> {
@@ -641,8 +1094,12 @@ impl App {
         self.logs.insert(g, ChannelLog::new(channel_of(g)));
         self.current = Some(g);
         self.refresh_allowlist();
+        for (p, a) in &self.groups[&g].addrs {
+            self.node.remember_addr(*p, a);
+        }
         let req = self.logs[&g].sync_request(0);
         self.send_payload(g, &req, None)?;
+        self.send_profile(g, None, false)?;
         Ok(vec![format!(
             "Joined \"{name}\" with {} members.",
             self.mls.members(g)?.len()
@@ -705,6 +1162,7 @@ impl App {
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         st.used_tokens.insert(token);
         st.joined.insert(from, now());
+        self.node.remember_addr(from, &req.addr);
         st.addrs.insert(from, req.addr);
         st.commits.push((epoch, commit.clone()));
         let mut addrs = st.addrs.clone();
@@ -763,6 +1221,19 @@ impl App {
             Incoming::MembershipChanged => self.membership_changed(g, bytes),
             Incoming::Removed => {
                 let name = self.group_label(g);
+                if self.media.call_group() == Some(g) {
+                    self.media.leave_call();
+                }
+                if self.media.sharing().is_some_and(|s| s.0 == g) {
+                    self.media.stop_share();
+                }
+                if self.media.watching().is_some_and(|w| w.0 == g) {
+                    self.media.stop_watch();
+                }
+                if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
+                    self.radio_host = None;
+                    self.media.radio_stop();
+                }
                 self.groups.remove(&g);
                 self.logs.remove(&g);
                 if self.current == Some(g) {
@@ -899,6 +1370,568 @@ impl App {
                     out.extend(self.evaluate(g)?);
                 }
             }
+            GroupPayload::Signal(bytes) => {
+                if let Ok(sig) = postcard::from_bytes::<Signal>(&bytes) {
+                    out.extend(self.on_signal(g, sender, sig)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Voice, screen sharing, the radio, files and names.
+impl App {
+    pub fn media_event(&mut self, m: zc_net::Media) {
+        match m {
+            zc_net::Media::Datagram { from, data } => self.media.on_datagram(from, &data),
+            zc_net::Media::Frame { from, data } => self.media.on_frame(from, data),
+            zc_net::Media::File { from, stream } => self.media.on_file(from, stream),
+        }
+    }
+
+    pub fn internal_event(&mut self, ev: Internal) -> AppResult<Vec<String>> {
+        let out = match ev {
+            Internal::RadioFetched { group, url, result } => {
+                let Some(h) = self.radio_host.as_mut().filter(|h| h.group == group) else {
+                    return Ok(vec![]);
+                };
+                match result {
+                    Ok(track) => {
+                        h.now = Some(track.title.clone());
+                        h.loading = false;
+                        let line = format!("Radio: now playing \"{}\".", track.title);
+                        self.media.radio_play(group, track);
+                        self.broadcast_radio()?;
+                        vec![line]
+                    }
+                    Err(e) => {
+                        let mut out = vec![format!("Radio: can't play {url}: {e}")];
+                        out.extend(self.radio_next()?);
+                        out
+                    }
+                }
+            }
+            Internal::RadioEnded { group, error } => {
+                if !self.radio_host.as_ref().is_some_and(|h| h.group == group) {
+                    return Ok(vec![]);
+                }
+                let mut out = vec![];
+                if let Some(e) = error {
+                    out.push(format!("Radio: {e}"));
+                }
+                out.extend(self.radio_next()?);
+                out
+            }
+            Internal::FileReceived { id, result } => match result {
+                Ok(()) => {
+                    self.downloads.insert(id, FileState::Ready);
+                    vec!["Download finished. Use Save to put it in your Downloads folder.".into()]
+                }
+                Err(e) => {
+                    self.downloads.insert(id, FileState::Failed(e.clone()));
+                    vec![format!("Download failed: {e}")]
+                }
+            },
+            Internal::FileSent { name, to, result } => match result {
+                Ok(()) => vec![format!("Sent \"{name}\" to {}.", self.name_of(&to))],
+                Err(e) => vec![format!(
+                    "Sending a file to {} failed: {e}",
+                    self.name_of(&to)
+                )],
+            },
+        };
+        self.save()?;
+        Ok(out)
+    }
+
+    fn set_name(&mut self, name: &str) -> AppResult<Vec<String>> {
+        let name = clean_name(name);
+        if name.is_empty() {
+            return Err("usage: /name <your name>".into());
+        }
+        self.my_name = name.clone();
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        for g in groups {
+            self.send_profile(g, None, true)?;
+        }
+        Ok(vec![format!("Others now see you as \"{name}\".")])
+    }
+
+    fn sync_voice_targets(&mut self, g: GroupId) {
+        let me = self.peer_id();
+        let peers = self
+            .voice
+            .get(&g)
+            .map(|v| v.iter().filter(|p| **p != me).copied().collect())
+            .unwrap_or_default();
+        self.media.set_voice_peers(g, peers);
+    }
+
+    fn voice_on(&mut self) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        if self.media.call_group() == Some(g) {
+            return Ok(vec!["You are already in voice here.".into()]);
+        }
+        self.voice_off();
+        let me = self.peer_id();
+        self.voice.entry(g).or_default().insert(me);
+        self.sync_voice_targets(g);
+        if let Err(e) = self.media.join_call(g) {
+            self.voice.entry(g).or_default().remove(&me);
+            return Err(format!("can't start voice: {e}").into());
+        }
+        self.send_signal(g, &Signal::Voice { on: true }, None)?;
+        Ok(vec![format!(
+            "Joined voice in \"{}\". Use headphones: echo cancellation is not in yet.",
+            self.group_label(g)
+        )])
+    }
+
+    fn voice_off(&mut self) -> Vec<String> {
+        let Some(g) = self.media.call_group() else {
+            return vec![];
+        };
+        self.media.leave_call();
+        let me = self.peer_id();
+        if let Some(v) = self.voice.get_mut(&g) {
+            v.remove(&me);
+        }
+        let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
+        vec!["Left voice.".into()]
+    }
+
+    fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let q = quality_from(arg);
+        self.media
+            .start_share(g, q)
+            .map_err(|e| format!("can't share the screen: {e}"))?;
+        let me = self.peer_id();
+        self.screens.entry(g).or_default().insert(me, q.label());
+        self.send_signal(
+            g,
+            &Signal::Screen {
+                quality: Some(q.label()),
+            },
+            None,
+        )?;
+        Ok(vec![format!(
+            "Sharing your screen at {}. Members can click Watch.",
+            q.label()
+        )])
+    }
+
+    fn share_off(&mut self) -> Vec<String> {
+        let Some((g, _, _)) = self.media.sharing() else {
+            return vec![];
+        };
+        self.media.stop_share();
+        let me = self.peer_id();
+        if let Some(s) = self.screens.get_mut(&g) {
+            s.remove(&me);
+        }
+        let _ = self.send_signal(g, &Signal::Screen { quality: None }, None);
+        vec!["Stopped sharing your screen.".into()]
+    }
+
+    fn watch(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let peer: PeerId = arg
+            .trim()
+            .parse()
+            .map_err(|_| "usage: /watch <member id>")?;
+        if !self.screens.get(&g).is_some_and(|s| s.contains_key(&peer)) {
+            return Err("that member is not sharing a screen".into());
+        }
+        self.unwatch()?;
+        self.media.watch(g, peer);
+        self.send_signal(g, &Signal::Watch { on: true }, Some(peer))?;
+        Ok(vec![format!("Watching {}'s screen.", self.name_of(&peer))])
+    }
+
+    fn unwatch(&mut self) -> AppResult<Vec<String>> {
+        let Some((g, peer)) = self.media.watching() else {
+            return Ok(vec![]);
+        };
+        self.media.stop_watch();
+        if self.groups.contains_key(&g) {
+            self.send_signal(g, &Signal::Watch { on: false }, Some(peer))?;
+        }
+        Ok(vec![])
+    }
+
+    fn download(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let id = parse_file_id(arg)?;
+        let me = self.peer_id();
+        let (author, name, size) = self.logs[&g]
+            .messages()
+            .find_map(|m| match &m.body.content {
+                Content::File {
+                    id: fid,
+                    name,
+                    size,
+                } if *fid == id => Some((m.author, name.clone(), *size)),
+                _ => None,
+            })
+            .ok_or("no such file in this group")?;
+        if author == me || self.vault.contains(id) {
+            self.downloads.insert(id, FileState::Ready);
+            return Ok(vec!["You already have this file; use Save.".into()]);
+        }
+        self.media.expect_file(id, author, name.clone(), size);
+        self.downloads.insert(id, FileState::Requested);
+        self.send_signal(g, &Signal::FileWant { id: id.0 }, Some(author))?;
+        Ok(vec![format!(
+            "Asked {} for \"{name}\". It arrives while they are online.",
+            self.name_of(&author)
+        )])
+    }
+
+    fn save_file(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let id = parse_file_id(arg)?;
+        let exported = self.vault.export(id, &downloads_dir())?;
+        let path = exported.path.display().to_string();
+        self.downloads.insert(id, FileState::Saved(path.clone()));
+        let mut out = vec![format!("Saved to {path}")];
+        if exported.risky {
+            out.push(
+                "Careful: this file type can run code. Only open it if you trust the sender."
+                    .into(),
+            );
+        }
+        Ok(out)
+    }
+
+    // ---- radio ------------------------------------------------------------
+
+    fn radio_add(&mut self, url: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let url = url.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("usage: /radio <https link to a song>".into());
+        }
+        let me = self.peer_id();
+        if let Some(info) = self.radio.get(&g)
+            && info.dj != me
+            && self.radio_host.as_ref().is_none_or(|h| h.group != g)
+        {
+            let dj = info.dj;
+            self.send_signal(g, &Signal::RadioAdd { url: url.into() }, Some(dj))?;
+            return Ok(vec![format!("Sent to the DJ, {}.", self.name_of(&dj))]);
+        }
+        match &mut self.radio_host {
+            Some(h) if h.group != g => {
+                return Err("you are already the DJ in another group".into());
+            }
+            Some(h) => {
+                if h.queue.len() >= MAX_RADIO_QUEUE {
+                    return Err("the queue is full".into());
+                }
+                h.queue.push_back(url.into());
+            }
+            None => {
+                self.radio_host = Some(RadioHost {
+                    group: g,
+                    queue: VecDeque::from([url.to_string()]),
+                    now: None,
+                    loading: false,
+                });
+            }
+        }
+        let idle = self
+            .radio_host
+            .as_ref()
+            .is_some_and(|h| h.now.is_none() && !h.loading);
+        let mut out = vec![];
+        if idle {
+            out.extend(self.radio_next()?);
+            out.push(
+                "You are the DJ. People in voice hear the radio; others join voice to listen."
+                    .into(),
+            );
+        } else {
+            self.broadcast_radio()?;
+            out.push("Added to the radio queue.".into());
+        }
+        Ok(out)
+    }
+
+    /// Starts the next queued link (we are the DJ).
+    fn radio_next(&mut self) -> AppResult<Vec<String>> {
+        self.media.radio_stop();
+        let Some(h) = self.radio_host.as_mut() else {
+            return Ok(vec![]);
+        };
+        let Some(url) = h.queue.pop_front() else {
+            h.now = None;
+            h.loading = false;
+            self.broadcast_radio()?;
+            return Ok(vec!["Radio: the queue is empty.".into()]);
+        };
+        h.now = Some(zc_radio::title_from_url(&url));
+        h.loading = true;
+        let group = h.group;
+        let internal = self.internal.clone();
+        tokio::spawn(async move {
+            let result = zc_radio::fetch(&url).await.map_err(|e| e.to_string());
+            let _ = internal.send(Internal::RadioFetched { group, url, result });
+        });
+        self.broadcast_radio()?;
+        Ok(vec![])
+    }
+
+    fn broadcast_radio(&mut self) -> AppResult<()> {
+        let Some(h) = &self.radio_host else {
+            return Ok(());
+        };
+        let g = h.group;
+        let state = Signal::RadioState {
+            on: true,
+            now: h.now.clone(),
+            loading: h.loading,
+            queue: h
+                .queue
+                .iter()
+                .map(|u| zc_radio::title_from_url(u))
+                .collect(),
+        };
+        self.send_signal(g, &state, None)
+    }
+
+    fn radio_dj(&self, g: GroupId) -> Option<PeerId> {
+        if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
+            return Some(self.peer_id());
+        }
+        self.radio.get(&g).map(|r| r.dj)
+    }
+
+    fn radio_skip(&mut self) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        match self.radio_dj(g) {
+            Some(dj) if dj == self.peer_id() => self.radio_next(),
+            Some(dj) => {
+                self.send_signal(g, &Signal::RadioSkip, Some(dj))?;
+                Ok(vec![])
+            }
+            None => Err("the radio is off".into()),
+        }
+    }
+
+    fn radio_stop(&mut self) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        match self.radio_dj(g) {
+            Some(dj) if dj == self.peer_id() => {
+                self.media.radio_stop();
+                self.radio_host = None;
+                self.send_signal(
+                    g,
+                    &Signal::RadioState {
+                        on: false,
+                        now: None,
+                        loading: false,
+                        queue: vec![],
+                    },
+                    None,
+                )?;
+                Ok(vec!["Radio stopped.".into()])
+            }
+            Some(dj) => {
+                self.send_signal(g, &Signal::RadioStop, Some(dj))?;
+                Ok(vec![])
+            }
+            None => Err("the radio is off".into()),
+        }
+    }
+
+    // ---- signals ----------------------------------------------------------
+
+    fn forget_activity(&mut self, g: GroupId, p: PeerId) {
+        if self.voice.get_mut(&g).is_some_and(|v| v.remove(&p)) {
+            self.sync_voice_targets(g);
+        }
+        if let Some(s) = self.screens.get_mut(&g) {
+            s.remove(&p);
+        }
+        if self.media.watching() == Some((g, p)) {
+            self.media.stop_watch();
+        }
+        self.media.remove_viewer(p);
+        if self.radio.get(&g).is_some_and(|r| r.dj == p) {
+            self.radio.remove(&g);
+            self.media.set_dj(g, None);
+        }
+    }
+
+    fn on_signal(&mut self, g: GroupId, sender: PeerId, sig: Signal) -> AppResult<Vec<String>> {
+        let me = self.peer_id();
+        let mut out = vec![];
+        match sig {
+            Signal::Profile { name, reply } => {
+                let name = clean_name(&name);
+                if !name.is_empty() {
+                    self.names.insert(sender, name);
+                }
+                if !reply {
+                    // They just came online or joined, so whatever we thought
+                    // they were doing (voice, screen, radio) is over.
+                    self.forget_activity(g, sender);
+                    // Tell them who we are and what we are doing.
+                    self.send_profile(g, Some(sender), true)?;
+                    if self.media.call_group() == Some(g) {
+                        self.send_signal(g, &Signal::Voice { on: true }, Some(sender))?;
+                    }
+                    if let Some((sg, q, _)) = self.media.sharing()
+                        && sg == g
+                    {
+                        let quality = Some(q.label());
+                        self.send_signal(g, &Signal::Screen { quality }, Some(sender))?;
+                    }
+                    if let Some(h) = &self.radio_host
+                        && h.group == g
+                    {
+                        let state = Signal::RadioState {
+                            on: true,
+                            now: h.now.clone(),
+                            loading: h.loading,
+                            queue: h
+                                .queue
+                                .iter()
+                                .map(|u| zc_radio::title_from_url(u))
+                                .collect(),
+                        };
+                        self.send_signal(g, &state, Some(sender))?;
+                    }
+                }
+            }
+            Signal::Voice { on } => {
+                let set = self.voice.entry(g).or_default();
+                let changed = if on {
+                    set.insert(sender)
+                } else {
+                    set.remove(&sender)
+                };
+                self.sync_voice_targets(g);
+                if changed {
+                    let what = if on { "joined" } else { "left" };
+                    out.push(format!("{} {what} voice.", self.name_of(&sender)));
+                    // A newcomer learns that we are here too.
+                    if on && self.media.call_group() == Some(g) {
+                        self.send_signal(g, &Signal::Voice { on: true }, Some(sender))?;
+                    }
+                }
+            }
+            Signal::Screen { quality } => {
+                let screens = self.screens.entry(g).or_default();
+                match quality {
+                    Some(q) => {
+                        if screens.insert(sender, q).is_none() {
+                            out.push(format!(
+                                "{} is sharing their screen.",
+                                self.name_of(&sender)
+                            ));
+                        }
+                    }
+                    None => {
+                        screens.remove(&sender);
+                        if self.media.watching() == Some((g, sender)) {
+                            self.media.stop_watch();
+                            out.push(format!("{} stopped sharing.", self.name_of(&sender)));
+                        }
+                    }
+                }
+            }
+            Signal::Watch { on } => {
+                if on {
+                    self.media.add_viewer(g, sender);
+                    out.push(format!(
+                        "{} is watching your screen.",
+                        self.name_of(&sender)
+                    ));
+                } else {
+                    self.media.remove_viewer(sender);
+                }
+            }
+            Signal::RadioAdd { url } => {
+                if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
+                    let who = self.name_of(&sender);
+                    let prev = self.current;
+                    self.current = Some(g);
+                    let r = self.radio_add(&url);
+                    self.current = prev;
+                    r?;
+                    out.push(format!("{who} added a song to the radio."));
+                }
+            }
+            Signal::RadioState {
+                on,
+                now,
+                loading,
+                queue,
+            } => {
+                if on {
+                    let started = !self.radio.contains_key(&g);
+                    self.media.set_dj(g, Some(sender));
+                    self.radio.insert(
+                        g,
+                        RadioInfo {
+                            dj: sender,
+                            now,
+                            loading,
+                            queue,
+                        },
+                    );
+                    if started {
+                        out.push(format!("{} started the radio.", self.name_of(&sender)));
+                    }
+                } else if self.radio.get(&g).is_some_and(|r| r.dj == sender) {
+                    self.radio.remove(&g);
+                    self.media.set_dj(g, None);
+                    out.push("The radio stopped.".into());
+                }
+            }
+            Signal::RadioSkip => {
+                if self.radio_dj(g) == Some(me) {
+                    out.extend(self.radio_next()?);
+                }
+            }
+            Signal::RadioStop => {
+                if self.radio_dj(g) == Some(me) {
+                    let prev = self.current;
+                    self.current = Some(g);
+                    let r = self.radio_stop();
+                    self.current = prev;
+                    out.extend(r?);
+                }
+            }
+            Signal::FileWant { id } => {
+                let id = FileId(id);
+                let shared_by_me = self.logs.get(&g).is_some_and(|log| {
+                    log.messages().any(|m| {
+                        m.author == me
+                            && matches!(&m.body.content, Content::File { id: fid, .. } if *fid == id)
+                    })
+                });
+                if shared_by_me && self.vault.contains(id) {
+                    self.media.send_file(sender, id);
+                }
+            }
         }
         Ok(out)
     }
@@ -916,6 +1949,12 @@ Commands:
   /members            list members of the current group
   /history            show the current group's messages
   /file <path>        share a file (stored in your encrypted vault)
+  /download <id>      fetch a shared file; /save <id> writes it to Downloads
+  /name <name>        set the name others see
+  /voice [off]        join (or leave) voice in the current group
+  /share [720|1080|1080p60], /unshare   share your screen
+  /watch <member id>, /unwatch          watch a member's screen
+  /radio <link>       queue a song; /skip, /radiostop
   /backup <path>      write a passphrase-protected identity backup
   /whoami             show your peer id
   /quit               exit";

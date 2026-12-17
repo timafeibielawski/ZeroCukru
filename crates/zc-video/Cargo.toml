@@ -2,5 +2,10 @@
 name = "zc-video"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
+openh264 = "0.9"
+xcap = { version = "0.10", features = ["wgc"] }
+thiserror = "2.0.21"
+tracing = "0.1.45"

@@ -17,7 +17,7 @@ const MAX_LEN: usize = 200;
 
 /// Characters that reorder text on screen and can disguise an extension,
 /// e.g. `invoice\u{202E}fdp.exe` displays as `invoiceexe.pdf`.
-fn is_bidi_control(c: char) -> bool {
+pub fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}')
 }
 

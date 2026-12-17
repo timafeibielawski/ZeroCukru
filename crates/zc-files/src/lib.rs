@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use zc_core::crypto::{self, KEY_LEN};
 
 mod names;
-pub use names::{is_risky, sanitize_filename};
+pub use names::{is_bidi_control, is_risky, sanitize_filename};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -1,0 +1,65 @@
+<!--
+  ZeroCukru MSI (WiX 4+ schema). Build with packaging/windows/build-msi.ps1.
+
+  Per-user install: no admin rights or UAC prompt, files go to
+  %LOCALAPPDATA%\Programs\ZeroCukru. User data stays in %APPDATA%\ZeroCukru
+  and is left in place on uninstall, so reinstalling keeps your identity.
+
+  UpgradeCode must never change: it is how Windows knows a new MSI replaces
+  an older ZeroCukru install.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="ZeroCukru"
+           Manufacturer="ZeroCukru contributors"
+           Version="$(var.Version)"
+           UpgradeCode="47AB7A29-11BD-4885-A544-6B65DB891511"
+           Scope="perUser"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ZeroCukru is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPCOMMENTS" Value="Peer-to-peer encrypted chat for friends." />
+
+    <!-- Per-user installs can't write to Program Files, so install under
+         %LOCALAPPDATA%\Programs like other per-user apps. Files in the user
+         profile need a registry key path and explicit folder removal. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="ZeroCukru" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="MenuFolder" Name="ZeroCukru" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExe" Guid="EF86016A-344A-4837-B7F2-DFAD719757DC">
+        <File Id="ZeroCukruExe" Source="$(var.ExePath)" />
+        <File Id="ZeroCukruCliExe" Source="$(var.CliExePath)" />
+        <File Id="LicenseTxt" Source="$(var.LicensePath)" Name="LICENSE.txt" />
+        <!-- Lets you run `zerocukru-cli` from any terminal; removed on uninstall. -->
+        <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]"
+                     Action="set" Part="last" System="no" Permanent="no" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveUserProgramsFolder" Directory="UserProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\ZeroCukru" Name="Installed"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="MenuFolder">
+      <Shortcut Id="AppShortcut" Name="ZeroCukru" Target="[#ZeroCukruExe]"
+                WorkingDirectory="INSTALLFOLDER" Description="Peer-to-peer encrypted chat" />
+      <RemoveFolder Id="RemoveMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\ZeroCukru" Name="StartMenuShortcut"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="ZeroCukru">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

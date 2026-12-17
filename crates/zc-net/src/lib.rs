@@ -7,13 +7,20 @@
 //!   can ask to join without being on the allowlist yet.
 //!
 //! Every message is sent on its own QUIC stream, so one slow message never
-//! blocks the next and the stream end marks the message end.
+//! blocks the next and the stream end marks the message end. The first byte
+//! of a stream says what it carries (see [`StreamKind`]).
+//!
+//! Media (voice, radio, video, files) goes straight between the two members
+//! over the same connection, so the QUIC/TLS keys bound to their identities
+//! make it end-to-end encrypted. Voice and radio use unreliable datagrams.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+pub use bytes::Bytes;
 use iroh::endpoint::{Connection, presets};
+pub use iroh::endpoint::{RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
 use tokio::sync::{mpsc, oneshot};
@@ -23,7 +30,19 @@ pub const MAIN_ALPN: &[u8] = b"zerocukru/main/1";
 pub const JOIN_ALPN: &[u8] = b"zerocukru/join/1";
 /// Upper bound on one message; larger data (files) goes through blob transfer.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
+/// Upper bound on one reliable media frame (a compressed video frame).
+pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_JOIN_MESSAGE: usize = 64 * 1024;
+/// Media waiting for the app; when full, new media is dropped rather than
+/// delaying chat.
+const MEDIA_QUEUE: usize = 1024;
+
+#[repr(u8)]
+enum StreamKind {
+    Message = 0,
+    Frame = 1,
+    File = 2,
+}
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +76,17 @@ pub enum Event {
     },
 }
 
+/// Real-time traffic, kept apart from [`Event`] so it never waits behind
+/// chat processing.
+pub enum Media {
+    /// Unreliable and small: voice and radio packets.
+    Datagram { from: PeerId, data: Bytes },
+    /// Reliable, up to [`MAX_FRAME`]: video frames.
+    Frame { from: PeerId, data: Vec<u8> },
+    /// A file someone is sending us; the receiver reads (or drops) it.
+    File { from: PeerId, stream: RecvStream },
+}
+
 pub struct Config {
     /// Use public relays and address lookup. Off for local tests, which then
     /// connect over direct addresses only.
@@ -73,6 +103,10 @@ impl Default for Config {
 struct Shared {
     allow: RwLock<HashSet<PeerId>>,
     conns: Mutex<HashMap<PeerId, Connection>>,
+    /// Last known address per peer, used when connecting later.
+    addrs: Mutex<HashMap<PeerId, EndpointAddr>>,
+    /// Peers we are connecting to in the background.
+    dialing: Mutex<HashSet<PeerId>>,
 }
 
 #[derive(Clone)]
@@ -80,6 +114,16 @@ pub struct Node {
     router: Router,
     shared: Arc<Shared>,
     events: mpsc::Sender<Event>,
+    media: mpsc::Sender<Media>,
+    /// Lets audio and capture threads (outside tokio) send datagrams.
+    rt: tokio::runtime::Handle,
+}
+
+/// What [`Node::spawn`] hands back.
+pub struct Spawned {
+    pub node: Node,
+    pub events: mpsc::Receiver<Event>,
+    pub media: mpsc::Receiver<Media>,
 }
 
 fn peer_of(key: PublicKey) -> PeerId {
@@ -93,7 +137,7 @@ fn key_of(peer: PeerId) -> Result<PublicKey> {
 impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
     /// id equals our [`PeerId`].
-    pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<(Node, mpsc::Receiver<Event>)> {
+    pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
         let builder = if config.use_relays {
             Endpoint::builder(presets::N0)
         } else {
@@ -105,6 +149,7 @@ impl Node {
             .await
             .map_err(net)?;
         let (tx, rx) = mpsc::channel(256);
+        let (media_tx, media_rx) = mpsc::channel(MEDIA_QUEUE);
         let shared = Arc::new(Shared::default());
         let router = Router::builder(endpoint)
             .accept(
@@ -112,18 +157,22 @@ impl Node {
                 MainProtocol {
                     shared: shared.clone(),
                     events: tx.clone(),
+                    media: media_tx.clone(),
                 },
             )
             .accept(JOIN_ALPN, JoinProtocol { events: tx.clone() })
             .spawn();
-        Ok((
-            Node {
+        Ok(Spawned {
+            node: Node {
                 router,
                 shared,
                 events: tx,
+                media: media_tx,
+                rt: tokio::runtime::Handle::current(),
             },
-            rx,
-        ))
+            events: rx,
+            media: media_rx,
+        })
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -165,9 +214,22 @@ impl Node {
         {
             return Ok(c.clone());
         }
-        let addr = addr.unwrap_or_else(|| {
-            EndpointAddr::new(key_of(peer).expect("allowed peers have valid keys"))
-        });
+        let addr = match addr {
+            Some(a) => {
+                self.shared.addrs.lock().unwrap().insert(peer, a.clone());
+                a
+            }
+            None => self
+                .shared
+                .addrs
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .cloned()
+                .unwrap_or_else(|| {
+                    EndpointAddr::new(key_of(peer).expect("allowed peers have valid keys"))
+                }),
+        };
         let conn = self
             .router
             .endpoint()
@@ -175,8 +237,85 @@ impl Node {
             .await
             .map_err(net)?;
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        tokio::spawn(read_loop(conn.clone(), peer, self.events.clone()));
+        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
+        tokio::spawn(read_loop(
+            conn.clone(),
+            peer,
+            self.events.clone(),
+            self.media.clone(),
+        ));
         Ok(conn)
+    }
+
+    /// Remembers where a peer can be reached, for later connections.
+    pub fn remember_addr(&self, peer: PeerId, addr: &[u8]) {
+        if let Ok(a) = decode_addr(addr) {
+            self.shared.addrs.lock().unwrap().insert(peer, a);
+        }
+    }
+
+    fn open_connection(&self, peer: &PeerId) -> Option<Connection> {
+        self.shared
+            .conns
+            .lock()
+            .unwrap()
+            .get(peer)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+    }
+
+    /// Connects in the background if there is no open connection yet.
+    pub fn warm_up(&self, peer: PeerId) {
+        if self.open_connection(&peer).is_some() || !self.is_allowed(&peer) {
+            return;
+        }
+        if !self.shared.dialing.lock().unwrap().insert(peer) {
+            return;
+        }
+        let node = self.clone();
+        self.rt.spawn(async move {
+            let _ = node.connection(peer, None).await;
+            node.shared.dialing.lock().unwrap().remove(&peer);
+        });
+    }
+
+    /// Sends an unreliable datagram without waiting; callable from any
+    /// thread. With no open connection yet it starts one and drops this
+    /// packet, which real-time audio tolerates.
+    pub fn send_datagram(&self, peer: PeerId, data: Bytes) {
+        match self.open_connection(&peer) {
+            Some(c) => {
+                let _ = c.send_datagram(data);
+            }
+            None => self.warm_up(peer),
+        }
+    }
+
+    /// Sends one reliable media frame on its own stream.
+    pub async fn send_frame(&self, peer: PeerId, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_FRAME {
+            return Err(Error::Net("frame too large".into()));
+        }
+        self.send_stream(peer, StreamKind::Frame, data).await
+    }
+
+    /// Opens a stream for sending a file; the caller writes and finishes it.
+    pub async fn open_file(&self, peer: PeerId) -> Result<SendStream> {
+        let conn = self.connection(peer, None).await?;
+        let mut send = conn.open_uni().await.map_err(net)?;
+        send.write_all(&[StreamKind::File as u8])
+            .await
+            .map_err(net)?;
+        Ok(send)
+    }
+
+    async fn send_stream(&self, peer: PeerId, kind: StreamKind, data: &[u8]) -> Result<()> {
+        let conn = self.connection(peer, None).await?;
+        let mut send = conn.open_uni().await.map_err(net)?;
+        send.write_all(&[kind as u8]).await.map_err(net)?;
+        send.write_all(data).await.map_err(net)?;
+        send.finish().map_err(net)?;
+        Ok(())
     }
 
     /// Sends one message. Connects first if needed, by address if given,
@@ -190,11 +329,8 @@ impl Node {
             return Err(Error::Net("message too large".into()));
         }
         let addr = addr.map(decode_addr).transpose()?;
-        let conn = self.connection(peer, addr).await?;
-        let mut send = conn.open_uni().await.map_err(net)?;
-        send.write_all(data).await.map_err(net)?;
-        send.finish().map_err(net)?;
-        Ok(())
+        self.connection(peer, addr).await?;
+        self.send_stream(peer, StreamKind::Message, data).await
     }
 
     /// Sends a join request to the peer at `addr` and waits for the answer.
@@ -228,15 +364,47 @@ fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr> {
     postcard::from_bytes(bytes).map_err(|_| Error::BadAddress)
 }
 
-async fn read_loop(conn: Connection, peer: PeerId, events: mpsc::Sender<Event>) {
+async fn datagram_loop(conn: Connection, peer: PeerId, media: mpsc::Sender<Media>) {
+    while let Ok(data) = conn.read_datagram().await {
+        let _ = media.try_send(Media::Datagram { from: peer, data });
+    }
+}
+
+async fn read_loop(
+    conn: Connection,
+    peer: PeerId,
+    events: mpsc::Sender<Event>,
+    media: mpsc::Sender<Media>,
+) {
     while let Ok(mut recv) = conn.accept_uni().await {
         let events = events.clone();
+        let media = media.clone();
         tokio::spawn(async move {
-            match recv.read_to_end(MAX_MESSAGE).await {
-                Ok(data) => {
-                    let _ = events.send(Event::Message { from: peer, data }).await;
+            let mut kind = [0u8];
+            if recv.read_exact(&mut kind).await.is_err() {
+                return;
+            }
+            match kind[0] {
+                k if k == StreamKind::Message as u8 => match recv.read_to_end(MAX_MESSAGE).await {
+                    Ok(data) => {
+                        let _ = events.send(Event::Message { from: peer, data }).await;
+                    }
+                    Err(e) => tracing::debug!("dropped message from {peer:?}: {e}"),
+                },
+                k if k == StreamKind::Frame as u8 => {
+                    if let Ok(data) = recv.read_to_end(MAX_FRAME).await {
+                        let _ = media.try_send(Media::Frame { from: peer, data });
+                    }
                 }
-                Err(e) => tracing::debug!("dropped message from {peer:?}: {e}"),
+                k if k == StreamKind::File as u8 => {
+                    let _ = media
+                        .send(Media::File {
+                            from: peer,
+                            stream: recv,
+                        })
+                        .await;
+                }
+                _ => {}
             }
         });
     }
@@ -246,6 +414,7 @@ async fn read_loop(conn: Connection, peer: PeerId, events: mpsc::Sender<Event>) 
 struct MainProtocol {
     shared: Arc<Shared>,
     events: mpsc::Sender<Event>,
+    media: mpsc::Sender<Media>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -262,7 +431,8 @@ impl ProtocolHandler for MainProtocol {
             return Ok(());
         }
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        read_loop(conn, peer, self.events.clone()).await;
+        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
+        read_loop(conn, peer, self.events.clone(), self.media.clone()).await;
         Ok(())
     }
 }
@@ -304,11 +474,60 @@ mod tests {
     use zc_core::Identity;
 
     async fn node() -> (Identity, Node, mpsc::Receiver<Event>) {
+        let (id, n, rx, _media) = node_with_media().await;
+        (id, n, rx)
+    }
+
+    async fn node_with_media() -> (Identity, Node, mpsc::Receiver<Event>, mpsc::Receiver<Media>) {
         let id = Identity::generate().unwrap();
-        let (n, rx) = Node::spawn(&id.secret(), Config { use_relays: false })
+        let s = Node::spawn(&id.secret(), Config { use_relays: false })
             .await
             .unwrap();
-        (id, n, rx)
+        (id, s.node, s.events, s.media)
+    }
+
+    #[tokio::test]
+    async fn media_datagrams_frames_and_files() {
+        let (_, a, _arx, _amx) = node_with_media().await;
+        let (_, b, mut brx, mut bmx) = node_with_media().await;
+        a.allow(b.peer_id());
+        b.allow(a.peer_id());
+        // A message first, so the connection (and B's address) exists.
+        a.send_via(b.peer_id(), Some(&b.addr_bytes()), b"hi")
+            .await
+            .unwrap();
+        assert!(matches!(brx.recv().await, Some(Event::Message { .. })));
+
+        a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
+        let Some(Media::Frame { from, data }) = bmx.recv().await else {
+            panic!()
+        };
+        assert_eq!((from, data.len()), (a.peer_id(), 200_000));
+
+        let mut f = a.open_file(b.peer_id()).await.unwrap();
+        f.write_all(b"file body").await.unwrap();
+        f.finish().unwrap();
+        let Some(Media::File { mut stream, .. }) = bmx.recv().await else {
+            panic!()
+        };
+        assert_eq!(stream.read_to_end(1024).await.unwrap(), b"file body");
+
+        // Datagrams are unreliable; on loopback a few tries are plenty.
+        let mut got = None;
+        for _ in 0..20 {
+            a.send_datagram(b.peer_id(), Bytes::from_static(b"voice"));
+            if let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(100), bmx.recv()).await
+            {
+                got = Some(m);
+                break;
+            }
+        }
+        let Some(Media::Datagram { data, .. }) = got else {
+            panic!("no datagram")
+        };
+        assert_eq!(&data[..], b"voice");
+        a.shutdown().await;
+        b.shutdown().await;
     }
 
     #[tokio::test]

@@ -3,7 +3,8 @@
 A lightweight, fully peer-to-peer chat, voice, streaming and file-sharing app for
 groups of friends, written in Rust. No central server: every client is a peer.
 
-Status: milestone 1 done (see §16.1). Open questions are listed at the end.
+Status: a first playable prototype of every feature (see §16.1 and §16.2).
+Open questions are listed at the end.
 
 ---
 
@@ -346,14 +347,46 @@ Known gaps, scheduled for later milestones:
 - The member who accepts a join commits it directly; the lowest-key committer
   rule (§5.4) and fork resolution are not wired in yet, so two members adding
   people at the same moment could split the group.
-- Shared files go into the sender's vault; transfer to others is milestone 3.
-  Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
+- Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
 - The passphrase is asked on every start; OS keystore unlock comes with
   `zc-platform`.
 - The default network preset uses n0's public relays and publishes the
   peer's current address to n0's DNS lookup service. Relay-only privacy mode
   and self-hosted relays come later.
-- Display names and profiles come with `zc-style`; peers show as short ids.
+- Profiles beyond a display name (styles, scripts) come with `zc-style`.
+
+### 16.2 Prototype of milestones 2–5 (direct, no tree yet)
+
+Everything below runs straight between members over QUIC connections whose
+keys are bound to member identities, so it is end-to-end encrypted without an
+extra layer. Who is in voice, who shares a screen, the radio queue and display
+names are signalled inside MLS group messages (`GroupPayload::Signal`).
+
+- **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
+  24 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
+  activity detection gate the mic; jitter buffer with FEC recovery and
+  concealment; full mesh over unreliable QUIC datagrams.
+- **Screen sharing** (`zc-video`): Windows Graphics Capture (xcap), OpenH264
+  in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
+  QUIC stream, sent directly to each viewer. A viewer that falls behind skips
+  to the next keyframe; viewers ask for one after a loss.
+- **Radio** (`zc-radio`): the member who adds the first link becomes the DJ,
+  fetches it (direct audio links, or anything `yt-dlp` can open if installed),
+  decodes it with Symphonia and streams it as 96 kbit/s Opus to everyone in
+  voice. Others' links are queued at the DJ.
+- **Files**: a download asks the sharer, who sends the file only if they
+  shared it in that group; the receiver checks its size and BLAKE3 id before
+  it enters their vault. Save exports to Downloads with Mark-of-the-Web.
+
+Known gaps:
+
+- No echo cancellation yet: use headphones.
+- Opus 1.3, so no DRED / deep PLC from Opus 1.5.
+- Streams go from the sharer to every viewer; the forwarding tree (§9.1) and
+  simulcast come next. Fine for a few viewers on a good upload.
+- Decoders run in-process; the sandbox (§12.2) comes with milestone 6.
+- H.264 via OpenH264 is built from source. Cisco's patent licence only covers
+  its own binaries; shipping our own build is a known licensing question.
 
 ## 17. Open questions
 
