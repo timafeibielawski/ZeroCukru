@@ -34,7 +34,7 @@ app (egui UI, worn old-web "zero sugar" theme)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
  ├─ zc-video   capture → HW encode → simulcast → packetize → decode
  ├─ zc-radio   shared queue, DJ host, Opus music stream
- ├─ zc-files   encrypted vault + iroh-blobs transfers
+ ├─ zc-files   encrypted vault, stored in pieces
  ├─ zc-style   profile/app style language + Rhai scripting sandbox
  ├─ zc-tree    forwarding tree for streams (video + radio)
  ├─ zc-core    identity, MLS groups, proposals & votes, invites
@@ -48,7 +48,7 @@ app (egui UI, worn old-web "zero sugar" theme)
 |---|---|
 | P2P transport, NAT traversal, relays | `iroh` |
 | Gossip | `iroh-gossip` |
-| File transfer | `iroh-blobs` (BLAKE3-verified, resumable) |
+| File transfer | own piece protocol on the file streams (BLAKE3-verified, resumable, multi-source) |
 | Group E2E encryption | `openmls` (RFC 9420) |
 | Audio I/O | `cpal` |
 | Voice/music codec | Opus 1.5+ (`opus` bindings) |
@@ -272,7 +272,19 @@ app (egui UI, worn old-web "zero sugar" theme)
 
 ## 11. File sharing and the vault
 
-- Transfers via `iroh-blobs`: BLAKE3-verified, resumable, multi-source.
+- **Transfers in pieces** (`app/src/transfer.rs`), as torrent clients do:
+  - Files are 1 MiB pieces, each sealed on its own in the vault (`ZCV2`
+    format; older whole-file entries are converted on first use), so big
+    files (up to 8 GiB) never have to fit in memory.
+  - A download asks every group member for the piece list and pulls pieces
+    from all who have the file, a few at a time each. Only members of the
+    group, for a file shared there and not expired, are served.
+  - Each piece is checked against the list as it lands and kept, so a
+    dropped download resumes, even after a restart. The finished file must
+    match the BLAKE3 id in the group's message; the sharer's own piece list
+    wins over anyone else's, and members who send bad pieces are dropped.
+  - Upload and download limits (Settings), with a lower limit during a
+    call or a stream so voice keeps priority.
 - **Vault:** received files are stored encrypted at rest, named by hash with no
   extension, so they cannot be executed by double-click.
 - **Export (Save as)** is the only way out of the vault:

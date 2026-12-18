@@ -7,6 +7,7 @@ pub mod media;
 pub mod store;
 #[cfg(test)]
 mod tests;
+pub mod transfer;
 pub mod update;
 
 use std::path::PathBuf;

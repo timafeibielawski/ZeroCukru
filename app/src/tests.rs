@@ -353,7 +353,6 @@ async fn names_and_file_download() {
 
     bob.cmd(&format!("/download {id}")).await;
     bob.expect("Download finished").await;
-    alice.expect("Sent \"notes.txt\" to Bob").await;
     let snap = bob.app.lock().await.snapshot();
     let shared = snap.messages.iter().find_map(|m| m.file.clone()).unwrap();
     assert_eq!(shared.state, crate::app::FileState::Ready);
@@ -363,4 +362,40 @@ async fn names_and_file_download() {
             s.members.iter().any(|m| m.name == "Bob" && !m.me)
         })
         .await;
+}
+
+/// A file in several pieces reaches Bob from Alice, then Carol gets it
+/// from Bob alone after Alice, who shared it, goes offline.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_come_from_anyone_who_has_them() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let mut carol = peer().await;
+    alice.cmd("/create crew").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"crew\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"crew\"").await;
+    bob.until("Bob sees Carol", |s| s.members.len() == 3).await;
+
+    let data: Vec<u8> = (0..zc_files::PIECE * 2 + 4321)
+        .map(|i| (i * 7 % 253) as u8)
+        .collect();
+    let file = alice.dir.path().join("big.bin");
+    std::fs::write(&file, &data).unwrap();
+    alice.cmd(&format!("/file {}", file.display())).await;
+    let line = bob.expect("/download ").await;
+    let id = line.rsplit(' ').next().unwrap().to_string();
+    bob.cmd(&format!("/download {id}")).await;
+    bob.expect("Download finished").await;
+
+    carol.expect("/download ").await;
+    alice.app.lock().await.shutdown().await;
+    carol.cmd(&format!("/download {id}")).await;
+    carol.expect("Download finished").await;
+    let snap = carol.app.lock().await.snapshot();
+    let shared = snap.messages.iter().find_map(|m| m.file.clone()).unwrap();
+    assert_eq!(shared.state, crate::app::FileState::Ready);
 }

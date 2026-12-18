@@ -27,7 +27,9 @@ use crate::store::{self, Unlocked};
 const INVITE_VALID_SECS: u64 = 7 * 24 * 3600;
 /// Where the network port is kept between runs (in the profile folder).
 pub const PORT_FILE: &str = "net.port";
-const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Files go in pieces from disk and from everyone who has them, so they
+/// no longer need to fit in memory.
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Messages per sync response, to stay well under the network message limit.
 const SYNC_CHUNK: usize = 100;
 const MAX_PENDING: usize = 256;
@@ -232,7 +234,12 @@ struct RadioHost {
 pub enum FileState {
     /// Someone shared it; we can download it.
     Available,
-    Requested,
+    Downloading {
+        done: u32,
+        total: u32,
+        /// Members sending pieces right now.
+        sources: u32,
+    },
     /// In our vault; can be saved.
     Ready,
     Saved(String),
@@ -648,6 +655,7 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.media.update_busy();
         let me = self.peer_id();
         let groups = self
             .groups
@@ -789,9 +797,9 @@ impl App {
 
     fn file_state(&self, id: FileId, mine: bool) -> FileState {
         match self.downloads.get(&id) {
-            Some(s @ (FileState::Saved(_) | FileState::Requested | FileState::Failed(_))) => {
-                s.clone()
-            }
+            Some(
+                s @ (FileState::Saved(_) | FileState::Downloading { .. } | FileState::Failed(_)),
+            ) => s.clone(),
             _ if mine || self.vault.contains(id) => FileState::Ready,
             _ => FileState::Available,
         }
@@ -1256,7 +1264,7 @@ impl App {
             .and_then(|n| n.to_str())
             .ok_or("bad file name")?
             .to_string();
-        let id = self.vault.put(&name, &std::fs::read(path)?)?;
+        let id = self.vault.put_path(&name, path)?;
         let name = zc_files::sanitize_filename(&name);
         self.post(Content::File {
             id,
@@ -2136,13 +2144,47 @@ impl App {
                 out.extend(self.share_off().into_iter().skip(1));
                 out
             }
-            Internal::FileSent { name, to, result } => match result {
-                Ok(()) => vec![format!("Sent \"{name}\" to {}.", self.name_of(&to))],
-                Err(e) => vec![format!(
-                    "Sending a file to {} failed: {e}",
-                    self.name_of(&to)
-                )],
-            },
+            Internal::FileProgress {
+                id,
+                done,
+                total,
+                sources,
+            } => {
+                if matches!(self.downloads.get(&id), Some(FileState::Downloading { .. })) {
+                    self.downloads.insert(
+                        id,
+                        FileState::Downloading {
+                            done,
+                            total,
+                            sources,
+                        },
+                    );
+                }
+                return Ok(vec![]);
+            }
+            Internal::FileWant {
+                from,
+                group,
+                id,
+                manifest,
+                pieces,
+            } => {
+                // Only members of the group, for a file shared there and
+                // not expired, that we hold whole.
+                let allowed = self.groups.contains_key(&group)
+                    && self.roster(group).contains(&from)
+                    && self.group_messages(group).any(|m| {
+                        !Self::file_expired(m.body.sent_unix)
+                            && matches!(&m.body.content, Content::File { id: fid, .. } if *fid == id)
+                    })
+                    && self.vault.contains(id);
+                if allowed {
+                    self.media.transfers.serve(from, id, manifest, pieces);
+                } else {
+                    self.media.transfers.refuse(from, id);
+                }
+                return Ok(vec![]);
+            }
         };
         self.save()?;
         Ok(out)
@@ -2342,12 +2384,24 @@ impl App {
             self.downloads.insert(id, FileState::Ready);
             return Ok(vec!["You already have this file; use Save.".into()]);
         }
-        self.media.expect_file(id, author, name.clone(), size);
-        self.downloads.insert(id, FileState::Requested);
-        self.send_signal(g, &Signal::FileWant { id: id.0 }, Some(author))?;
+        let candidates: Vec<PeerId> = self.roster(g).into_iter().filter(|p| *p != me).collect();
+        self.media.transfers.download(crate::transfer::Download {
+            group: g,
+            id,
+            size,
+            author,
+            candidates,
+        });
+        self.downloads.insert(
+            id,
+            FileState::Downloading {
+                done: 0,
+                total: 0,
+                sources: 0,
+            },
+        );
         Ok(vec![format!(
-            "Asked {} for \"{name}\". It arrives while they are online.",
-            self.name_of(&author)
+            "Downloading \"{name}\" from everyone in the group who has it."
         )])
     }
 
@@ -2665,17 +2719,8 @@ impl App {
                     out.extend(r?);
                 }
             }
-            Signal::FileWant { id } => {
-                let id = FileId(id);
-                let shared_by_me = self.group_messages(g).any(|m| {
-                    m.author == me
-                        && !Self::file_expired(m.body.sent_unix)
-                        && matches!(&m.body.content, Content::File { id: fid, .. } if *fid == id)
-                });
-                if shared_by_me && self.vault.contains(id) {
-                    self.media.send_file(sender, id);
-                }
-            }
+            // Asked over the file streams now (see transfer.rs).
+            Signal::FileWant { .. } => {}
         }
         Ok(out)
     }

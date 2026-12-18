@@ -815,6 +815,46 @@ impl Gui {
         }
         ui.add_space(16.0);
 
+        // ---- files
+        if let Some(media) = self.media.clone() {
+            heading(ui, "File speed", 40);
+            let mut speed = media.speed();
+            let before = speed;
+            let kbs = |ui: &mut egui::Ui, label: &str, v: &mut u32| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).font(hand(21.0)).color(INK));
+                    ui.add(
+                        egui::DragValue::new(v)
+                            .range(0..=1_000_000)
+                            .speed(50.0)
+                            .suffix(" KB/s"),
+                    );
+                    if *v == 0 {
+                        ui.label(RichText::new("(no limit)").font(hand(17.0)).color(PENCIL));
+                    }
+                });
+            };
+            kbs(ui, "Upload:", &mut speed.up);
+            kbs(ui, "Download:", &mut speed.down);
+            tick(
+                ui,
+                &mut speed.slow_when_busy,
+                "Slow files down while I'm in a call or a stream",
+                41,
+            );
+            if speed.slow_when_busy {
+                kbs(ui, "  ...to:", &mut speed.busy);
+            }
+            note(
+                ui,
+                "0 = no limit. files come in pieces from everyone who has them, and pick up where they stopped",
+            );
+            if speed != before {
+                media.set_speed(speed);
+            }
+            ui.add_space(16.0);
+        }
+
         // ---- window
         let h = heading(ui, "Window", 50);
         tray_doodle(

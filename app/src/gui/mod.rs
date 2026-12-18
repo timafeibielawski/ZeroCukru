@@ -86,6 +86,28 @@ enum Dialog {
     },
 }
 const TALK_LEVEL: f32 = 0.02;
+/// Below these toolbar widths the buttons lose their words, then the
+/// masthead its title, then your name its text (measured with 1.0.6's
+/// buttons and a short name).
+const TOOLBAR_FULL_WIDTH: f32 = 960.0;
+const TOOLBAR_TITLE_WIDTH: f32 = 560.0;
+const TOOLBAR_NAME_WIDTH: f32 = 460.0;
+
+/// Streams and previews: the graphics card keeps smaller copies of each
+/// frame (mipmaps), so a 1080p stream shown in a smaller box stays smooth
+/// instead of shimmering, at no cost to the CPU.
+const VIDEO_TEXTURE: TextureOptions = TextureOptions {
+    mipmap_mode: Some(egui::TextureFilter::Linear),
+    ..TextureOptions::LINEAR
+};
+
+/// The members column's width in theater mode, out of `w` (all the room
+/// right of the groups column). What it leaves is the chat's width, which
+/// the chat keeps outside theater mode too.
+fn theater_width(w: f32) -> f32 {
+    (w * 0.62).min(w - 600.0).max(260.0)
+}
+
 /// The footer ticker.
 const TICKER: &str = "\u{2605} zero sugar \u{00B7} all fizz \u{2605} no servers, no sugar, \
 no snooping \u{2605} talk \u{00B7} stream \u{00B7} share files \u{2605} straight from your PC to \
@@ -125,6 +147,12 @@ pub struct Gui {
     theater: bool,
     /// The watched stream plays in a small always-on-top window.
     pip: bool,
+    /// Empty room left and right of everything on a wide window, so the
+    /// columns sit together in the middle (see [`Gui::side_gutters`]).
+    side_pad: f32,
+    /// The side columns' widths last frame.
+    left_w: f32,
+    right_w: f32,
     dialog: Option<Dialog>,
     video: Option<(u64, TextureHandle)>,
     /// Our own stream, as the preview shows it.
@@ -253,6 +281,9 @@ impl Gui {
             stream_hidden: false,
             theater: false,
             pip: false,
+            side_pad: 0.0,
+            left_w: 220.0,
+            right_w: 240.0,
             dialog: None,
             video: None,
             preview_tex: None,
@@ -956,11 +987,26 @@ impl Gui {
             .show(ui, |ui| {
                 theme::bar(ui, margin, true, |ui| {
                     ui.horizontal(|ui| {
+                        // Too narrow for words on every button: icons only
+                        // (each keeps its hover text), so the right-hand
+                        // buttons never slide over the left-hand ones.
+                        let width = ui.available_width() - 2.0 * self.side_pad;
+                        let compact = width < TOOLBAR_FULL_WIDTH;
+                        let label = |glyph: char, word: &str| {
+                            if compact {
+                                theme::icon_or(glyph, word)
+                            } else {
+                                theme::with_icon(glyph, word)
+                            }
+                        };
+                        ui.add_space(self.side_pad);
                         theme::logo(ui, 34.0);
-                        theme::masthead_title(ui, 20.0, true);
-                        ui.add_space(18.0);
+                        if width >= TOOLBAR_TITLE_WIDTH {
+                            theme::masthead_title(ui, 20.0, true);
+                        }
+                        ui.add_space(if compact { 8.0 } else { 18.0 });
                         if ui
-                            .button(theme::with_icon(icon::ADD, "New group"))
+                            .button(label(icon::ADD, "New group"))
                             .on_hover_text("Start a group for your friends")
                             .clicked()
                         {
@@ -969,7 +1015,7 @@ impl Gui {
                             });
                         }
                         if ui
-                            .button(theme::with_icon(icon::LINK, "Join"))
+                            .button(label(icon::LINK, "Join"))
                             .on_hover_text("Join a group with a ticket a friend sent you")
                             .clicked()
                         {
@@ -981,7 +1027,7 @@ impl Gui {
                         if ui
                             .add_enabled(
                                 in_group,
-                                egui::Button::new(theme::with_icon(icon::ADD_FRIEND, "Invite")),
+                                egui::Button::new(label(icon::ADD_FRIEND, "Invite")),
                             )
                             .on_hover_text(
                                 "Starts a vote. You get a ticket to send once it passes.",
@@ -990,10 +1036,14 @@ impl Gui {
                         {
                             self.command("/invite");
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(if compact { 6.0 } else { 14.0 });
                         match self.snapshot.sharing.clone() {
                             Some((q, viewers)) => {
-                                let text = format!("Stop sharing  ·  {viewers} watching");
+                                let text = if compact {
+                                    format!("Stop · {viewers}")
+                                } else {
+                                    format!("Stop sharing  ·  {viewers} watching")
+                                };
                                 if theme::stop_button(ui, theme::with_icon(icon::STOP, &text))
                                     .on_hover_text(format!("Sharing at {q}"))
                                     .clicked()
@@ -1005,7 +1055,7 @@ impl Gui {
                                 if theme::primary(
                                     ui,
                                     in_group,
-                                    theme::with_icon(icon::SCREEN, "Share screen"),
+                                    label(icon::SCREEN, "Share screen"),
                                     0.0,
                                 )
                                 .on_hover_text("A whole screen, or one window or app")
@@ -1016,26 +1066,30 @@ impl Gui {
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(self.side_pad);
                             self.update_button(ui);
                             let on = self.tab == Tab::Settings;
                             if ui
-                                .selectable_label(on, theme::with_icon(icon::SETTINGS, "Settings"))
+                                .selectable_label(on, label(icon::SETTINGS, "Settings"))
                                 .on_hover_text("Microphone, speakers and the tray")
                                 .clicked()
                             {
                                 self.tab = if on { Tab::Chat } else { Tab::Settings };
                             }
                             if ui
-                                .button(theme::with_icon(icon::REFRESH, "Refresh"))
+                                .button(label(icon::REFRESH, "Refresh"))
                                 .on_hover_text(
-                                    "Ask everyone for the latest messages, calls and streams \
-                                     now (this also happens by itself every 15 seconds)",
+                                    "Ask everyone for the latest messages, calls and streams now",
                                 )
                                 .clicked()
                             {
                                 self.command("/refresh".to_string());
                             }
-                            let me = theme::with_icon(icon::CONTACT, &self.snapshot.me);
+                            let me = if width < TOOLBAR_NAME_WIDTH {
+                                theme::icon_or(icon::CONTACT, &self.snapshot.me)
+                            } else {
+                                theme::with_icon(icon::CONTACT, &self.snapshot.me)
+                            };
                             ui.menu_button(me, |ui| {
                                 if ui
                                     .button(theme::with_icon(icon::EDIT, "Change name"))
@@ -1111,8 +1165,9 @@ impl Gui {
                             ),
                             None => ("Ready".to_string(), Color32::from_gray(200)),
                         };
-                        ui.label(RichText::new(text).small().color(color));
+                        ui.add_space(self.side_pad);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(self.side_pad);
                             theme::badge(ui, "E2E", "LOCKED", theme::GOLD)
                                 .on_hover_text("End-to-end encrypted");
                             theme::badge(ui, "P2P", "NO SERVERS", theme::ROSE)
@@ -1121,11 +1176,30 @@ impl Gui {
                             let members = self.snapshot.members.len();
                             theme::counter(ui, members, 3).on_hover_text("Members in this group");
                             ui.label(RichText::new("members").small().color(theme::MUTED));
-                            let room = ui.available_width() - 12.0;
+                            // The status comes first: the ticker gets only the
+                            // room the status leaves, and a long status is cut
+                            // short with "…" (whole on hover) instead of
+                            // running under the ticker and the badges.
+                            let status = RichText::new(text.as_str()).small().color(color);
+                            let need = ui
+                                .painter()
+                                .layout_no_wrap(
+                                    text.clone(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    color,
+                                )
+                                .size()
+                                .x;
+                            let room = ui.available_width() - need - 48.0;
                             if room > 120.0 {
                                 ui.add_space(6.0);
                                 theme::marquee(ui, TICKER, room.min(520.0));
+                                ui.add_space(12.0);
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(status).truncate())
+                                    .on_hover_text(text.as_str());
+                            });
                         });
                     });
                 });
@@ -1441,6 +1515,38 @@ impl Gui {
         );
     }
 
+    /// Centres the groups, chat and members columns as one block on a wide
+    /// window: the chat keeps the width theater mode gives it, the side
+    /// columns their own, and what is left is split into empty margins.
+    /// As the window narrows the margins shrink first, then vanish.
+    fn side_gutters(&mut self, ui: &mut egui::Ui) {
+        let total = ui.available_width();
+        let pad = if self.theater {
+            0.0
+        } else {
+            let w = total - self.left_w;
+            let chat = w - theater_width(w);
+            ((total - self.left_w - chat - self.right_w) / 2.0).floor()
+        };
+        self.side_pad = if pad < 8.0 { 0.0 } else { pad };
+        if self.side_pad == 0.0 {
+            return;
+        }
+        for (id, left) in [("gutter_left", true), ("gutter_right", false)] {
+            let panel = if left {
+                egui::Panel::left(id)
+            } else {
+                egui::Panel::right(id)
+            };
+            panel
+                .show_separator_line(false)
+                .resizable(false)
+                .exact_size(self.side_pad)
+                .frame(Frame::new())
+                .show(ui, |_| {});
+        }
+    }
+
     /// Returns where the panel ended up (the layout test checks it).
     fn right_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         let player = self.snapshot.sharing.is_some() || self.snapshot.watching.is_some();
@@ -1457,8 +1563,7 @@ impl Gui {
             // The stream slides over and takes most of the window.
             // ...but the chat keeps room to read and type (about 360 pt
             // beside the groups column).
-            let w = ui.max_rect().width();
-            panel = panel.exact_size((w * 0.62).min(w - 600.0).max(260.0));
+            panel = panel.exact_size(theater_width(ui.max_rect().width()));
         }
         panel
             .frame(Frame::new().inner_margin(Margin {
@@ -1680,6 +1785,10 @@ impl Gui {
             .with_title(format!("{name}'s screen · ZeroCukru"))
             .with_inner_size([480.0, 270.0])
             .with_min_inner_size([240.0, 135.0])
+            // Just the picture: no title bar. Drag it to move it, the
+            // corner to resize it; the close button shows on hover.
+            .with_decorations(false)
+            .with_resizable(true)
             .with_always_on_top();
         let mut closed = false;
         ctx.show_viewport_immediate(
@@ -1693,7 +1802,61 @@ impl Gui {
                     .frame(Frame::new().fill(Color32::BLACK))
                     .show(ui, |ui| {
                         let area = ui.available_size();
+                        let rect = ui.max_rect();
                         self.draw_video(ui, area);
+                        let pick = ui.interact(
+                            rect,
+                            ui.make_persistent_id("pip-move"),
+                            Sense::click_and_drag(),
+                        );
+                        if pick.drag_started() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if pick.double_clicked() {
+                            closed = true;
+                        }
+                        let pick = pick.on_hover_text("Drag to move · double-click to put it back");
+                        if ui.rect_contains_pointer(rect) || pick.dragged() {
+                            let close = egui::Rect::from_min_size(
+                                rect.right_top() + Vec2::new(-32.0, 6.0),
+                                Vec2::splat(26.0),
+                            );
+                            if ui
+                                .put(close, egui::Button::new(theme::icon_or(icon::CLOSE, "x")))
+                                .on_hover_text("Close the pop-out")
+                                .clicked()
+                            {
+                                closed = true;
+                            }
+                            let corner = egui::Rect::from_min_size(
+                                rect.right_bottom() - Vec2::splat(18.0),
+                                Vec2::splat(18.0),
+                            );
+                            let grip = ui
+                                .interact(
+                                    corner,
+                                    ui.make_persistent_id("pip-resize"),
+                                    Sense::drag(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+                            if grip.drag_started() {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                                        egui::viewport::ResizeDirection::SouthEast,
+                                    ));
+                            }
+                            let p = ui.painter();
+                            for i in 1..4 {
+                                let d = i as f32 * 4.0;
+                                p.line_segment(
+                                    [
+                                        corner.right_bottom() - Vec2::new(d + 2.0, 2.0),
+                                        corner.right_bottom() - Vec2::new(2.0, d + 2.0),
+                                    ],
+                                    Stroke::new(1.0, Color32::from_white_alpha(140)),
+                                );
+                            }
+                        }
                     });
                 ui.ctx().request_repaint_after(Duration::from_millis(33));
             },
@@ -2319,6 +2482,7 @@ impl Gui {
                     if ui
                         .add(
                             egui::Label::new(RichText::new(word).small().color(theme::MUTED))
+                                .wrap()
                                 .sense(Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2443,12 +2607,30 @@ impl Gui {
                             cmd = Some(format!("/download {id}"));
                         }
                     }
-                    FileState::Requested => {
-                        ui.label(
-                            RichText::new("Downloading… it comes while the sender is online.")
-                                .small()
-                                .color(theme::MUTED),
-                        );
+                    FileState::Downloading {
+                        done,
+                        total,
+                        sources,
+                    } => {
+                        let text = if *total == 0 {
+                            "Looking for members who have it…".to_string()
+                        } else if *sources == 0 {
+                            format!(
+                                "{}% · waiting for someone who has it to come online",
+                                done * 100 / total
+                            )
+                        } else {
+                            let who = if *sources == 1 { "member" } else { "members" };
+                            format!("{}% · from {sources} {who}", done * 100 / total)
+                        };
+                        if *total > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(*done as f32 / *total as f32)
+                                    .desired_width(220.0)
+                                    .desired_height(6.0),
+                            );
+                        }
+                        ui.label(RichText::new(text).small().color(theme::MUTED));
                     }
                     FileState::Ready if m.mine => {
                         ui.label(RichText::new("Shared").small().color(theme::MUTED));
@@ -3203,12 +3385,12 @@ fn upload(
     let image = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
     match slot {
         Some((g, tex)) => {
-            tex.set(image, TextureOptions::LINEAR);
+            tex.set(image, VIDEO_TEXTURE);
             *g = gen_id;
             tex.clone()
         }
         None => {
-            let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+            let tex = ctx.load_texture(name, image, VIDEO_TEXTURE);
             *slot = Some((gen_id, tex.clone()));
             tex
         }
@@ -3335,8 +3517,9 @@ impl eframe::App for Gui {
                 }
                 self.toolbar(ui);
                 self.status_bar(ui);
-                let _ = self.left_panel(ui);
-                let _ = self.right_panel(ui);
+                self.side_gutters(ui);
+                self.left_w = self.left_panel(ui).width();
+                self.right_w = self.right_panel(ui).width();
                 self.composer(ui);
                 self.central(ui);
                 self.dialogs(&ctx);

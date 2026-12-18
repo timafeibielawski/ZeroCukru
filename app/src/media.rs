@@ -7,12 +7,11 @@
 //! identities (see zc-net), so it is end-to-end encrypted without relays or
 //! servers in the middle.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use zc_core::{GroupId, PeerId};
 use zc_files::{FileId, Vault};
@@ -55,7 +54,6 @@ const QUEUE_BACKOFF: usize = 12;
 const RATE_PATIENCE: Duration = Duration::from_millis(500);
 /// How long all links must keep up before the bitrate steps back up.
 const RATE_RECOVER: Duration = Duration::from_millis(1000);
-const MAX_FILE_HEADER: usize = 1024;
 /// Loudest a volume slider goes: 200% (the slider's 4, where 2 is 100%).
 /// Volumes are kept as slider positions (1.0 = 100%); [`loudness`] turns
 /// one into the gain applied.
@@ -216,25 +214,22 @@ pub enum Internal {
         id: FileId,
         result: Result<(), String>,
     },
-    FileSent {
-        name: String,
-        to: PeerId,
-        result: Result<(), String>,
+    FileProgress {
+        id: FileId,
+        done: u32,
+        total: u32,
+        sources: u32,
+    },
+    /// A member asks us for a file's pieces; the app checks they may.
+    FileWant {
+        from: PeerId,
+        group: GroupId,
+        id: FileId,
+        manifest: bool,
+        pieces: Vec<u32>,
     },
     /// Screen sharing stopped by itself (say, the window was closed).
     ShareEnded { id: u64, reason: String },
-}
-
-#[derive(Serialize, Deserialize)]
-struct FileHeader {
-    id: [u8; 32],
-    size: u64,
-}
-
-struct Expected {
-    from: PeerId,
-    name: String,
-    size: u64,
 }
 
 /// What the window reads many times a second, without going through the
@@ -256,6 +251,8 @@ pub struct MediaShared {
     devices: Mutex<zc_voice::DeviceChoice>,
     /// Where the audio choices are kept between runs.
     prefs: Mutex<Option<std::path::PathBuf>>,
+    /// File transfer speed limits (saved with the audio choices).
+    speed: Mutex<crate::transfer::SpeedLimits>,
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
     screen_volume: AtomicU32,
@@ -281,6 +278,7 @@ impl MediaShared {
             stream_muted: AtomicBool::new(false),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
+            speed: Mutex::new(Default::default()),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             screen_volume: AtomicU32::new(1.0f32.to_bits()),
@@ -388,6 +386,11 @@ impl MediaShared {
         if let Some(o) = d.output {
             text += &format!("output={o}\n");
         }
+        let s = self.speed();
+        text += &format!(
+            "files_up={}\nfiles_down={}\nfiles_slow={}\nfiles_busy={}\n",
+            s.up, s.down, s.slow_when_busy, s.busy
+        );
         let _ = std::fs::write(path, text);
     }
 
@@ -411,6 +414,19 @@ impl MediaShared {
                         }
                     }
                     Some(("input", v)) if !v.is_empty() => d.input = Some(v.to_string()),
+                    Some((k @ ("files_up" | "files_down" | "files_busy"), v)) => {
+                        if let Ok(v) = v.parse::<u32>() {
+                            let mut s = self.speed.lock().unwrap();
+                            match k {
+                                "files_up" => s.up = v,
+                                "files_down" => s.down = v,
+                                _ => s.busy = v,
+                            }
+                        }
+                    }
+                    Some(("files_slow", v)) => {
+                        self.speed.lock().unwrap().slow_when_busy = v == "true";
+                    }
                     Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
                     _ => {}
                 }
@@ -418,6 +434,16 @@ impl MediaShared {
             *self.devices.lock().unwrap() = d;
         }
         *self.prefs.lock().unwrap() = Some(path);
+    }
+
+    /// File transfer speed limits.
+    pub fn speed(&self) -> crate::transfer::SpeedLimits {
+        *self.speed.lock().unwrap()
+    }
+
+    pub fn set_speed(&self, s: crate::transfer::SpeedLimits) {
+        *self.speed.lock().unwrap() = s;
+        self.save_prefs();
     }
 
     pub fn voice_volume(&self) -> f32 {
@@ -614,7 +640,6 @@ pub struct Media {
     node: Node,
     me: PeerId,
     pub shared: Arc<MediaShared>,
-    vault: Arc<Vault>,
     internal: mpsc::UnboundedSender<Internal>,
     /// Members in voice per group, minus us: who gets our audio, and
     /// whose voice we play.
@@ -627,7 +652,7 @@ pub struct Media {
     radio: Option<RadioPlayer>,
     radio_seq: Arc<AtomicU32>,
     shares: u64,
-    expected: Arc<Mutex<HashMap<FileId, Expected>>>,
+    pub transfers: Arc<crate::transfer::Transfers>,
     /// What each listener says they lose of our voice, per thousand.
     their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
     /// What we receive of each speaker.
@@ -641,11 +666,17 @@ impl Media {
         vault: Arc<Vault>,
         internal: mpsc::UnboundedSender<Internal>,
     ) -> Self {
+        let shared = MediaShared::new(node.clone());
+        let transfers = crate::transfer::Transfers::new(
+            node.clone(),
+            vault.clone(),
+            internal.clone(),
+            shared.clone(),
+        );
         Self {
-            shared: MediaShared::new(node.clone()),
+            shared,
             node,
             me,
-            vault,
             internal,
             targets: HashMap::new(),
             djs: HashMap::new(),
@@ -655,7 +686,7 @@ impl Media {
             radio: None,
             radio_seq: Arc::new(AtomicU32::new(0)),
             shares: 0,
-            expected: Arc::new(Mutex::new(HashMap::new())),
+            transfers,
             their_loss: Arc::default(),
             reception: HashMap::new(),
         }
@@ -1122,89 +1153,14 @@ impl Media {
 
     // ---- files ------------------------------------------------------------
 
-    /// Accept this file from `from` when it arrives.
-    pub fn expect_file(&self, id: FileId, from: PeerId, name: String, size: u64) {
-        self.expected
-            .lock()
-            .unwrap()
-            .insert(id, Expected { from, name, size });
+    pub fn on_file(&self, from: PeerId, stream: RecvStream) {
+        self.transfers.on_stream(from, stream);
     }
 
-    pub fn send_file(&self, to: PeerId, id: FileId) {
-        let node = self.node.clone();
-        let vault = self.vault.clone();
-        let internal = self.internal.clone();
-        tokio::spawn(async move {
-            let mut sent_name = String::new();
-            let result: AppResult<()> = async {
-                let (name, data) = tokio::task::spawn_blocking(move || vault.get(id)).await??;
-                sent_name = name;
-                let header = postcard::to_allocvec(&FileHeader {
-                    id: id.0,
-                    size: data.len() as u64,
-                })?;
-                let mut s = node.open_file(to).await?;
-                s.write_all(&(header.len() as u32).to_le_bytes()).await?;
-                s.write_all(&header).await?;
-                s.write_all(&data).await?;
-                s.finish()?;
-                // Wait until the receiver has read it all before reporting.
-                let _ = s.stopped().await;
-                Ok(())
-            }
-            .await;
-            let _ = internal.send(Internal::FileSent {
-                name: sent_name,
-                to,
-                result: result.map_err(|e| e.to_string()),
-            });
-        });
-    }
-
-    pub fn on_file(&self, from: PeerId, mut stream: RecvStream) {
-        let expected = self.expected.clone();
-        let vault = self.vault.clone();
-        let internal = self.internal.clone();
-        tokio::spawn(async move {
-            let mut len = [0u8; 4];
-            if stream.read_exact(&mut len).await.is_err() {
-                return;
-            }
-            let len = u32::from_le_bytes(len) as usize;
-            if len > MAX_FILE_HEADER {
-                return;
-            }
-            let mut h = vec![0u8; len];
-            if stream.read_exact(&mut h).await.is_err() {
-                return;
-            }
-            let Ok(header) = postcard::from_bytes::<FileHeader>(&h) else {
-                return;
-            };
-            let id = FileId(header.id);
-            // Only files we asked this member for, at the size they announced.
-            let exp = {
-                let mut map = expected.lock().unwrap();
-                match map.get(&id) {
-                    Some(e) if e.from == from && e.size == header.size => map.remove(&id),
-                    _ => None,
-                }
-            };
-            let Some(exp) = exp else { return };
-            let result: AppResult<()> = async {
-                let data = stream.read_to_end(exp.size as usize).await?;
-                if data.len() as u64 != exp.size || FileId::of(&data) != id {
-                    return Err("the file did not match what was shared".into());
-                }
-                tokio::task::spawn_blocking(move || vault.put(&exp.name, &data)).await??;
-                Ok(())
-            }
-            .await;
-            let _ = internal.send(Internal::FileReceived {
-                id,
-                result: result.map_err(|e| e.to_string()),
-            });
-        });
+    /// Files slow down while we talk, share or watch (if the user wants).
+    pub fn update_busy(&self) {
+        let busy = self.call_group().is_some() || self.share.is_some() || self.watch.is_some();
+        self.transfers.set_busy(busy);
     }
 }
 
@@ -1213,6 +1169,85 @@ fn keyframe_request(tag: [u8; 4]) -> Bytes {
     b.extend_from_slice(&tag);
     b.extend_from_slice(&0u32.to_le_bytes());
     Bytes::from(b)
+}
+
+/// Evens out when decoded frames are shown. Frames that arrive bunched
+/// up (the network delivers in bursts) are spread out at the stream's own
+/// pace instead of flashing past; one that arrives on time is shown at
+/// once, so a steady link adds no delay.
+struct Pacer {
+    queue: VecDeque<zc_video::Image>,
+    /// The stream's frame interval, learned from arrivals (seconds).
+    interval: f64,
+    last_arrival: Option<Instant>,
+    next_due: Option<Instant>,
+}
+
+impl Default for Pacer {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            interval: 1.0 / 30.0,
+            last_arrival: None,
+            next_due: None,
+        }
+    }
+}
+
+/// More frames waiting than this: drop the oldest to catch up.
+const PACER_MAX: usize = 4;
+
+impl Pacer {
+    fn push(&mut self, now: Instant, img: zc_video::Image) {
+        if let Some(t) = self.last_arrival {
+            let gap = now.duration_since(t).as_secs_f64();
+            // Pauses (nothing changed on screen) say nothing of the pace.
+            if gap > 0.004 && gap < 0.2 {
+                self.interval = self.interval * 0.95 + gap * 0.05;
+            }
+        }
+        self.last_arrival = Some(now);
+        self.queue.push_back(img);
+        while self.queue.len() > PACER_MAX {
+            self.queue.pop_front();
+        }
+    }
+
+    fn step(&self) -> Duration {
+        // A backlog drains a little faster than the pace, so delay never
+        // builds up.
+        let speed = if self.queue.len() > 1 { 0.85 } else { 1.0 };
+        Duration::from_secs_f64((self.interval * speed).clamp(1.0 / 240.0, 0.1))
+    }
+
+    /// The frame to show now, if one is due.
+    fn due(&mut self, now: Instant) -> Option<zc_video::Image> {
+        if self.queue.is_empty() || self.next_due.is_some_and(|d| now + self.slack() < d) {
+            return None;
+        }
+        let img = self.queue.pop_front();
+        let step = self.step();
+        // Keep the beat; after a late frame, start it again from now
+        // rather than rushing the next ones out to catch up.
+        let base = self.next_due.map_or(now, |d| d.max(now));
+        self.next_due = Some(base + step);
+        img
+    }
+
+    /// A frame this early still counts as on time: arrivals wobble a
+    /// little even on a steady link.
+    fn slack(&self) -> Duration {
+        Duration::from_secs_f64(self.interval / 4.0)
+    }
+
+    /// How long until a frame could be due.
+    fn wait(&self, now: Instant) -> Duration {
+        match (self.queue.is_empty(), self.next_due) {
+            (false, Some(d)) => d.saturating_duration_since(now + self.slack()),
+            (false, None) => Duration::ZERO,
+            (true, _) => Duration::from_millis(100),
+        }
+    }
 }
 
 /// Puts frames back in order and decodes them. After a gap it waits for
@@ -1238,7 +1273,16 @@ fn decode_loop(
         }
     };
     ask_keyframe(&mut last_request);
-    while let Ok(data) = rx.recv() {
+    let mut pacer = Pacer::default();
+    loop {
+        if let Some(img) = pacer.due(Instant::now()) {
+            shared.set_video(img);
+        }
+        let data = match rx.recv_timeout(pacer.wait(Instant::now())) {
+            Ok(d) => d,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if data.len() <= FRAME_HEADER || data[..4] != tag {
             continue;
         }
@@ -1268,7 +1312,7 @@ fn decode_loop(
             if let Some((_, frame)) = pending.remove(&e) {
                 expected = Some(e.wrapping_add(1));
                 match decoder.decode(&frame) {
-                    Ok(Some(img)) => shared.set_video(img),
+                    Ok(Some(img)) => pacer.push(Instant::now(), img),
                     Ok(None) => {}
                     Err(_) => {
                         expected = None;
@@ -1300,6 +1344,46 @@ fn decode_loop(
 #[cfg(test)]
 mod voice_packet_tests {
     use super::*;
+
+    fn img() -> zc_video::Image {
+        zc_video::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        }
+    }
+
+    #[test]
+    fn bunched_frames_are_spread_out() {
+        let mut p = Pacer::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        // Steady 30 fps: each frame is shown the moment it arrives.
+        let mut shown = vec![];
+        for i in 0..20u64 {
+            let t = ms(i * 33);
+            p.push(t, img());
+            assert!(p.due(t).is_some(), "frame {i} held back");
+            shown.push(t);
+        }
+        // Then three arrive at once: shown one per ~frame, not together.
+        let t = ms(20 * 33 + 60);
+        for _ in 0..3 {
+            p.push(t, img());
+        }
+        assert!(p.due(t).is_some());
+        assert!(p.due(t).is_none(), "second of the burst shown at once");
+        let mut times = vec![];
+        let mut now = t;
+        while times.len() < 2 {
+            now += p.wait(now).max(Duration::from_millis(1));
+            if p.due(now).is_some() {
+                times.push(now.duration_since(t).as_millis());
+            }
+        }
+        assert!((20..40).contains(&times[0]), "{times:?}");
+        assert!((45..75).contains(&times[1]), "{times:?}");
+    }
 
     #[test]
     fn volume_moves_evenly_by_ear() {

@@ -23,7 +23,12 @@ const HANGOVER_FRAMES: u32 = 30;
 /// The mic runs this many frames (80 ms) behind, so when speech is
 /// detected the moments before it are still there to fade in from silence:
 /// the first syllable isn't chopped and the gate doesn't pop open.
-const LOOKAHEAD: usize = 4;
+const LOOKAHEAD: usize = 5;
+/// Talking must last this many frames (60 ms) in a row before the gate
+/// opens: a mouse or key click is over in one or two, so it no longer
+/// opens the mic and gets sent as a pop. The look-ahead still has the
+/// start of the word, so nothing is cut.
+const ONSET_FRAMES: u32 = 3;
 /// Once the hangover runs out, the sound fades away over this many frames
 /// (160 ms) instead of stopping dead.
 const FADE_OUT: u32 = 8;
@@ -41,6 +46,8 @@ pub(crate) struct GateRule {
     pub hangover: u32,
     pub lookahead: usize,
     pub fade_out: u32,
+    /// Frames of talking in a row needed to open.
+    pub onset: u32,
 }
 
 /// Tuned on speech (`gate_on_speech`): RNNoise's probability alone dropped
@@ -52,6 +59,7 @@ pub(crate) const GATE: GateRule = GateRule {
     hangover: HANGOVER_FRAMES,
     lookahead: LOOKAHEAD,
     fade_out: FADE_OUT,
+    onset: ONSET_FRAMES,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,11 +74,17 @@ pub(crate) enum Gated {
 pub(crate) struct Gate {
     rule: GateRule,
     hangover: u32,
+    /// Talking frames in a row while closed.
+    streak: u32,
 }
 
 impl Gate {
     pub fn new(rule: GateRule) -> Self {
-        Self { rule, hangover: 0 }
+        Self {
+            rule,
+            hangover: 0,
+            streak: 0,
+        }
     }
 
     /// `voice`: RNNoise's probability; `level`: loudness after suppression.
@@ -79,18 +93,29 @@ impl Gate {
         let speaking = voice >= r.voice || (r.level > 0.0 && level >= r.level);
         let was_on = self.hangover > 0;
         if speaking {
+            if was_on {
+                self.hangover = r.hangover;
+                return Gated::Send;
+            }
+            self.streak += 1;
+            if self.streak < r.onset.max(1) {
+                return Gated::Hold;
+            }
+            self.streak = 0;
             self.hangover = r.hangover;
-            if was_on { Gated::Send } else { Gated::Start }
+            Gated::Start
         } else if self.hangover > 0 {
             self.hangover -= 1;
             Gated::Send
         } else {
+            self.streak = 0;
             Gated::Hold
         }
     }
 
     pub fn reset(&mut self) {
         self.hangover = 0;
+        self.streak = 0;
     }
 }
 
@@ -122,12 +147,17 @@ impl SoftGate {
         let rule = self.gate.rule;
         let (g0, g1) = match self.gate.step(voice, level) {
             Gated::Start => {
-                // Ramp the held frames up from silence, newest loudest.
+                // Ramp the frames before talking began up from silence;
+                // the talking ones held while the onset was confirmed play
+                // at full level. If talking fills the whole queue (just
+                // unmuted mid-word), the oldest frame does the fade-in.
                 // (A fade-out still running keeps the louder of the two.)
-                let n = self.held.len().max(1) as f32;
+                let talking = rule.onset.max(1) as usize - 1;
+                let pre = self.held.len().saturating_sub(talking).max(1) as f32;
                 for (i, h) in self.held.iter_mut().enumerate() {
-                    h.1 = h.1.max(i as f32 / n);
-                    h.2 = h.2.max((i as f32 + 1.0) / n);
+                    let i = i as f32;
+                    h.1 = h.1.max((i / pre).min(1.0));
+                    h.2 = h.2.max(((i + 1.0) / pre).min(1.0));
                 }
                 self.open = true;
                 self.fading = 0;
@@ -701,11 +731,31 @@ mod tests {
     }
 
     #[test]
+    fn a_click_does_not_open_the_gate_but_a_word_does() {
+        let mut g = SoftGate::new(GATE);
+        let mut sent = Vec::new();
+        // Quiet, a click spread over two frames, quiet, then a word.
+        for i in 0..60 {
+            let loud = (10..12).contains(&i) || (30..45).contains(&i);
+            let (v, level) = if loud { (0.1, 0.05) } else { (0.0, 0.0) };
+            if let Some((_, audible)) = g.push(vec![0.2; 8], v, level) {
+                sent.push(audible);
+            }
+        }
+        // Output runs LOOKAHEAD frames behind its input.
+        let first = sent.iter().position(|&a| a).unwrap();
+        assert!(first > 12, "the click opened the gate at {first}");
+        // The word's own first frame is at full level, with a fade before it.
+        assert!((30 - LOOKAHEAD..30).contains(&first), "opened at {first}");
+    }
+
+    #[test]
     fn soft_gate_fades_in_before_speech_and_out_after() {
         let rule = GateRule {
             hangover: 2,
             lookahead: 4,
             fade_out: 4,
+            onset: 1,
             ..GATE
         };
         let mut g = SoftGate::new(rule);
@@ -750,6 +800,14 @@ mod tests {
                     hangover: 20,
                     lookahead: 3,
                     fade_out: 1,
+                    ..GATE
+                },
+            ),
+            (
+                "1.0.6",
+                GateRule {
+                    onset: 1,
+                    lookahead: 4,
                     ..GATE
                 },
             ),

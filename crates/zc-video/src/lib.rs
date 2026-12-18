@@ -464,16 +464,24 @@ pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     scale_to_rgba(src, sw, sh, dw, dh, false)
 }
 
-/// Nearest-neighbour scaling to RGBA, from RGBA or (with `bgra`) BGRA.
-/// Rows are split across cores: at 1440p this is most of a frame's work
-/// outside the encoder.
+/// Bilinear scaling to RGBA (see [`taps`]), from RGBA or (with `bgra`)
+/// BGRA. Rows are split across cores: at 1440p this is most of a frame's
+/// work outside the encoder.
 fn scale_to_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, bgra: bool) -> Vec<u8> {
     if (sw, sh) == (dw, dh) && !bgra {
         return src.to_vec();
     }
-    let xs: Vec<usize> = (0..dw)
-        .map(|x| ((x as u64 * sw as u64 / dw as u64) as usize) * 4)
-        .collect();
+    let cols = taps(sw, dw);
+    let lines = taps(sh, dh);
+    let stride = sw as usize * 4;
+    let order = if bgra { [2, 1, 0, 3] } else { [0, 1, 2, 3] };
+    let px = |row: usize, col: usize| {
+        let at = row * stride + col * 4;
+        order.map(|c| src[at + c] as i32)
+    };
+    let mix = |a: [i32; 4], b: [i32; 4], w: i32| {
+        [0, 1, 2, 3].map(|c| (a[c] * (256 - w) + b[c] * w + 128) >> 8)
+    };
     let row_bytes = dw as usize * 4;
     let mut out = vec![0u8; row_bytes * dh as usize];
     let threads = std::thread::available_parallelism()
@@ -482,18 +490,21 @@ fn scale_to_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, bgra: bool) -> 
     let rows_each = (dh as usize).div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for (chunk, rows) in out.chunks_mut(rows_each * row_bytes).enumerate() {
-            let xs = &xs;
+            let (cols, lines, px, mix) = (&cols, &lines, &px, &mix);
             scope.spawn(move || {
                 for (i, row) in rows.chunks_exact_mut(row_bytes).enumerate() {
-                    let y = (chunk * rows_each + i) as u64;
-                    let from = (y * sh as u64 / dh as u64) as usize * sw as usize * 4;
-                    for (o, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(xs) {
-                        let p = &src[from + x..from + x + 4];
-                        if bgra {
-                            o.copy_from_slice(&[p[2], p[1], p[0], p[3]]);
-                        } else {
-                            o.copy_from_slice(p);
+                    let (r0, r1, wy) = lines[chunk * rows_each + i];
+                    for (o, &(c0, c1, wx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cols) {
+                        let mut v = px(r0, c0);
+                        if wx != 0 || wy != 0 {
+                            let top = mix(v, px(r0, c1), wx);
+                            v = if wy == 0 {
+                                top
+                            } else {
+                                mix(top, mix(px(r1, c0), px(r1, c1), wx), wy)
+                            };
                         }
+                        *o = v.map(|c| c as u8);
                     }
                 }
             });
@@ -511,6 +522,25 @@ struct Planes {
     print: u64,
 }
 
+/// Where each of `d` pixels in a line reads from in a line of `s`: the
+/// two nearest source pixels and the second one's weight, out of 256.
+/// Bilinear: a 1440p or 4K screen shrunk to 1080p keeps thin lines and
+/// small text whole, where picking one pixel each dropped or doubled them.
+fn taps(s: u32, d: u32) -> Vec<(usize, usize, i32)> {
+    let last = s.max(1) as usize - 1;
+    (0..d)
+        .map(|i| {
+            if s == d {
+                return (i as usize, i as usize, 0);
+            }
+            let x = ((i as f64 + 0.5) * s as f64 / d as f64 - 0.5).max(0.0);
+            let a = (x as usize).min(last);
+            let w = ((x - a as f64) * 256.0).round() as i32;
+            (a, (a + 1).min(last), w.clamp(0, 256))
+        })
+        .collect()
+}
+
 /// Scales RGBA (or BGRA) straight into 4:2:0 YUV in one pass, rows split
 /// across cores. Same BT.601 limited-range maths as openh264's own
 /// converter, in integers, so colours are unchanged; it saves a full-size
@@ -518,10 +548,29 @@ struct Planes {
 fn to_planes(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, bgra: bool) -> Planes {
     let (w, h) = (dw as usize, dh as usize);
     let (ri, bi) = if bgra { (2, 0) } else { (0, 2) };
-    let xs: Vec<usize> = (0..dw)
-        .map(|x| ((x as u64 * sw as u64 / dw as u64) as usize) * 4)
-        .collect();
-    let row_of = |y: usize| (y as u64 * sh as u64 / dh as u64) as usize * sw as usize * 4;
+    let cols = taps(sw, dw);
+    let lines = taps(sh, dh);
+    let stride = sw as usize * 4;
+    // One source pixel's red, green and blue.
+    let px = |row: usize, col: usize| {
+        let at = row * stride + col * 4;
+        [src[at + ri] as i32, src[at + 1] as i32, src[at + bi] as i32]
+    };
+    let mix = |a: [i32; 3], b: [i32; 3], w: i32| {
+        [0, 1, 2].map(|c| (a[c] * (256 - w) + b[c] * w + 128) >> 8)
+    };
+    let sample = |row: (usize, usize, i32), col: (usize, usize, i32)| {
+        let (r0, r1, wy) = row;
+        let (c0, c1, wx) = col;
+        if wx == 0 && wy == 0 {
+            return px(r0, c0);
+        }
+        let top = mix(px(r0, c0), px(r0, c1), wx);
+        if wy == 0 {
+            return top;
+        }
+        mix(top, mix(px(r1, c0), px(r1, c1), wx), wy)
+    };
     let mut out = vec![0u8; w * h * 3 / 2];
     let (yp, uv) = out.split_at_mut(w * h);
     let (up, vp) = uv.split_at_mut(w * h / 4);
@@ -536,19 +585,17 @@ fn to_planes(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, bgra: bool) -> Plan
             .zip(vp.chunks_mut(pairs_each * w / 2))
             .enumerate()
             .map(|(chunk, ((ys, us), vs))| {
-                let (xs, row_of) = (&xs, &row_of);
+                let (cols, lines, sample) = (&cols, &lines, &sample);
                 scope.spawn(move || {
                     for p in 0..ys.len() / (2 * w) {
                         let top = (chunk * pairs_each + p) * 2;
-                        let rows = [row_of(top), row_of(top + 1)];
+                        let rows = [lines[top], lines[(top + 1).min(lines.len() - 1)]];
                         let (y0, y1) = ys[p * 2 * w..(p + 1) * 2 * w].split_at_mut(w);
                         for i in 0..w / 2 {
                             let mut sum = [0i32; 3];
                             for (r, yrow) in [(0, &mut *y0), (1, &mut *y1)] {
                                 for dx in 0..2 {
-                                    let at = rows[r] + xs[i * 2 + dx];
-                                    let px = &src[at..at + 3];
-                                    let (cr, cg, cb) = (px[ri] as i32, px[1] as i32, px[bi] as i32);
+                                    let [cr, cg, cb] = sample(rows[r], cols[i * 2 + dx]);
                                     yrow[i * 2 + dx] =
                                         (((66 * cr + 129 * cg + 25 * cb) >> 8) + 16) as u8;
                                     sum[0] += cr;
@@ -920,6 +967,26 @@ mod tests {
         changed[1] ^= 0xff;
         assert_eq!(a, to_planes(&src, sw, sh, w, h, false).print);
         assert_ne!(a, to_planes(&changed, sw, sh, w, h, false).print);
+    }
+
+    #[test]
+    fn shrinking_keeps_thin_lines() {
+        // A one-pixel white line on black, at every column of a 2560 wide
+        // screen shrunk to 1920: it must never vanish.
+        let (sw, sh, dw, dh) = (2560u32, 16u32, 1920u32, 12u32);
+        for col in 0..40 {
+            let mut src = vec![0u8; (sw * sh * 4) as usize];
+            for y in 0..sh {
+                let at = ((y * sw + col) * 4) as usize;
+                src[at..at + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+            let planes = to_planes(&src, sw, sh, dw, dh, false);
+            let brightest = planes.yuv.y()[..dw as usize].iter().max().copied();
+            assert!(
+                brightest > Some(16 + 60),
+                "line at {col} lost: {brightest:?}"
+            );
+        }
     }
 
     #[test]
