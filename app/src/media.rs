@@ -44,14 +44,20 @@ const SPEECH_GAP: u32 = 10;
 const AUDIO_HEADER: usize = 9;
 /// group tag (4) + sequence number (4) + keyframe flag (1).
 const FRAME_HEADER: usize = 9;
-/// Frames queued per viewer before we skip to the next keyframe.
-const VIEWER_QUEUE: usize = 8;
-/// Over this many frames queued, a viewer's link is falling behind and the
-/// bitrate steps down before frames have to be dropped.
-const QUEUE_BACKOFF: usize = 3;
+/// Frames queued per viewer before we skip to the next keyframe. Picture
+/// quality comes before delay for screens: a second of slack rides out a
+/// slow patch without dropping frames.
+const VIEWER_QUEUE: usize = 30;
+/// Over this many frames queued (0.4 s), a viewer's link is really behind
+/// and the bitrate steps down before frames have to be dropped.
+const QUEUE_BACKOFF: usize = 12;
+/// How long a backlog must last before the bitrate steps down.
+const RATE_PATIENCE: Duration = Duration::from_millis(500);
 /// How long all links must keep up before the bitrate steps back up.
-const RATE_RECOVER: Duration = Duration::from_millis(1500);
+const RATE_RECOVER: Duration = Duration::from_millis(1000);
 const MAX_FILE_HEADER: usize = 1024;
+/// Loudest a volume slider goes: 150% (the slider's 3, where 2 is 100%).
+pub const MAX_GAIN: f32 = 1.5;
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Four bytes of the group id, so packets for another group are dropped.
@@ -239,6 +245,7 @@ pub struct MediaShared {
     prefs: Mutex<Option<std::path::PathBuf>>,
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
+    screen_volume: AtomicU32,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Our own outgoing stream, while sharing.
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
@@ -258,11 +265,12 @@ impl MediaShared {
             frame_times: Mutex::new(std::collections::VecDeque::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
-            vhs: AtomicBool::new(true),
+            vhs: AtomicBool::new(false),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
+            screen_volume: AtomicU32::new(1.0f32.to_bits()),
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
             loss: Mutex::new(HashMap::new()),
@@ -339,7 +347,7 @@ impl MediaShared {
         self.deafened.load(Ordering::Relaxed)
     }
 
-    /// The faint worn-tape colour on voices we hear; on by default.
+    /// The faint worn-tape colour on voices we hear; off by default.
     pub fn vhs(&self) -> bool {
         self.vhs.load(Ordering::Relaxed)
     }
@@ -367,7 +375,14 @@ impl MediaShared {
             return;
         };
         let d = self.devices();
-        let mut text = format!("vhs={}\n", if self.vhs() { "on" } else { "off" });
+        // "tape", not the old "vhs": that was saved as on by default, and
+        // the default is off now.
+        let mut text = format!(
+            "tape={}\nvoice={}\nstream={}\n",
+            if self.vhs() { "on" } else { "off" },
+            self.voice_volume(),
+            self.screen_volume()
+        );
         if let Some(i) = d.input {
             text += &format!("input={i}\n");
         }
@@ -384,7 +399,19 @@ impl MediaShared {
             let mut d = zc_voice::DeviceChoice::default();
             for line in text.lines() {
                 match line.split_once('=') {
-                    Some(("vhs", v)) => self.vhs.store(v != "off", Ordering::Relaxed),
+                    Some(("tape", v)) => self.vhs.store(v == "on", Ordering::Relaxed),
+                    Some(("voice", v)) => {
+                        if let Ok(v) = v.parse::<f32>() {
+                            self.voice_volume
+                                .store(v.clamp(0.0, MAX_GAIN).to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                    Some(("stream", v)) => {
+                        if let Ok(v) = v.parse::<f32>() {
+                            self.screen_volume
+                                .store(v.clamp(0.0, MAX_GAIN).to_bits(), Ordering::Relaxed);
+                        }
+                    }
                     Some(("input", v)) if !v.is_empty() => d.input = Some(v.to_string()),
                     Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
                     _ => {}
@@ -401,6 +428,18 @@ impl MediaShared {
 
     pub fn radio_volume(&self) -> f32 {
         f32::from_bits(self.radio_volume.load(Ordering::Relaxed))
+    }
+
+    /// The watched screen share's sound (1.0 = as sent).
+    pub fn screen_volume(&self) -> f32 {
+        f32::from_bits(self.screen_volume.load(Ordering::Relaxed))
+    }
+
+    pub fn set_screen_volume(&self, v: f32) {
+        let v = v.clamp(0.0, MAX_GAIN);
+        self.screen_volume.store(v.to_bits(), Ordering::Relaxed);
+        self.with_mixer(|m| m.screen_volume = v);
+        self.save_prefs();
     }
 
     /// Unmuting while deafened undeafens too, as in other voice apps.
@@ -427,8 +466,10 @@ impl MediaShared {
     }
 
     pub fn set_voice_volume(&self, v: f32) {
+        let v = v.clamp(0.0, MAX_GAIN);
         self.voice_volume.store(v.to_bits(), Ordering::Relaxed);
         self.with_mixer(|m| m.voice_volume = v);
+        self.save_prefs();
     }
 
     pub fn set_radio_volume(&self, v: f32) {
@@ -495,6 +536,7 @@ impl MediaShared {
             m.vhs = self.vhs();
             m.voice_volume = self.voice_volume();
             m.radio_volume = self.radio_volume();
+            m.screen_volume = self.screen_volume();
         }
         *self.mixer.lock().unwrap() = Some(audio.mixer.clone());
         *self.audio.lock().unwrap() = Some(audio.settings.clone());
@@ -867,10 +909,10 @@ impl Media {
             // smaller frames keep the picture moving instead of freezing it.
             // Step down fast, climb back slowly (like TCP).
             if backed_up {
-                if steady_since.elapsed() >= Duration::from_millis(200) {
-                    rate = (rate * 7 / 10).max(zc_video::MIN_RATE);
+                if steady_since.elapsed() >= RATE_PATIENCE {
+                    rate = (rate * 85 / 100).max(zc_video::MIN_RATE);
+                    steady_since = Instant::now();
                 }
-                steady_since = Instant::now();
             } else if rate < 1000 && steady_since.elapsed() >= RATE_RECOVER {
                 rate = (rate * 11 / 10).min(1000);
                 steady_since = Instant::now();
@@ -967,10 +1009,11 @@ impl Media {
         s.share.request_keyframe();
     }
 
-    pub fn remove_viewer(&mut self, peer: PeerId) {
-        if let Some(s) = &self.share {
-            s.viewers.lock().unwrap().remove(&peer);
-        }
+    /// Stops sending our screen to `peer`; whether they were watching.
+    pub fn remove_viewer(&mut self, peer: PeerId) -> bool {
+        self.share
+            .as_ref()
+            .is_some_and(|s| s.viewers.lock().unwrap().remove(&peer).is_some())
     }
 
     pub fn watching(&self) -> Option<(GroupId, PeerId)> {

@@ -530,7 +530,9 @@ fn device_pick(
     devices: &[zc_voice::DeviceInfo],
 ) -> Option<Option<String>> {
     let mut changed = None;
-    ui.horizontal(|ui| {
+    // Wraps the picker under its label on a narrow page: a row wider than
+    // the page would widen every row after it.
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(label).font(hand(21.0)).color(INK));
         let current = chosen
             .as_ref()
@@ -538,7 +540,11 @@ fn device_pick(
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "Windows' default".into());
         egui::ComboBox::from_id_salt(id)
-            .width((ui.available_width() - 20.0).clamp(160.0, 380.0))
+            .width(
+                (ui.available_width() - 20.0)
+                    .clamp(120.0, 380.0)
+                    .min(ui.max_rect().width() - 20.0),
+            )
             .selected_text(
                 RichText::new(super::shorten(&current, 46))
                     .font(hand(19.0))
@@ -569,6 +575,95 @@ fn device_pick(
 }
 
 impl Gui {
+    /// Toolbar: "Update to x.y.z" once a newer release is found.
+    pub(super) fn update_button(&mut self, ui: &mut egui::Ui) {
+        match &self.update {
+            super::Update::Found(r) => {
+                let r = r.clone();
+                if theme::primary(
+                    ui,
+                    true,
+                    theme::with_icon(theme::icon::DOWNLOAD, &format!("Update to {}", r.version)),
+                    0.0,
+                )
+                .on_hover_text(
+                    "Only the same version can talk to each other, so friends on the new one \
+                     can't reach you until you update",
+                )
+                .clicked()
+                {
+                    self.apply_update(ui.ctx(), r);
+                }
+            }
+            super::Update::Applying(r, _) => {
+                ui.spinner();
+                ui.label(RichText::new(format!("Getting {}…", r.version)).color(theme::MUTED));
+            }
+            _ => {}
+        }
+    }
+
+    fn updates_notes(&mut self, ui: &mut egui::Ui) {
+        let h = heading(ui, "Updates", 70);
+        star(
+            ui.painter(),
+            pos2(h.right() + 22.0, h.center().y),
+            8.0,
+            71,
+            RED_PEN,
+        );
+        let mut auto = self.auto_update;
+        if tick(
+            ui,
+            &mut auto,
+            "Look for a new version when ZeroCukru starts",
+            72,
+        )
+        .clicked()
+        {
+            self.set_auto_update(auto);
+        }
+        note(
+            ui,
+            "asks GitHub, where the releases live. only the same version talks to each other, \
+             so stay current",
+        );
+        let status = match &self.update {
+            super::Update::Idle => format!("you have {}", zerocukru::update::VERSION),
+            super::Update::Checking(_) => "looking...".into(),
+            super::Update::UpToDate => {
+                format!("{} is the newest. nice", zerocukru::update::VERSION)
+            }
+            super::Update::Found(r) => format!("{} is out! (button up top)", r.version),
+            super::Update::Applying(r, _) => format!("getting {}...", r.version),
+            super::Update::InstallerOpened => "the installer is open".into(),
+            super::Update::Failed(e) => format!("couldn't check: {e}"),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(status).font(hand(19.0)).color(INK));
+            let busy = matches!(
+                self.update,
+                super::Update::Checking(_) | super::Update::Applying(..)
+            );
+            if !busy
+                && ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("look now")
+                                .font(hand(18.0))
+                                .color(RED_PEN)
+                                .underline(),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                self.check_updates_now(ui.ctx());
+            }
+        });
+    }
+
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
         let full = ui.available_rect_before_wrap();
         let r = Rect::from_min_max(
@@ -579,17 +674,24 @@ impl Gui {
         paper(ui.painter(), r);
 
         // Doodles in the margins and corners.
+        // A narrow page gives the right margin to the writing instead.
+        let roomy = r.width() >= 640.0;
         let p = ui.painter_at(r);
-        can_doodle(&p, pos2(r.right() - 70.0, r.top() + 62.0), 1.15, 3);
-        star(&p, pos2(r.right() - 130.0, r.top() + 34.0), 9.0, 5, RED_PEN);
-        star(&p, pos2(r.right() - 28.0, r.top() + 112.0), 6.0, 6, INK);
+        if roomy {
+            can_doodle(&p, pos2(r.right() - 70.0, r.top() + 62.0), 1.15, 3);
+            star(&p, pos2(r.right() - 130.0, r.top() + 34.0), 9.0, 5, RED_PEN);
+            star(&p, pos2(r.right() - 28.0, r.top() + 112.0), 6.0, 6, INK);
+        }
         heart(&p, pos2(r.left() + 46.0, r.bottom() - 40.0), 11.0, 8);
         spiral(&p, pos2(r.right() - 40.0, r.bottom() - 36.0), 16.0, 11);
         smiley(&p, pos2(r.left() + 45.0, r.top() + 150.0), 12.0, 13);
 
         let inner = Rect::from_min_max(
             pos2(r.left() + MARGIN_X + 10.0, r.top() + 14.0),
-            pos2(r.right() - 150.0, r.bottom() - 10.0),
+            pos2(
+                r.right() - if roomy { 150.0 } else { 24.0 },
+                r.bottom() - 10.0,
+            ),
         );
         let mut page = ui.new_child(UiBuilder::new().max_rect(inner));
         {
@@ -613,7 +715,11 @@ impl Gui {
             v.selection.stroke = Stroke::new(1.0, RED_PEN);
         }
         page.spacing_mut().item_spacing.y = 8.0;
-        self.settings_contents(&mut page, r);
+        // Scrolls when the window is too short for every note.
+        egui::ScrollArea::vertical()
+            .id_salt("settings-page")
+            .auto_shrink([false, true])
+            .show(&mut page, |ui| self.settings_contents(ui));
         // Whatever room the notes left goes to the big doodle.
         let used = page.min_rect().bottom() + 24.0;
         scene(
@@ -625,7 +731,7 @@ impl Gui {
         );
     }
 
-    fn settings_contents(&mut self, ui: &mut egui::Ui, paper_rect: Rect) {
+    fn settings_contents(&mut self, ui: &mut egui::Ui) {
         let title = ui
             .label(
                 RichText::new("Settings ~ my lil notebook")
@@ -690,6 +796,21 @@ impl Gui {
                         self.devices = None;
                     }
                 });
+                if let Some(v) = super::volume_slider(
+                    ui,
+                    RichText::new("Voices:").font(hand(21.0)).color(INK),
+                    media.voice_volume(),
+                ) {
+                    media.set_voice_volume(v);
+                }
+                if let Some(v) = super::volume_slider(
+                    ui,
+                    RichText::new("Streams:").font(hand(21.0)).color(INK),
+                    media.screen_volume(),
+                ) {
+                    media.set_screen_volume(v);
+                }
+                note(ui, "(2 on the slider is 100%, all the way is 150%)");
                 let mut tape = media.vhs();
                 if tick(
                     ui,
@@ -736,19 +857,18 @@ impl Gui {
             );
         }
 
-        // Signature at the bottom of the page.
-        ui.painter().text(
-            pos2(
-                paper_rect.left() + MARGIN_X + 10.0,
-                paper_rect.bottom() - 18.0,
-            ),
-            Align2::LEFT_BOTTOM,
-            format!(
+        ui.add_space(16.0);
+        self.updates_notes(ui);
+
+        // Signed at the end of the notes.
+        ui.add_space(18.0);
+        note(
+            ui,
+            &format!(
                 "ZeroCukru v{}  ~ zero sugar, all fizz",
                 env!("CARGO_PKG_VERSION")
             ),
-            hand(17.0),
-            PENCIL,
         );
+        ui.add_space(8.0);
     }
 }

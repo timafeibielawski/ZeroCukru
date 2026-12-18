@@ -64,9 +64,12 @@ app (egui UI, worn old-web "zero sugar" theme)
 
 - Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
 - All links are QUIC with TLS 1.3, authenticated by peer key.
-- Protocol names (ALPN) end in a number, now `zerocukru/main/2` and
-  `zerocukru/join/2`. Peers with a different number are refused in the TLS
-  handshake, so raising it cuts off old builds. `/2` arrived in 1.0.1.
+- Protocol names (ALPN) end in the app's version, e.g. `zerocukru/main/1.0.3`.
+  Peers on any other version are refused in the TLS handshake, both ways, so
+  every release cuts off all older ones by itself (1.0.1–1.0.2 used `/2`,
+  older builds `/1`). The app checks GitHub releases and updates itself:
+  installed copies run the new MSI, portable copies swap in the new exe and
+  delete the old one.
 - **Only peers whose keys you have accepted can connect** (allowlist). Strangers
   cannot open a connection at all.
 - Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
@@ -165,13 +168,16 @@ app (egui UI, worn old-web "zero sugar" theme)
   datagrams → adaptive jitter buffer (40–300 ms, sized to each sender's
   measured jitter; extra delay is trimmed by skipping quiet frames).
 - The encoder runs on every frame; the voice gate only decides what is sent.
-  60 ms from before speech is detected goes out first, so first words are
-  not cut; 400 ms of hangover keeps word endings.
+  It opens on RNNoise's voice probability or on sound that survives noise
+  suppression (RNNoise alone dropped soft syllables mid-sentence; checked
+  on speech with `gate_on_speech`). 100 ms from before speech is detected
+  goes out first, so first words are not cut; 600 ms of hangover keeps word
+  endings and short pauses.
 - Device rates are converted with a windowed-sinc resampler (no aliasing at
   44.1 ↔ 48 kHz).
 - Listening side only: an optional, faint worn-VHS tone on voices (soft top
   end, slight wow and flutter, a little tape saturation, hiss that follows
-  speech). On by default, one switch to turn it off, remembered per PC.
+  speech). Off by default, one switch in Settings, remembered per PC.
 - Deafen also mutes the microphone; unmuting while deafened undeafens.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
   since only a few people talk at once.
@@ -403,8 +409,10 @@ extra layer. Who is in voice, who shares a screen, the radio queue and display
 names are signalled inside MLS group messages (`GroupPayload::Signal`).
 
 - **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
-  40 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
-  activity detection gate the mic, with 60 ms pre-roll; adaptive jitter
+  32 kbit/s with in-band FEC planned for 20% loss, DTX and VBR: steadiness
+  before richness. RNNoise suppression and its voice activity detection,
+  plus what sound survives suppression, gate the mic, with 100 ms pre-roll
+  and 600 ms hangover; adaptive jitter
   buffer with FEC recovery and concealment that waits for late packets
   rather than skipping them and lets quiet frames go to shrink again; sinc
   resampling; optional VHS tone; full mesh over unreliable QUIC datagrams.
@@ -417,11 +425,14 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
 - **Screen sharing** (`zc-video`): a chosen screen or a single window (its
   own Windows Graphics Capture session, so covering windows stay private;
   other systems poll the window), OpenH264
-  in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
-  QUIC stream, sent directly to each viewer. When a viewer's queue starts
-  filling, the encoder's bitrate steps down (to 15% at worst) and climbs back
-  once every link keeps up, so a slow link gets a softer picture rather than
-  a frozen one; a viewer that still falls behind skips to the next keyframe.
+  in screen-content mode at 1080p30 (6 Mbit/s). Picture quality comes before
+  delay: each frame is one QUIC stream, sent directly to each viewer, and a
+  viewer may fall up to a second (30 frames) behind before skipping to the
+  next keyframe. Only a backlog over 0.4 s that lasts half a second steps
+  the bitrate down (by 15%, to 15% at worst); it climbs back once every link
+  keeps up for a second. A share is open to the group or private to the
+  call: the streamer refuses viewers outside the call and drops those who
+  leave it.
   OpenH264 is built with NASM assembly (about 6× faster encoding); window
   capture waits only for what is left of each frame interval.
   Sound goes along (Windows 10 2004+ process loopback, Opus music at

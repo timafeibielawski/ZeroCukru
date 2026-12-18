@@ -13,16 +13,80 @@ use crate::opus::{Encoder, FRAME, Mode, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::{Error, Result};
 
-/// Voice bitrate: fullband speech at 40 kbps, room for clear voices plus
-/// the redundancy that recovers lost packets (DESIGN §8).
-pub const VOICE_BITRATE: i32 = 40_000;
-/// Keep sending this many frames after speech stops (400 ms), so word
-/// endings are not cut off.
-const HANGOVER_FRAMES: u32 = 20;
-/// Frames from just before speech is detected (60 ms), sent first so the
-/// start of the first word is not cut off.
-const PRE_ROLL: usize = 3;
+/// Voice bitrate: 32 kbps keeps speech clear (Opus is transparent for
+/// voice around there) and leaves room for the redundancy that rebuilds
+/// lost packets; steadiness comes before richness (DESIGN §8).
+pub const VOICE_BITRATE: i32 = 32_000;
+/// Keep sending this many frames after speech stops, so word endings and
+/// short pauses inside a sentence are not cut off.
+const HANGOVER_FRAMES: u32 = 30;
+/// Frames from just before speech is detected, sent first so the start of
+/// the first word is not cut off.
+const PRE_ROLL: usize = 5;
 const VOICE_PROBABILITY: f32 = 0.5;
+
+/// Decides, frame by frame, whether the microphone is sending. Only what
+/// is sent is gated; the encoder always runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GateRule {
+    /// RNNoise's voice probability that counts as talking on its own.
+    pub voice: f32,
+    /// Loudness left after noise suppression that counts as talking too
+    /// (0: off). RNNoise removes noise, so what is left is mostly voice.
+    pub level: f32,
+    pub hangover: u32,
+    pub pre_roll: usize,
+}
+
+/// Tuned on speech (`gate_on_speech`): RNNoise's probability alone dropped
+/// soft syllables mid-sentence; counting what survives suppression too,
+/// with a longer tail, removed every mid-sentence cut.
+pub(crate) const GATE: GateRule = GateRule {
+    voice: VOICE_PROBABILITY,
+    level: 0.002,
+    hangover: HANGOVER_FRAMES,
+    pre_roll: PRE_ROLL,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Gated {
+    /// Not talking: keep the frame for the pre-roll.
+    Hold,
+    /// Talking started: send the held frames, then this one.
+    Start,
+    Send,
+}
+
+pub(crate) struct Gate {
+    rule: GateRule,
+    hangover: u32,
+}
+
+impl Gate {
+    pub fn new(rule: GateRule) -> Self {
+        Self { rule, hangover: 0 }
+    }
+
+    /// `voice`: RNNoise's probability; `level`: loudness after suppression.
+    pub fn step(&mut self, voice: f32, level: f32) -> Gated {
+        let r = self.rule;
+        let speaking = voice >= r.voice || (r.level > 0.0 && level >= r.level);
+        let was_on = self.hangover > 0;
+        if speaking {
+            self.hangover = r.hangover;
+            if was_on { Gated::Send } else { Gated::Start }
+        } else if self.hangover > 0 {
+            self.hangover -= 1;
+            Gated::Send
+        } else {
+            Gated::Hold
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hangover = 0;
+    }
+}
 
 /// Switches the UI can flip while a call runs.
 #[derive(Default)]
@@ -314,11 +378,11 @@ fn encoder_loop(
     let mut denoise = nnnoiseless::DenoiseState::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut seq: u32 = 0;
-    let mut hangover = 0u32;
+    let mut gate = Gate::new(GATE);
     // The encoder runs on every frame, talking or not, so its state is
     // warm when speech starts; only what we send is gated.
     let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
-        std::collections::VecDeque::with_capacity(PRE_ROLL + 1);
+        std::collections::VecDeque::with_capacity(GATE.pre_roll + 1);
     let half = nnnoiseless::FRAME_SIZE;
     let mut scratch_in = vec![0f32; half];
     let mut scratch_out = vec![0f32; half];
@@ -346,7 +410,7 @@ fn encoder_loop(
             settings.mic_level.store(level.to_bits(), Ordering::Relaxed);
             if muted {
                 recent.clear();
-                hangover = 0;
+                gate.reset();
                 continue;
             }
             // Packets of 2 bytes or less are DTX silence; no need to send.
@@ -354,27 +418,118 @@ fn encoder_loop(
                 Ok(p) if p.len() > 2 => Some(p),
                 _ => None,
             };
-            let speaking = voice >= VOICE_PROBABILITY;
-            if speaking && hangover == 0 {
-                for (s, p) in recent.drain(..) {
-                    on_packet(s, p);
-                }
-            }
-            if speaking {
-                hangover = HANGOVER_FRAMES;
-            } else if hangover > 0 {
-                hangover -= 1;
-            } else {
-                if let Some(p) = pkt {
-                    if recent.len() == PRE_ROLL {
-                        recent.pop_front();
+            match gate.step(voice, level) {
+                Gated::Hold => {
+                    if let Some(p) = pkt {
+                        if recent.len() == GATE.pre_roll {
+                            recent.pop_front();
+                        }
+                        recent.push_back((seq, p));
                     }
-                    recent.push_back((seq, p));
+                    continue;
                 }
-                continue;
+                Gated::Start => {
+                    for (s, p) in recent.drain(..) {
+                        on_packet(s, p);
+                    }
+                }
+                Gated::Send => {}
             }
             if let Some(p) = pkt {
                 on_packet(seq, p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16-bit mono PCM WAV at 48 kHz, as Windows text-to-speech writes it.
+    fn read_wav(path: &str) -> Vec<f32> {
+        let b = std::fs::read(path).unwrap();
+        let data = b.windows(4).position(|w| w == b"data").unwrap() + 8;
+        b[data..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
+            .collect()
+    }
+
+    /// Runs speech through suppression and a gate; returns (speech frames,
+    /// speech frames not sent, times sending stopped inside speech).
+    fn run(speech: &[f32], gain: f32, noise: f32, rule: GateRule) -> (usize, usize, usize) {
+        let mut denoise = nnnoiseless::DenoiseState::new();
+        let half = nnnoiseless::FRAME_SIZE;
+        let (mut sin, mut sout) = (vec![0f32; half], vec![0f32; half]);
+        let peak = speech.chunks(FRAME).map(crate::rms).fold(0f32, f32::max);
+        let mut gate = Gate::new(rule);
+        let mut rng = 12345u32;
+        let (mut total, mut missed, mut cuts) = (0, 0, 0);
+        let mut sent_before = false;
+        for clean in speech.as_chunks::<FRAME>().0 {
+            let is_speech = crate::rms(clean) > peak * 0.05;
+            let mut frame: Vec<f32> = clean
+                .iter()
+                .map(|s| {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    s * gain + noise * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
+                })
+                .collect();
+            let mut voice = 0f32;
+            for block in frame.chunks_mut(half) {
+                for (d, s) in sin.iter_mut().zip(block.iter()) {
+                    *d = s * 32767.0;
+                }
+                voice = voice.max(denoise.process_frame(&mut sout, &sin));
+                for (d, s) in block.iter_mut().zip(sout.iter()) {
+                    *d = s / 32767.0;
+                }
+            }
+            let sent = gate.step(voice, crate::rms(&frame)) != Gated::Hold;
+            if is_speech {
+                total += 1;
+                if !sent {
+                    missed += 1;
+                    if sent_before {
+                        cuts += 1;
+                    }
+                }
+            }
+            sent_before = sent;
+        }
+        (total, missed, cuts)
+    }
+
+    /// Compares gate rules on real speech: ZC_SPEECH_WAV=<16-bit 48 kHz wav>.
+    #[test]
+    #[ignore]
+    fn gate_on_speech() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        let rules = [
+            (
+                "1.0.2",
+                GateRule {
+                    level: 0.0,
+                    hangover: 20,
+                    pre_roll: 3,
+                    ..GATE
+                },
+            ),
+            ("now", GATE),
+        ];
+        for (gain, noise) in [(1.0, 0.0), (0.3, 0.002), (0.1, 0.004), (0.05, 0.004)] {
+            for (name, rule) in rules {
+                let (total, missed, cuts) = run(&speech, gain, noise, rule);
+                println!(
+                    "gain {gain:<4} noise {noise:<5} {name:<15} missed {missed:>3}/{total} ({:.1}%) cuts {cuts}",
+                    missed as f32 * 100.0 / total as f32
+                );
             }
         }
     }

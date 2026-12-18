@@ -51,7 +51,9 @@ impl Encoder {
                         unsafe_opus::OPUS_SIGNAL_VOICE
                     );
                     opus_encoder_ctl!(st, unsafe_opus::OPUS_SET_INBAND_FEC_REQUEST, 1);
-                    opus_encoder_ctl!(st, unsafe_opus::OPUS_SET_PACKET_LOSS_PERC_REQUEST, 10);
+                    // Plan for heavier loss: more of each frame rides in the
+                    // next packet, so a lost one is rebuilt, not guessed.
+                    opus_encoder_ctl!(st, unsafe_opus::OPUS_SET_PACKET_LOSS_PERC_REQUEST, 20);
                     opus_encoder_ctl!(st, unsafe_opus::OPUS_SET_DTX_REQUEST, 1);
                 }
                 Mode::Music => {

@@ -34,6 +34,8 @@ pub struct Mixer {
     tracks: HashMap<TrackKey, Track>,
     pub voice_volume: f32,
     pub radio_volume: f32,
+    /// The sound of a watched screen share, apart from voices.
+    pub screen_volume: f32,
     pub deafened: bool,
     /// The faint worn-tape colour on voices (not on the radio).
     pub vhs: bool,
@@ -46,8 +48,9 @@ impl Default for Mixer {
             tracks: HashMap::new(),
             voice_volume: 1.0,
             radio_volume: 0.6,
+            screen_volume: 1.0,
             deafened: false,
-            vhs: true,
+            vhs: false,
             tape: Vhs::default(),
         }
     }
@@ -83,7 +86,7 @@ impl Mixer {
                     let (gain, bus) = match key.kind {
                         TrackKind::Voice => (self.voice_volume, &mut voices),
                         TrackKind::Radio => (self.radio_volume, &mut out),
-                        TrackKind::Screen => (self.voice_volume, &mut out),
+                        TrackKind::Screen => (self.screen_volume, &mut out),
                     };
                     if !self.deafened {
                         for (o, s) in bus.iter_mut().zip(pcm) {

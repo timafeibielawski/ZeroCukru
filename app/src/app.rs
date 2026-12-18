@@ -113,14 +113,18 @@ enum Signal {
     Voice {
         on: bool,
     },
-    /// `Some(quality)` while sharing my screen.
+    /// `Some(quality)` while sharing my screen; `private`: only people in
+    /// the call may watch.
     Screen {
         quality: Option<String>,
+        private: bool,
     },
     /// To a streamer: start or stop sending me frames.
     Watch {
         on: bool,
     },
+    /// From a streamer: this stream is only for people in the call.
+    WatchRefused,
     /// To the DJ: add a link to the queue.
     RadioAdd {
         url: String,
@@ -192,8 +196,11 @@ pub struct App {
     media: Media,
     /// Who is in voice, per group (us included). Not saved.
     voice: HashMap<GroupId, BTreeSet<PeerId>>,
-    /// Who shares a screen, per group, and at what quality.
-    screens: HashMap<GroupId, BTreeMap<PeerId, String>>,
+    /// Who shares a screen, per group: quality, and whether only people in
+    /// the call may watch.
+    screens: HashMap<GroupId, BTreeMap<PeerId, (String, bool)>>,
+    /// Our own share is for people in the call only.
+    share_private: bool,
     radio: HashMap<GroupId, RadioInfo>,
     radio_host: Option<RadioHost>,
     downloads: HashMap<FileId, FileState>,
@@ -220,6 +227,8 @@ pub struct Snapshot {
     pub call_elsewhere: Option<String>,
     /// We share our screen in the current group: quality and viewer count.
     pub sharing: Option<(String, usize)>,
+    /// Our share is for people in the call only.
+    pub sharing_private: bool,
     /// Whose screen we watch: name and full id.
     pub watching: Option<(String, String)>,
     pub radio: Option<RadioView>,
@@ -235,6 +244,8 @@ pub struct MemberView {
     pub in_voice: bool,
     /// Sharing their screen, at this quality.
     pub sharing: Option<String>,
+    /// Their share is only for people in the call.
+    pub sharing_private: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -352,14 +363,6 @@ fn downloads_dir() -> PathBuf {
     dir
 }
 
-fn quality_from(arg: &str) -> Quality {
-    match arg.trim() {
-        "1080" | "1080p" | "1080p30" => Quality::FULL_HD_30,
-        "1080p60" | "60" => Quality::FULL_HD_60,
-        _ => Quality::HD_30,
-    }
-}
-
 /// Decided votes kept in a snapshot.
 const VOTE_HISTORY: usize = 100;
 
@@ -469,6 +472,7 @@ impl App {
             media,
             voice: HashMap::new(),
             screens: HashMap::new(),
+            share_private: false,
             radio: HashMap::new(),
             radio_host: None,
             downloads: HashMap::new(),
@@ -536,6 +540,7 @@ impl App {
             .sharing()
             .filter(|(sg, _, _)| *sg == g)
             .map(|(_, q, n)| (q.label(), n));
+        snap.sharing_private = snap.sharing.is_some() && self.share_private;
         snap.messages = self
             .logs
             .get(&g)
@@ -575,7 +580,8 @@ impl App {
                 name: self.name_of(p),
                 me: *p == me,
                 in_voice: voice.is_some_and(|v| v.contains(p)),
-                sharing: screens.and_then(|s| s.get(p).cloned()),
+                sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
+                sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
             })
             .collect();
         let st = &self.groups[&g];
@@ -1660,13 +1666,15 @@ impl App {
         vec!["Left voice.".into()]
     }
 
-    /// `/share [720|1080|1080p60] [screen <id> | window <id>]`; the main
-    /// screen when no source is given.
+    /// `/share [open|private] [screen <id> | window <id>]`; the main screen
+    /// when no source is given. Always 1080p 30 fps. `private`: only people
+    /// in the call may watch.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
-        let mut q = Quality::HD_30;
+        let q = Quality::FULL_HD_30;
+        let mut private = false;
         let mut source = Source::MainScreen;
-        let usage = "usage: /share [720|1080|1080p60] [screen <id> | window <id>]";
+        let usage = "usage: /share [open|private] [screen <id> | window <id>]";
         let mut words = arg.split_whitespace();
         while let Some(w) = words.next() {
             let mut id = || {
@@ -1678,7 +1686,9 @@ impl App {
             match w {
                 "screen" => source = Source::Screen(id()?),
                 "window" => source = Source::Window(id()?),
-                other => q = quality_from(other),
+                "private" => private = true,
+                "open" => private = false,
+                _ => return Err(usage.into()),
             }
         }
         let no_sound = self
@@ -1686,11 +1696,16 @@ impl App {
             .start_share(g, source, q)
             .map_err(|e| format!("can't share: {e}"))?;
         let me = self.peer_id();
-        self.screens.entry(g).or_default().insert(me, q.label());
+        self.share_private = private;
+        self.screens
+            .entry(g)
+            .or_default()
+            .insert(me, (q.label(), private));
         self.send_signal(
             g,
             &Signal::Screen {
                 quality: Some(q.label()),
+                private,
             },
             None,
         )?;
@@ -1698,12 +1713,17 @@ impl App {
             Source::Window(_) => "a window",
             _ => "your screen",
         };
+        let who = if private {
+            "People in the call"
+        } else {
+            "Members"
+        };
         let mut lines = vec![format!(
-            "Sharing {what} at {} with its sound. Members can click Watch.",
+            "Sharing {what} at {} with its sound. {who} can click Watch.",
             q.label()
         )];
         if let Some(e) = no_sound {
-            lines[0] = format!("Sharing {what} at {}. Members can click Watch.", q.label());
+            lines[0] = format!("Sharing {what} at {}. {who} can click Watch.", q.label());
             lines.push(format!("Sharing without sound: {e}"));
         }
         Ok(lines)
@@ -1718,7 +1738,14 @@ impl App {
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&me);
         }
-        let _ = self.send_signal(g, &Signal::Screen { quality: None }, None);
+        let _ = self.send_signal(
+            g,
+            &Signal::Screen {
+                quality: None,
+                private: false,
+            },
+            None,
+        );
         vec!["Stopped sharing your screen.".into()]
     }
 
@@ -1728,8 +1755,11 @@ impl App {
             .trim()
             .parse()
             .map_err(|_| "usage: /watch <member id>")?;
-        if !self.screens.get(&g).is_some_and(|s| s.contains_key(&peer)) {
+        let Some((_, private)) = self.screens.get(&g).and_then(|s| s.get(&peer)).cloned() else {
             return Err("that member is not sharing a screen".into());
+        };
+        if private && self.media.call_group() != Some(g) {
+            return Err("that stream is only for people in the call: join voice first".into());
         }
         self.unwatch()?;
         self.media.watch(g, peer);
@@ -1973,7 +2003,8 @@ impl App {
                         && sg == g
                     {
                         let quality = Some(q.label());
-                        self.send_signal(g, &Signal::Screen { quality }, Some(sender))?;
+                        let private = self.share_private;
+                        self.send_signal(g, &Signal::Screen { quality, private }, Some(sender))?;
                     }
                     if let Some(h) = &self.radio_host
                         && h.group == g
@@ -2000,6 +2031,14 @@ impl App {
                     set.remove(&sender)
                 };
                 self.sync_voice_targets(g);
+                // Left the call: a private stream stops for them too.
+                if !on
+                    && self.share_private
+                    && self.media.sharing().is_some_and(|(sg, _, _)| sg == g)
+                    && self.media.remove_viewer(sender)
+                {
+                    self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
+                }
                 if changed {
                     let what = if on { "joined" } else { "left" };
                     out.push(format!("{} {what} voice.", self.name_of(&sender)));
@@ -2009,11 +2048,11 @@ impl App {
                     }
                 }
             }
-            Signal::Screen { quality } => {
+            Signal::Screen { quality, private } => {
                 let screens = self.screens.entry(g).or_default();
                 match quality {
                     Some(q) => {
-                        if screens.insert(sender, q).is_none() {
+                        if screens.insert(sender, (q, private)).is_none() {
                             out.push(format!(
                                 "{} is sharing their screen.",
                                 self.name_of(&sender)
@@ -2029,8 +2068,21 @@ impl App {
                     }
                 }
             }
+            Signal::WatchRefused => {
+                if self.media.watching() == Some((g, sender)) {
+                    self.media.stop_watch();
+                    out.push(format!(
+                        "{}'s stream is only for people in the call.",
+                        self.name_of(&sender)
+                    ));
+                }
+            }
             Signal::Watch { on } => {
-                if on {
+                let mine = self.media.sharing().is_some_and(|(sg, _, _)| sg == g);
+                let in_call = self.voice.get(&g).is_some_and(|v| v.contains(&sender));
+                if on && mine && self.share_private && !in_call {
+                    self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
+                } else if on {
                     self.media.add_viewer(g, sender);
                     out.push(format!(
                         "{} is watching your screen.",
@@ -2124,8 +2176,9 @@ Commands:
   /download <id>      fetch a shared file; /save <id> writes it to Downloads
   /name <name>        set the name others see
   /voice [off]        join (or leave) voice in the current group
-  /share [720|1080|1080p60] [screen <id> | window <id>], /unshare
-                      share your screen or one window
+  /share [open|private] [screen <id> | window <id>], /unshare
+                      share your screen or one window at 1080p 30 fps;
+                      private: only people in the call can watch
   /watch <member id>, /unwatch          watch a member's screen
   /radio <link>       queue a song; /skip, /radiostop
   /export <path>      save your account to open on another PC (terminal client)

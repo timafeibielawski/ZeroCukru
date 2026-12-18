@@ -14,17 +14,21 @@ A first prototype of everything works, in a desktop window (`zerocukru`) and a
 terminal client (`zerocukru-cli`):
 
 - End-to-end encrypted group chat, invites approved by vote, offline catch-up.
-- Voice: Opus at 24 kbit/s with noise suppression. **Use headphones**: there
-  is no echo cancellation yet.
-- Screen sharing at 720p30, 1080p30 or 1080p60: a whole screen, or one
-  window or app (windows covering it stay private), with a preview of your
-  own stream while ZeroCukru has focus.
+- Voice: Opus at 32 kbit/s with noise suppression, tuned for steady sound
+  over richness. **Use headphones**: there is no echo cancellation yet.
+- Screen sharing at 1080p 30 fps: a whole screen, or one window or app
+  (windows covering it stay private), open to the whole group or only to
+  people in the call. Viewers can hide the picture and set the stream's
+  volume apart from voices.
+- Only the very same version connects to each other. The app looks for new
+  releases on GitHub and updates itself (installer or portable).
 - Votes: open votes, their results and history are in each group's
   **admin** tab.
 - **Settings** (toolbar): pick the microphone and speakers (switches live,
-  even mid-call), the old tape tone, and whether closing the window keeps
-  ZeroCukru running in the tray (on by default; right-click the tray icon to
-  quit).
+  even mid-call), voice and stream volume (2 on the slider is 100%), the old
+  tape tone (off by default), whether closing the window keeps ZeroCukru
+  running in the tray (on by default; right-click the tray icon to quit),
+  and update checks.
 - Radio and file sharing exist in the terminal client only; the window keeps
   to talking and streaming.
 

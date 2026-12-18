@@ -15,7 +15,11 @@ fn main() -> eframe::Result {
         data: zerocukru::default_data_dir(),
         local: false,
         restore: None,
+        replace: None,
     });
+    if let Some(old) = args.replace.clone() {
+        zerocukru::update::remove_old(old);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ZeroCukru")

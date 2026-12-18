@@ -156,7 +156,7 @@ impl Quality {
     pub const FULL_HD_30: Quality = Quality {
         max_height: 1080,
         fps: 30,
-        bitrate: 4_500_000,
+        bitrate: 6_000_000,
     };
     pub const FULL_HD_60: Quality = Quality {
         max_height: 1080,

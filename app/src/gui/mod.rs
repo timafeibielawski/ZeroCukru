@@ -17,6 +17,7 @@ use eframe::egui::{
 use zerocukru::Args;
 use zerocukru::app::{FileState, MessageView, ProposalView, Snapshot, VoteResult};
 use zerocukru::media::MediaShared;
+use zerocukru::update;
 
 use backend::{Handle, ToBackend, ToUi};
 use theme::icon;
@@ -65,15 +66,10 @@ enum Dialog {
     Share {
         sources: Vec<zc_video::SourceInfo>,
         pick: Option<usize>,
-        quality: usize,
+        /// Only people in the call may watch.
+        private: bool,
     },
 }
-
-const QUALITIES: [(&str, &str); 3] = [
-    ("720", "720p 30 fps"),
-    ("1080", "1080p 30 fps"),
-    ("1080p60", "1080p 60 fps"),
-];
 const TALK_LEVEL: f32 = 0.02;
 /// The footer ticker.
 const TICKER: &str = "\u{2605} zero sugar \u{00B7} all fizz \u{2605} no servers, no sugar, \
@@ -106,7 +102,10 @@ pub struct Gui {
     status: Option<(String, bool)>,
     input: String,
     tab: Tab,
-    quality: usize,
+    /// The last "who can watch" choice for sharing: call only.
+    share_private: bool,
+    /// The watched stream's picture is folded away (its sound plays on).
+    stream_hidden: bool,
     dialog: Option<Dialog>,
     video: Option<(u64, TextureHandle)>,
     /// Our own stream, as the preview shows it.
@@ -129,6 +128,25 @@ pub struct Gui {
     told_tray: bool,
     /// Microphones and speakers, listed when Settings first opens.
     devices: Option<(Vec<zc_voice::DeviceInfo>, Vec<zc_voice::DeviceInfo>)>,
+    /// Ask GitHub for a newer release when the app starts.
+    auto_update: bool,
+    update: Update,
+    /// Closing for real (an update is taking over): skip the tray.
+    quit_now: bool,
+}
+
+/// Where looking for (and installing) a newer release stands.
+pub(super) enum Update {
+    Idle,
+    Checking(std::sync::mpsc::Receiver<Result<Option<update::Release>, String>>),
+    UpToDate,
+    Found(update::Release),
+    Applying(
+        update::Release,
+        std::sync::mpsc::Receiver<Result<update::Applied, String>>,
+    ),
+    InstallerOpened,
+    Failed(String),
 }
 
 /// Window choices kept per PC (not per account), in the data folder.
@@ -138,6 +156,20 @@ const WINDOW_PREFS: &str = "window.prefs";
 enum Pick {
     Import,
     Export,
+}
+
+fn check_for_update(
+    ctx: &egui::Context,
+) -> std::sync::mpsc::Receiver<Result<Option<update::Release>, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new()
+        .name("zc-update-check".into())
+        .spawn(move || {
+            let _ = tx.send(update::check());
+            ctx.request_repaint();
+        });
+    rx
 }
 
 /// Looks for account files on a thread of its own (USB sticks can be slow).
@@ -163,8 +195,15 @@ impl Gui {
         let finding = (!profile_exists).then(|| find_accounts(&ctx));
         let data_dir = args.data.clone();
         // On unless turned off, like most voice apps.
-        let close_to_tray = !std::fs::read_to_string(data_dir.join(WINDOW_PREFS))
-            .is_ok_and(|t| t.contains("tray=off"));
+        let prefs = std::fs::read_to_string(data_dir.join(WINDOW_PREFS)).unwrap_or_default();
+        let close_to_tray = !prefs.contains("tray=off");
+        let auto_update = !prefs.contains("updates=off");
+        // Tests never reach out to GitHub.
+        let update = if auto_update && !cfg!(test) {
+            Update::Checking(check_for_update(&ctx))
+        } else {
+            Update::Idle
+        };
         Gui {
             #[cfg(test)]
             last_command: None,
@@ -191,7 +230,8 @@ impl Gui {
             status: None,
             input: String::new(),
             tab: Tab::Chat,
-            quality: 0,
+            share_private: false,
+            stream_hidden: false,
             dialog: None,
             video: None,
             preview_tex: None,
@@ -206,6 +246,80 @@ impl Gui {
             app_window: None,
             told_tray: false,
             devices: None,
+            auto_update,
+            update,
+            quit_now: false,
+        }
+    }
+
+    fn save_window_prefs(&self) {
+        let on_off = |b: bool| if b { "on" } else { "off" };
+        let _ = std::fs::write(
+            self.data_dir.join(WINDOW_PREFS),
+            format!(
+                "tray={}\nupdates={}\n",
+                on_off(self.close_to_tray),
+                on_off(self.auto_update)
+            ),
+        );
+    }
+
+    pub(super) fn set_auto_update(&mut self, on: bool) {
+        self.auto_update = on;
+        self.save_window_prefs();
+    }
+
+    pub(super) fn check_updates_now(&mut self, ctx: &egui::Context) {
+        self.update = Update::Checking(check_for_update(ctx));
+    }
+
+    pub(super) fn apply_update(&mut self, ctx: &egui::Context, r: update::Release) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let job = r.clone();
+        let _ = std::thread::Builder::new()
+            .name("zc-update".into())
+            .spawn(move || {
+                let _ = tx.send(update::apply(&job));
+                ctx.request_repaint();
+            });
+        self.update = Update::Applying(r, rx);
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        match &self.update {
+            Update::Checking(rx) => match rx.try_recv() {
+                Ok(Ok(Some(r))) => {
+                    self.note(format!("ZeroCukru {} is out.", r.version), false);
+                    self.update = Update::Found(r);
+                }
+                Ok(Ok(None)) => self.update = Update::UpToDate,
+                Ok(Err(e)) => self.update = Update::Failed(e),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update = Update::Idle,
+                Err(_) => {}
+            },
+            Update::Applying(r, rx) => match rx.try_recv() {
+                Ok(Ok(update::Applied::Restart)) => {
+                    self.quit_now = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Ok(update::Applied::InstallerOpened)) => {
+                    self.note(
+                        "The installer is open: it closes ZeroCukru and puts the new one in."
+                            .into(),
+                        false,
+                    );
+                    self.update = Update::InstallerOpened;
+                }
+                Ok(Err(e)) => {
+                    let r = r.clone();
+                    self.note(format!("Update to {} failed: {e}", r.version), true);
+                    self.update = Update::Failed(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update = Update::Idle,
+                Err(_) => {}
+            },
+            _ => {}
         }
     }
 
@@ -214,10 +328,7 @@ impl Gui {
         if !on {
             self.tray = None;
         }
-        let _ = std::fs::write(
-            self.data_dir.join(WINDOW_PREFS),
-            if on { "tray=on\n" } else { "tray=off\n" },
-        );
+        self.save_window_prefs();
     }
 
     /// Finds our window, keeps the tray icon in step with the setting, and
@@ -241,7 +352,7 @@ impl Gui {
             return;
         }
         let Some(t) = &self.tray else { return };
-        if t.quitting() || !matches!(self.screen, Screen::Main) {
+        if self.quit_now || t.quitting() || !matches!(self.screen, Screen::Main) {
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -879,11 +990,12 @@ impl Gui {
                                 .on_hover_text("A whole screen, or one window or app")
                                 .clicked()
                                 {
-                                    self.dialog = Some(share_dialog(self.quality));
+                                    self.dialog = Some(share_dialog(self.share_private));
                                 }
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.update_button(ui);
                             let on = self.tab == Tab::Settings;
                             if ui
                                 .selectable_label(on, theme::with_icon(icon::SETTINGS, "Settings"))
@@ -1165,19 +1277,12 @@ impl Gui {
             });
         });
         ui.add_space(4.0);
-        let mut v = media.voice_volume();
-        if ui
-            .add(egui::Slider::new(&mut v, 0.0..=2.0).text("voices"))
-            .changed()
-        {
+        if let Some(v) = volume_slider(
+            ui,
+            RichText::new(theme::icon_or(icon::HEADPHONES, "voices")).color(theme::MUTED),
+            media.voice_volume(),
+        ) {
             media.set_voice_volume(v);
-        }
-        let mut tape = media.vhs();
-        if theme::switch(ui, &mut tape, "Old tape tone")
-            .on_hover_text("A faint worn-VHS colour on the voices you hear. Only you hear it.")
-            .changed()
-        {
-            media.set_vhs(tape);
         }
         ui.label(
             RichText::new("Use headphones: echo cancellation is not in yet.")
@@ -1237,16 +1342,27 @@ impl Gui {
                             if theme::stop_button(ui, "Stop").clicked() {
                                 cmd = Some("/unwatch".to_string());
                             }
-                        } else if theme::primary(
-                            ui,
-                            true,
-                            theme::with_icon(icon::VIEW, "Watch"),
-                            0.0,
-                        )
-                        .on_hover_text(format!("Watch their screen ({q})"))
-                        .clicked()
-                        {
-                            cmd = Some(format!("/watch {}", m.id));
+                        } else {
+                            let allowed = !m.sharing_private || self.snapshot.in_call;
+                            let tip = if allowed {
+                                format!("Watch their screen ({q})")
+                            } else {
+                                "Only people in the call can watch: join voice first".into()
+                            };
+                            if theme::primary(
+                                ui,
+                                allowed,
+                                theme::with_icon(icon::VIEW, "Watch"),
+                                0.0,
+                            )
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(
+                                "Only people in the call can watch: join voice first",
+                            )
+                            .clicked()
+                            {
+                                cmd = Some(format!("/watch {}", m.id));
+                            }
                         }
                     }
                     ui.vertical(|ui| {
@@ -1499,8 +1615,13 @@ impl Gui {
                                 .color(theme::HEADING),
                         );
                         let people = if viewers == 1 { "viewer" } else { "viewers" };
+                        let who = if self.snapshot.sharing_private {
+                            "call only"
+                        } else {
+                            "open to the group"
+                        };
                         ui.label(
-                            RichText::new(format!("{q}  ·  {viewers} {people}"))
+                            RichText::new(format!("{q}  ·  {who}  ·  {viewers} {people}"))
                                 .small()
                                 .color(theme::MUTED),
                         );
@@ -1524,6 +1645,19 @@ impl Gui {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::stop_button(ui, "Stop watching").clicked() {
                                 self.command("/unwatch");
+                                self.stream_hidden = false;
+                            }
+                            let (glyph, word) = if self.stream_hidden {
+                                (icon::VIEW, "Show")
+                            } else {
+                                (icon::CLOSE, "Hide")
+                            };
+                            if ui
+                                .button(theme::with_icon(glyph, word))
+                                .on_hover_text("Fold the picture away; the sound keeps playing")
+                                .clicked()
+                            {
+                                self.stream_hidden = !self.stream_hidden;
                             }
                             if ui
                                 .button(theme::with_icon(icon::FULL_SCREEN, "Full screen"))
@@ -1553,13 +1687,25 @@ impl Gui {
                             }
                         });
                     });
-                    let area = Vec2::new(ui.available_width(), ui.available_height() * 0.62);
-                    Frame::new()
-                        .fill(Color32::BLACK)
-                        .corner_radius(theme::PIN_RADIUS)
-                        .show(ui, |ui| {
-                            self.draw_video(ui, area);
-                        });
+                    if let Some(m) = self.media.clone()
+                        && let Some(v) = volume_slider(
+                            ui,
+                            RichText::new(theme::icon_or(icon::SPEAKER, "stream"))
+                                .color(theme::MUTED),
+                            m.screen_volume(),
+                        )
+                    {
+                        m.set_screen_volume(v);
+                    }
+                    if !self.stream_hidden {
+                        let area = Vec2::new(ui.available_width(), ui.available_height() * 0.62);
+                        Frame::new()
+                            .fill(Color32::BLACK)
+                            .corner_radius(theme::PIN_RADIUS)
+                            .show(ui, |ui| {
+                                self.draw_video(ui, area);
+                            });
+                    }
                     ui.separator();
                 }
                 self.chat(ui);
@@ -1572,11 +1718,7 @@ impl Gui {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (tab, label) in [
-                (Tab::Chat, "chat"),
-                (Tab::Admin, "admin"),
-                (Tab::Settings, "settings"),
-            ] {
+            for (tab, label) in [(Tab::Chat, "chat"), (Tab::Admin, "admin")] {
                 let on = self.tab == tab;
                 let text = RichText::new(label).color(if on { theme::INK } else { theme::TEXT });
                 let button = egui::Button::new(text)
@@ -1981,7 +2123,7 @@ impl Gui {
         };
         let mut close = false;
         let mut send: Option<ToBackend> = None;
-        let mut chosen_quality = None;
+        let mut chosen_private = None;
         let mut browse_export = false;
         let title = match dialog {
             Dialog::NewGroup { .. } => "new group",
@@ -2143,7 +2285,7 @@ impl Gui {
                             Dialog::Share {
                                 sources,
                                 pick,
-                                quality,
+                                private,
                             } => {
                                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                                     if sources.is_empty() {
@@ -2192,15 +2334,22 @@ impl Gui {
                                 });
                                 ui.add_space(8.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Quality").color(theme::MUTED));
-                                    egui::ComboBox::from_id_salt("share-quality")
-                                        .selected_text(QUALITIES[*quality].1)
-                                        .show_ui(ui, |ui| {
-                                            for (i, (_, label)) in QUALITIES.iter().enumerate() {
-                                                ui.selectable_value(quality, i, *label);
-                                            }
-                                        });
+                                    ui.label(RichText::new("Who can watch").color(theme::MUTED));
+                                    ui.radio_value(private, false, "Everyone in the group")
+                                        .on_hover_text(
+                                            "Any member can click Watch, in the call or not",
+                                        );
+                                    ui.radio_value(private, true, "Only people in the call")
+                                        .on_hover_text(
+                                            "Members outside the call can't watch; leaving the \
+                                             call stops it for them",
+                                        );
                                 });
+                                ui.label(
+                                    RichText::new("Shared at 1080p, 30 fps.")
+                                        .small()
+                                        .color(theme::MUTED),
+                                );
                                 ui.label(
                                     RichText::new(
                                         "A window is shared on its own: whatever covers it stays \
@@ -2221,7 +2370,7 @@ impl Gui {
                                     .clicked()
                                         && let Some(src) = picked
                                     {
-                                        let q = QUALITIES[*quality].0;
+                                        let q = if *private { "private" } else { "open" };
                                         let line = match src.source {
                                             zc_video::Source::Screen(id) => {
                                                 format!("/share {q} screen {id}")
@@ -2232,7 +2381,7 @@ impl Gui {
                                             zc_video::Source::MainScreen => format!("/share {q}"),
                                         };
                                         send = Some(ToBackend::Command(line));
-                                        chosen_quality = Some(*quality);
+                                        chosen_private = Some(*private);
                                         close = true;
                                     }
                                     if ui
@@ -2355,8 +2504,8 @@ impl Gui {
         if let Some(msg) = send {
             self.backend.send(msg);
         }
-        if let Some(q) = chosen_quality {
-            self.quality = q;
+        if let Some(p) = chosen_private {
+            self.share_private = p;
         }
         if close {
             self.dialog = None;
@@ -2520,14 +2669,51 @@ fn group_row(ui: &mut egui::Ui, name: &str, members: usize, selected: bool) -> e
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn share_dialog(quality: usize) -> Dialog {
+fn share_dialog(private: bool) -> Dialog {
     let sources = zc_video::sources();
     let pick = default_pick(&sources);
     Dialog::Share {
         sources,
         pick,
-        quality,
+        private,
     }
+}
+
+/// A volume slider from 0 to 3 where 2 is 100%: the bar fills up to the
+/// knob and the percentage follows it. Takes and returns a gain (1.0 =
+/// 100%); `Some` when moved. Double-click puts it back to 100%.
+pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Option<f32> {
+    let mut v = gain * 2.0;
+    let mut moved = None;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let pct = format!("{:.0}%", v * 50.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
+        let r = ui
+            .add(
+                egui::Slider::new(&mut v, 0.0..=3.0)
+                    .show_value(false)
+                    .trailing_fill(true)
+                    .step_by(0.02),
+            )
+            .on_hover_text("2 is 100%. Double-click for 100%.");
+        // A tick at 100%, so the scale reads at a glance.
+        let rail = r.rect.shrink2(Vec2::new(r.rect.height() / 2.0, 0.0));
+        let x = rail.left() + rail.width() * 2.0 / 3.0;
+        ui.painter().vline(
+            x,
+            r.rect.bottom() - 3.0..=r.rect.bottom() + 1.0,
+            Stroke::new(1.5, theme::MUTED),
+        );
+        if r.double_clicked() {
+            v = 2.0;
+            moved = Some(1.0);
+        } else if r.changed() {
+            moved = Some(v / 2.0);
+        }
+        ui.label(RichText::new(pct).monospace());
+    });
+    moved
 }
 
 /// The main screen, else the first thing listed.
@@ -2601,6 +2787,7 @@ fn default_export_path() -> String {
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.manage_window(&ui.ctx().clone());
+        self.poll_update(&ui.ctx().clone());
         self.poll_backend();
         self.poll_pickers();
         if !self.fullscreen {
@@ -2668,7 +2855,8 @@ mod tests {
             name: name.into(),
             me,
             in_voice: true,
-            sharing: (!me).then(|| "1080p 60 fps".to_string()),
+            sharing: (!me).then(|| "1080p 30 fps".to_string()),
+            sharing_private: false,
         }
     }
 
@@ -2683,6 +2871,7 @@ mod tests {
             data: dir.path().into(),
             local: true,
             restore: None,
+            replace: None,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
@@ -2746,6 +2935,7 @@ mod tests {
             data: dir.path().into(),
             local: true,
             restore: None,
+            replace: None,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
