@@ -193,14 +193,17 @@ app (egui UI, worn old-web "zero sugar" theme)
   zeros while closed, so its state stays smooth. This follows the usual fix
   for noise-gate front clipping: lookahead plus attack and release ramps.
 - Volume sliders map position to gain as `gain = position^2.85` (100% = 1.0,
-  max 150%). Loudness roughly doubles every +10 dB, so 150% gives about
-  +10 dB, which sounds twice as loud, and 70% gives about −9 dB, close to half
-  as loud. The same curve serves voices and streams.
+  max 200%). Loudness roughly doubles every +10 dB, so 150% gives about
+  +10 dB, which sounds twice as loud, 200% about +17 dB (three times), and
+  70% about −9 dB, close to half as loud. The same curve serves voices and streams.
 - Device rates are converted with a windowed-sinc resampler (no aliasing at
   44.1 ↔ 48 kHz).
-- Listening side only: an optional, faint worn-VHS tone on voices (soft top
-  end, slight wow and flutter, a little tape saturation, hiss that follows
-  speech). Off by default, one switch in Settings, remembered per PC.
+- Playback has no hard edges: the first frame after silence fades in, and
+  concealed frames fade out step by step to silence on the last one (100 ms),
+  so packets stopping or resuming never pop.
+- The mix goes through a limiter (instant attack, 150 ms release, ceiling
+  −1 dBFS) that turns everything down together rather than bending loud
+  samples, which is what made loud voices crackle before 1.0.5.
 - Deafen also mutes the microphone; unmuting while deafened undeafens.
   Deafen silences voices and radio only; streams have their own mute.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
@@ -439,7 +442,7 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
   and 600 ms hangover; adaptive jitter
   buffer with FEC recovery and concealment that waits for late packets
   rather than skipping them and lets quiet frames go to shrink again; sinc
-  resampling; optional VHS tone; full mesh over unreliable QUIC datagrams.
+  resampling; full mesh over unreliable QUIC datagrams.
   Each listener reports its loss once a second; for a lossy listener the
   speaker adds copies of the last one or two frames to each packet
   (redundancy, ~1% loss → 1 copy, ~4% → 2). Tuned with the loss simulator

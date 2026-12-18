@@ -234,6 +234,37 @@ async fn channels_admins_and_deleting_a_group() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_group_takes_only_you_out() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+
+    let out = carol.cmd("/leavegroup").await;
+    assert!(
+        out.iter().any(|l| l.contains("You left \"club\"")),
+        "{out:?}"
+    );
+    carol
+        .until("carol has no group", |s| s.groups.is_empty())
+        .await;
+    alice.expect("left the group").await;
+    for p in [&mut alice, &mut bob] {
+        p.until("two left", |s| s.members.len() == 2).await;
+    }
+
+    // The keys moved on without Carol, and the rest still talk.
+    alice.cmd("still here").await;
+    bob.expect("still here").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invite_vote_chat_and_catch_up() {
     let mut alice = peer().await;
     let mut bob = peer().await;

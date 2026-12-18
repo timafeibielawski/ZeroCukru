@@ -1,5 +1,5 @@
 //! The Settings tab: a spiral notepad with scrawled notes and doodles.
-//! Sound devices, the tape tone and keeping the app in the tray.
+//! Sound devices, volumes and keeping the app in the tray.
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, UiBuilder, Vec2,
@@ -810,18 +810,7 @@ impl Gui {
                 ) {
                     media.set_screen_volume(v);
                 }
-                note(ui, "(2 on the slider is 100%, all the way is 150%)");
-                let mut tape = media.vhs();
-                if tick(
-                    ui,
-                    &mut tape,
-                    "Old tape tone on voices (only I hear it)",
-                    41,
-                )
-                .clicked()
-                {
-                    media.set_vhs(tape);
-                }
+                note(ui, "(2 on the slider is 100%, all the way is 200%)");
             }
         }
         ui.add_space(16.0);

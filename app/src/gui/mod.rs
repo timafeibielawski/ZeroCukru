@@ -1025,6 +1025,16 @@ impl Gui {
                             {
                                 self.tab = if on { Tab::Chat } else { Tab::Settings };
                             }
+                            if ui
+                                .button(theme::with_icon(icon::REFRESH, "Refresh"))
+                                .on_hover_text(
+                                    "Ask everyone for the latest messages, calls and streams \
+                                     now (this also happens by itself every 15 seconds)",
+                                )
+                                .clicked()
+                            {
+                                self.command("/refresh".to_string());
+                            }
                             let me = theme::with_icon(icon::CONTACT, &self.snapshot.me);
                             ui.menu_button(me, |ui| {
                                 if ui
@@ -1157,7 +1167,7 @@ impl Gui {
                         ui.label(RichText::new("No groups yet.").color(theme::MUTED));
                     }
                     let mut pick = None;
-                    let mut delete = None;
+                    let mut leave = None;
                     for (i, g) in self.snapshot.groups.iter().enumerate() {
                         let selected = self.snapshot.current == Some(i);
                         let r = group_row(ui, &g.name, g.members, selected);
@@ -1166,14 +1176,11 @@ impl Gui {
                         }
                         r.context_menu(|ui| {
                             if ui
-                                .button(
-                                    RichText::new(theme::with_icon(icon::DELETE, "Delete group…"))
-                                        .color(theme::ERROR),
-                                )
-                                .on_hover_text("For everyone, by vote (an admin decides alone)")
+                                .button(theme::with_icon(icon::HANG_UP, "Leave group…"))
+                                .on_hover_text("Just you; the group goes on without you")
                                 .clicked()
                             {
-                                delete = Some((i, g.name.clone()));
+                                leave = Some((i, g.name.clone()));
                                 ui.close();
                             }
                         });
@@ -1182,16 +1189,16 @@ impl Gui {
                         self.snapshot.current = Some(i);
                         self.command(format!("/use {}", i + 1));
                     }
-                    if let Some((i, name)) = delete {
+                    if let Some((i, name)) = leave {
                         self.command(format!("/use {}", i + 1));
                         self.dialog = Some(Dialog::Confirm {
-                            title: "delete group",
+                            title: "leave group",
                             text: format!(
-                                "Delete \"{name}\" with its channels and history, for every \
-                                 member? It goes to a vote; an admin's yes decides alone."
+                                "Leave \"{name}\"? Its chat is removed from this PC. To come \
+                                 back you need a new invite."
                             ),
-                            command: "/deletegroup".into(),
-                            button: "Delete group",
+                            command: "/leavegroup".into(),
+                            button: "Leave group",
                         });
                     }
                 });
@@ -1448,7 +1455,10 @@ impl Gui {
             .size_range(200.0..=400.0);
         if self.theater {
             // The stream slides over and takes most of the window.
-            panel = panel.exact_size((ui.max_rect().width() * 0.62).max(400.0));
+            // ...but the chat keeps room to read and type (about 360 pt
+            // beside the groups column).
+            let w = ui.max_rect().width();
+            panel = panel.exact_size((w * 0.62).min(w - 600.0).max(260.0));
         }
         panel
             .frame(Frame::new().inner_margin(Margin {
@@ -1469,7 +1479,9 @@ impl Gui {
                 ScrollArea::vertical()
                     .id_salt("members")
                     .max_height(members_room)
-                    .auto_shrink([false, !player])
+                    // Shrinks to the members it lists, so the player sits
+                    // right under them instead of after a gap.
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.snapshot.current.is_some() {
                             theme::pin().show(ui, |ui| {
@@ -2067,6 +2079,7 @@ impl Gui {
     /// Invites, open votes and the results of past ones.
     fn admin(&mut self, ui: &mut egui::Ui) {
         let mut cmd = None;
+        let mut ask: Option<bool> = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2139,10 +2152,65 @@ impl Gui {
                             ui.end_row();
                         }
                     });
+                ui.add_space(20.0);
+                theme::section(ui, "this group");
+                ui.label(
+                    RichText::new(
+                        "Leaving takes only you out. Deleting removes the group, its channels \
+                         and history for every member; it goes to a vote, and an admin's yes \
+                         decides alone.",
+                    )
+                    .color(theme::MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(theme::with_icon(icon::HANG_UP, "Leave group…"))
+                        .clicked()
+                    {
+                        ask = Some(false);
+                    }
+                    if ui
+                        .button(
+                            RichText::new(theme::with_icon(icon::DELETE, "Delete group…"))
+                                .color(theme::ERROR),
+                        )
+                        .clicked()
+                    {
+                        ask = Some(true);
+                    }
+                });
             });
         if let Some(c) = cmd {
             self.command(c);
         }
+        let name = self
+            .snapshot
+            .current
+            .and_then(|i| self.snapshot.groups.get(i))
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        self.dialog = match ask {
+            Some(true) => Some(Dialog::Confirm {
+                title: "delete group",
+                text: format!(
+                    "Delete \"{name}\" with its channels and history, for every member? It \
+                     goes to a vote; an admin's yes decides alone."
+                ),
+                command: "/deletegroup".into(),
+                button: "Delete group",
+            }),
+            Some(false) => Some(Dialog::Confirm {
+                title: "leave group",
+                text: format!(
+                    "Leave \"{name}\"? Its chat is removed from this PC. To come back you \
+                     need a new invite."
+                ),
+                command: "/leavegroup".into(),
+                button: "Leave group",
+            }),
+            None => self.dialog.take(),
+        };
     }
 
     /// No groups yet: a board of pins, two of which start one.
@@ -3065,7 +3133,7 @@ fn share_dialog(private: bool) -> Dialog {
     }
 }
 
-/// A volume slider from 0 to 3 where 2 is 100%: the bar fills up to the
+/// A volume slider from 0 to 4 where 2 is 100%: the bar fills up to the
 /// knob and the percentage follows it. Takes and returns a gain (1.0 =
 /// 100%); `Some` when moved. Double-click puts it back to 100%.
 pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Option<f32> {
@@ -3077,7 +3145,7 @@ pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Op
         ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(60.0);
         let r = ui
             .add(
-                egui::Slider::new(&mut v, 0.0..=3.0)
+                egui::Slider::new(&mut v, 0.0..=4.0)
                     .show_value(false)
                     .trailing_fill(true)
                     .step_by(0.02),
@@ -3085,7 +3153,7 @@ pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Op
             .on_hover_text("2 is 100%. Double-click for 100%.");
         // A tick at 100%, so the scale reads at a glance.
         let rail = r.rect.shrink2(Vec2::new(r.rect.height() / 2.0, 0.0));
-        let x = rail.left() + rail.width() * 2.0 / 3.0;
+        let x = rail.left() + rail.width() / 2.0;
         ui.painter().vline(
             x,
             r.rect.bottom() - 3.0..=r.rect.bottom() + 1.0,
@@ -3214,7 +3282,8 @@ fn watermark(ui: &egui::Ui) {
     p.text(
         rect.min + Vec2::new(31.0, 17.0),
         Align2::LEFT_TOP,
-        format!("v{} \u{2605}", env!("CARGO_PKG_VERSION")),
+        // No star: the badge's monospace font has none (it drew a box).
+        format!("v{}", env!("CARGO_PKG_VERSION")),
         FontId::monospace(8.5),
         Color32::from_rgb(120, 255, 120),
     );

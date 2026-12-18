@@ -56,13 +56,14 @@ const RATE_PATIENCE: Duration = Duration::from_millis(500);
 /// How long all links must keep up before the bitrate steps back up.
 const RATE_RECOVER: Duration = Duration::from_millis(1000);
 const MAX_FILE_HEADER: usize = 1024;
-/// Loudest a volume slider goes: 150% (the slider's 3, where 2 is 100%).
+/// Loudest a volume slider goes: 200% (the slider's 4, where 2 is 100%).
 /// Volumes are kept as slider positions (1.0 = 100%); [`loudness`] turns
 /// one into the gain applied.
-pub const MAX_GAIN: f32 = 1.5;
+pub const MAX_GAIN: f32 = 2.0;
 /// Hearing follows roughly amplitude^0.6, so a gain of position^2.85 makes
-/// 150% sound about twice as loud (+10 dB) and 70% about half (-9 dB),
-/// with 100% unchanged: the slider moves evenly by ear.
+/// 150% sound about twice as loud (+10 dB), 200% about three times (+17 dB)
+/// and 70% about half (-9 dB), with 100% unchanged: the slider moves evenly
+/// by ear. The mixer's limiter keeps the loud end from clipping.
 const LOUDNESS_CURVE: f32 = 2.85;
 
 /// The gain for a volume slider position (1.0 = 100%).
@@ -251,7 +252,6 @@ pub struct MediaShared {
     deafened: AtomicBool,
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
-    vhs: AtomicBool,
     /// The microphone and speakers picked in settings.
     devices: Mutex<zc_voice::DeviceChoice>,
     /// Where the audio choices are kept between runs.
@@ -279,7 +279,6 @@ impl MediaShared {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
-            vhs: AtomicBool::new(false),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
@@ -361,17 +360,6 @@ impl MediaShared {
         self.deafened.load(Ordering::Relaxed)
     }
 
-    /// The faint worn-tape colour on voices we hear; off by default.
-    pub fn vhs(&self) -> bool {
-        self.vhs.load(Ordering::Relaxed)
-    }
-
-    pub fn set_vhs(&self, v: bool) {
-        self.vhs.store(v, Ordering::Relaxed);
-        self.with_mixer(|m| m.vhs = v);
-        self.save_prefs();
-    }
-
     /// The microphone and speakers to use (`None`: Windows' default).
     pub fn devices(&self) -> zc_voice::DeviceChoice {
         self.devices.lock().unwrap().clone()
@@ -389,11 +377,8 @@ impl MediaShared {
             return;
         };
         let d = self.devices();
-        // "tape", not the old "vhs": that was saved as on by default, and
-        // the default is off now.
         let mut text = format!(
-            "tape={}\nvoice={}\nstream={}\n",
-            if self.vhs() { "on" } else { "off" },
+            "voice={}\nstream={}\n",
             self.voice_volume(),
             self.screen_volume()
         );
@@ -413,7 +398,6 @@ impl MediaShared {
             let mut d = zc_voice::DeviceChoice::default();
             for line in text.lines() {
                 match line.split_once('=') {
-                    Some(("tape", v)) => self.vhs.store(v == "on", Ordering::Relaxed),
                     Some(("voice", v)) => {
                         if let Ok(v) = v.parse::<f32>() {
                             self.voice_volume
@@ -556,7 +540,6 @@ impl MediaShared {
         {
             let mut m = audio.mixer.lock().unwrap();
             m.deafened = self.deafened();
-            m.vhs = self.vhs();
             m.voice_volume = loudness(self.voice_volume());
             m.radio_volume = self.radio_volume();
             m.screen_volume = loudness(self.screen_volume());
@@ -1326,6 +1309,8 @@ mod voice_packet_tests {
         // the old straight 0.7 (-3 dB).
         assert!((db(1.5) - 10.0).abs() < 0.3, "{}", db(1.5));
         assert!(db(0.7) < -8.0, "{}", db(0.7));
+        // 200%, the top, about three times as loud.
+        assert!((db(2.0) - 17.2).abs() < 0.3, "{}", db(2.0));
         assert_eq!(loudness(0.0), 0.0);
         assert_eq!(loudness(9.0), loudness(MAX_GAIN));
     }

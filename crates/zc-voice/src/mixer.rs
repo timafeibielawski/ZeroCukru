@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::jitter::JitterBuffer;
 use crate::opus::{Decoder, FRAME};
-use crate::vhs::Vhs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrackKind {
@@ -40,10 +39,14 @@ pub struct Mixer {
     pub screen_muted: bool,
     /// Silences voices and the radio, not a watched stream.
     pub deafened: bool,
-    /// The faint worn-tape colour on voices (not on the radio).
-    pub vhs: bool,
-    tape: Vhs,
+    /// The limiter's current gain (1.0 = untouched).
+    limit: f32,
 }
+
+/// Peaks are held under this; leaves room for resampling overshoot.
+const CEILING: f32 = 0.89;
+/// How fast the limiter lets go once it is loud no more (about 150 ms).
+const RELEASE: f32 = 1.0 / (0.15 * 48_000.0);
 
 impl Default for Mixer {
     fn default() -> Self {
@@ -54,8 +57,7 @@ impl Default for Mixer {
             screen_volume: 1.0,
             screen_muted: false,
             deafened: false,
-            vhs: false,
-            tape: Vhs::default(),
+            limit: 1.0,
         }
     }
 }
@@ -101,21 +103,33 @@ impl Mixer {
                 None => t.level *= 0.6,
             }
         }
-        // The tape effect runs even on silence, so its wobble and filters
-        // never jump when someone starts talking.
-        if self.vhs {
-            self.tape.process(&mut voices);
-        }
         for (o, v) in out.iter_mut().zip(voices) {
             *o += v;
         }
-        // Soft limit instead of hard clipping when several people talk.
-        for s in out.iter_mut() {
-            if s.abs() > 0.9 {
-                *s = s.signum() * (0.9 + 0.1 * ((s.abs() - 0.9) * 10.0).tanh());
+        self.limit_peaks(&mut out);
+        out
+    }
+
+    /// Turns the whole mix down when it gets too loud and back up slowly,
+    /// instead of bending each loud sample (that bending is what sounds
+    /// like crackle). Both channels share one gain, so the image holds.
+    fn limit_peaks(&mut self, out: &mut [f32]) {
+        for pair in out.chunks_mut(Decoder::CHANNELS) {
+            let peak = pair.iter().fold(0f32, |m, s| m.max(s.abs()));
+            let need = if peak * self.limit > CEILING {
+                CEILING / peak
+            } else {
+                1.0
+            };
+            if need < self.limit {
+                self.limit = need;
+            } else {
+                self.limit += (1.0 - self.limit) * RELEASE;
+            }
+            for s in pair.iter_mut() {
+                *s = (*s * self.limit).clamp(-1.0, 1.0);
             }
         }
-        out
     }
 
     /// Current loudness per track, for "who is talking" indicators.
@@ -125,5 +139,50 @@ impl Mixer {
 
     pub fn clear(&mut self) {
         self.tracks.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_keeps_loud_voices_under_full_scale_without_bending_them() {
+        let mut m = Mixer::default();
+        // A 400 Hz tone at twice full scale, then quiet.
+        let mut t = 0usize;
+        let mut tone = |amp: f32| {
+            let mut f = vec![0f32; FRAME * Decoder::CHANNELS];
+            for p in f.chunks_mut(2) {
+                let v = amp * (t as f32 * 400.0 * std::f32::consts::TAU / 48_000.0).sin();
+                p[0] = v;
+                p[1] = v;
+                t += 1;
+            }
+            f
+        };
+        let mut loud = vec![];
+        for _ in 0..25 {
+            let mut f = tone(2.0);
+            m.limit_peaks(&mut f);
+            loud.extend(f);
+        }
+        let peak = loud.iter().fold(0f32, |a, s| a.max(s.abs()));
+        assert!(peak <= CEILING + 1e-4, "{peak}");
+        // Settled, the tone keeps its shape: a scaled sine, not a squared one.
+        let tail = &loud[loud.len() - 960..];
+        let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+        let p = tail.iter().fold(0f32, |a, s| a.max(s.abs()));
+        assert!(
+            (p / rms - std::f32::consts::SQRT_2).abs() < 0.05,
+            "crest {}",
+            p / rms
+        );
+        // And it comes back up once the loud part is over.
+        for _ in 0..50 {
+            let mut f = tone(0.5);
+            m.limit_peaks(&mut f);
+        }
+        assert!(m.limit > 0.95, "{}", m.limit);
     }
 }

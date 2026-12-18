@@ -37,6 +37,8 @@ const MAX_RADIO_QUEUE: usize = 50;
 /// Shared files expire after this: their copies are deleted and they can no
 /// longer be downloaded, so old chats don't keep the vault growing.
 pub const FILE_TTL_SECS: u64 = 30 * 24 * 3600;
+/// How far back the automatic resync looks for missing messages.
+const RESYNC_WINDOW_SECS: u64 = 15 * 60;
 /// Marks the state format with channels and admins.
 const FORMAT: [u8; 4] = *b"ZC04";
 
@@ -203,6 +205,8 @@ enum Signal {
     FileWant {
         id: [u8; 32],
     },
+    /// I'm leaving this group. The member with the lowest id removes me.
+    Leave,
 }
 
 /// The radio as others see it.
@@ -256,6 +260,8 @@ pub struct App {
     channel: HashMap<GroupId, ChannelId>,
     /// Show the archived (older than three months) messages too.
     show_archive: bool,
+    /// Members who said they left, until the commit removing them lands.
+    leaving: BTreeSet<(GroupId, PeerId)>,
     /// Messages that arrived before the commit they depend on.
     pending: Vec<(PeerId, Vec<u8>, u8)>,
     names: BTreeMap<PeerId, String>,
@@ -595,6 +601,7 @@ impl App {
             logs,
             channel: HashMap::new(),
             show_archive: false,
+            leaving: BTreeSet::new(),
             pending: Vec::new(),
             names,
             my_name,
@@ -645,7 +652,7 @@ impl App {
             .iter()
             .map(|(g, st)| GroupView {
                 name: st.name.clone(),
-                members: self.mls.members(*g).map(|m| m.len()).unwrap_or(0),
+                members: self.roster(*g).len(),
             })
             .collect();
         let current = self
@@ -725,9 +732,7 @@ impl App {
         let admins = &self.groups[&g].admins;
         snap.admin = admins.contains(&me);
         snap.members = self
-            .mls
-            .members(g)
-            .unwrap_or_default()
+            .roster(g)
             .iter()
             .map(|p| MemberView {
                 id: p.to_string(),
@@ -904,6 +909,19 @@ impl App {
 
     /// Ask every member for commits and messages we missed while offline.
     pub fn startup_sync(&mut self) -> AppResult<()> {
+        self.resync(true)
+    }
+
+    /// Asks every member again for their state (voice, streams, names), the
+    /// commits we lack and missing messages: over the whole history when
+    /// `full`, else the last 15 minutes (cheap enough to run every few
+    /// seconds, and it repairs anything lost on the way).
+    pub fn resync(&mut self, full: bool) -> AppResult<()> {
+        let since = if full {
+            now().saturating_sub(ARCHIVE_AFTER_SECS)
+        } else {
+            now().saturating_sub(RESYNC_WINDOW_SECS)
+        };
         let groups: Vec<_> = self.groups.keys().copied().collect();
         for g in groups {
             for p in self.others(g) {
@@ -914,7 +932,7 @@ impl App {
             self.send_profile(g, None, false)?;
             let epoch = self.mls.epoch(g)?;
             self.broadcast_wire(g, &Wire::CatchUp { group: g, epoch }, None);
-            self.sync_channels(g, now().saturating_sub(ARCHIVE_AFTER_SECS))?;
+            self.sync_channels(g, since)?;
         }
         Ok(())
     }
@@ -1067,6 +1085,10 @@ impl App {
         let out = match cmd {
             "help" => vec![HELP.into()],
             "whoami" => vec![format!("You are {}", self.peer_id())],
+            "refresh" => {
+                self.resync(true)?;
+                vec!["Asked everyone for the latest.".into()]
+            }
             "create" => self.create_group(rest)?,
             "groups" => self.list_groups(),
             "use" => self.use_group(rest)?,
@@ -1078,6 +1100,10 @@ impl App {
             "deletegroup" => {
                 let g = self.current()?;
                 self.propose(g, Action::DeleteGroup)?
+            }
+            "leavegroup" => {
+                let g = self.current()?;
+                self.leave_group(g)?
             }
             "archive" => {
                 self.show_archive = rest != "hide";
@@ -1325,6 +1351,54 @@ impl App {
         self.propose(g, Action::SetAdmin { peer, admin })
     }
 
+    /// Leaves a group for myself only. The others drop me from the group
+    /// (and its keys) when they hear it.
+    fn leave_group(&mut self, g: GroupId) -> AppResult<Vec<String>> {
+        let alone = self.mls.members(g).unwrap_or_default().len() <= 1;
+        if !alone {
+            self.send_signal(g, &Signal::Leave, None)?;
+        }
+        let name = self.drop_group(g);
+        self.save()?;
+        Ok(vec![format!("You left \"{name}\".")])
+    }
+
+    /// Someone left: hide them now; the member with the lowest id removes
+    /// them from the MLS group, so only one commit is made.
+    fn member_left(&mut self, g: GroupId, who: PeerId) -> AppResult<Vec<String>> {
+        let members = self.mls.members(g).unwrap_or_default();
+        if !members.contains(&who) {
+            return Ok(vec![]);
+        }
+        self.leaving.insert((g, who));
+        let name = self.name_of(&who);
+        if self.voice.get_mut(&g).is_some_and(|v| v.remove(&who)) {
+            self.sync_voice_targets(g);
+        }
+        self.media.remove_viewer(who);
+        if let Some(s) = self.screens.get_mut(&g) {
+            s.remove(&who);
+        }
+        if self.media.watching() == Some((g, who)) {
+            self.media.stop_watch();
+        }
+        let me = self.peer_id();
+        let remover = members.iter().filter(|p| **p != who).min().copied();
+        if remover == Some(me) {
+            let epoch = self.mls.epoch(g)?;
+            let commit = self.mls.remove_member(g, who)?;
+            if let Some(st) = self.groups.get_mut(&g) {
+                st.commits.push((epoch, commit.clone()));
+                st.joined.remove(&who);
+                st.admins.remove(&who);
+            }
+            self.leaving.remove(&(g, who));
+            self.refresh_allowlist();
+            self.broadcast_wire(g, &Wire::Mls(commit), None);
+        }
+        Ok(vec![format!("{name} left the group.")])
+    }
+
     /// Leaves a group's state behind on this PC: calls, shares, logs, the
     /// archive.
     fn drop_group(&mut self, g: GroupId) -> String {
@@ -1343,6 +1417,7 @@ impl App {
             self.media.radio_stop();
         }
         self.groups.remove(&g);
+        self.leaving.retain(|(lg, _)| *lg != g);
         self.logs.retain(|(lg, _), _| *lg != g);
         self.channel.remove(&g);
         archive::remove(&self.dir, g);
@@ -1441,9 +1516,16 @@ impl App {
             .collect()
     }
 
+    /// The group's members, without those who said they left.
+    fn roster(&self, g: GroupId) -> Vec<PeerId> {
+        let mut m = self.mls.members(g).unwrap_or_default();
+        m.retain(|p| !self.leaving.contains(&(g, *p)));
+        m
+    }
+
     fn active_members(&self, g: GroupId) -> BTreeSet<PeerId> {
         let st = &self.groups[&g];
-        let members = self.mls.members(g).unwrap_or_default();
+        let members = self.roster(g);
         let seen: BTreeMap<PeerId, u64> = members
             .into_iter()
             .map(|p| {
@@ -1846,6 +1928,8 @@ impl App {
             .copied()
             .collect();
         for p in gone {
+            self.leaving.remove(&(g, p));
+            st.admins.remove(&p);
             st.joined.remove(&p);
             out.push(format!("+ {} left \"{}\".", short(&p), st.name));
         }
@@ -2495,6 +2579,7 @@ impl App {
                     }
                 }
             }
+            Signal::Leave => out.extend(self.member_left(g, sender)?),
             Signal::WatchRefused => {
                 if self.media.watching() == Some((g, sender)) {
                     self.media.stop_watch();
@@ -2596,6 +2681,9 @@ Commands:
   /proposals          list open votes
   /vote <n> yes|no    vote on proposal n
   /join <ticket>      join a group with an invite ticket
+  /refresh            ask everyone for the latest messages and state now
+  /leavegroup         leave the current group (just you)
+  /deletegroup        propose deleting the current group for everyone
   /members            list members of the current group
   /history            show the current group's messages
   /file <path>        share a file (stored in your encrypted vault)

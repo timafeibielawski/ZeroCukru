@@ -231,6 +231,9 @@ impl JitterBuffer {
     }
 
     fn pull_inner(&mut self, now: Instant) -> Option<Vec<f32>> {
+        // Starting from silence: the first frame fades in, so the sound
+        // doesn't jump from nothing to full level (a pop).
+        let starting = self.next.is_none();
         let n = match self.next {
             Some(n) => n,
             None if self.ready_to_start(now) => *self.packets.keys().next()?,
@@ -255,6 +258,10 @@ impl JitterBuffer {
             }
             self.stats.played += 1;
             self.last_played = Some(n);
+            let mut pcm = pcm;
+            if starting {
+                fade(&mut pcm, 0.0, 1.0);
+            }
             return Some(pcm);
         }
         if let Some((&k, _)) = self.packets.first_key_value() {
@@ -264,7 +271,10 @@ impl JitterBuffer {
                 self.concealed = 0;
                 self.stats.played += 1;
                 self.last_played = Some(k);
-                return Some(self.decoder.decode(Some(&p), false));
+                // A jump ahead joins two unrelated moments: fade in.
+                let mut pcm = self.decoder.decode(Some(&p), false);
+                fade(&mut pcm, 0.0, 1.0);
+                return Some(pcm);
             }
             // Lost packet: recover it from the next one's FEC if we have it.
             let out = match self.packets.get(&n.wrapping_add(1)) {
@@ -289,10 +299,29 @@ impl JitterBuffer {
             } else {
                 self.next = Some(n.wrapping_add(1));
             }
-            return Some(self.decoder.decode(None, false));
+            // Guessed frames fade out step by step and reach silence on the
+            // last one, so a sender going quiet never ends in a cut.
+            let mut pcm = self.decoder.decode(None, false);
+            let steps = MAX_CONCEAL as f32;
+            let from = 1.0 - (self.concealed - 1) as f32 / steps;
+            fade(&mut pcm, from, from - 1.0 / steps);
+            return Some(pcm);
         }
         self.next = None;
         None
+    }
+}
+
+/// Ramps a frame's gain from `from` to `to` (interleaved channels share a
+/// step).
+fn fade(pcm: &mut [f32], from: f32, to: f32) {
+    let ch = crate::opus::Decoder::CHANNELS;
+    let n = (pcm.len() / ch).max(1) as f32;
+    for (i, frame) in pcm.chunks_mut(ch).enumerate() {
+        let g = from + (to - from) * (i as f32 + 1.0) / n;
+        for s in frame {
+            *s *= g;
+        }
     }
 }
 
@@ -337,6 +366,34 @@ mod tests {
         assert!(jb.pull().is_none(), "one packet is not enough to start");
         jb.push(21, p[21].clone());
         assert!(jb.pull().is_some());
+    }
+
+    #[test]
+    fn talk_spurts_start_and_end_without_a_jump() {
+        let p = packets(12);
+        let mut jb = JitterBuffer::new().unwrap();
+        for (seq, pk) in p.iter().enumerate() {
+            jb.push(seq as u32, pk.clone());
+        }
+        let mut frames = vec![];
+        while let Some(f) = jb.pull() {
+            frames.push(f);
+        }
+        let ch = crate::opus::Decoder::CHANNELS;
+        let edge = |f: &[f32], start: bool| {
+            let n = f.len() / ch;
+            let range = if start {
+                0..ch * 2
+            } else {
+                (n - 2) * ch..n * ch
+            };
+            f[range].iter().fold(0f32, |a, s| a.max(s.abs()))
+        };
+        // Silence before: the first samples are near zero, not 0.3.
+        assert!(edge(&frames[0], true) < 0.01, "{}", edge(&frames[0], true));
+        // Then the sender stops: the guessed tail ends in silence.
+        let last = frames.last().unwrap();
+        assert!(edge(last, false) < 1e-3, "{}", edge(last, false));
     }
 
     #[test]

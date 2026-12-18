@@ -37,9 +37,9 @@ terminal client (`zerocukru-cli`):
 - Votes: open votes, their results and history are in each group's
   **admin** tab.
 - **Settings** (toolbar): pick the microphone and speakers (switches live,
-  even mid-call), voice and stream volume (the sliders follow loudness as
-  you hear it: 150% sounds about twice as loud), the old
-  tape tone (off by default), whether closing the window keeps ZeroCukru
+  even mid-call), voice and stream volume up to 200% (the sliders follow
+  loudness as you hear it: 150% sounds about twice as loud, and a limiter
+  keeps it from clipping), whether closing the window keeps ZeroCukru
   running in the tray (on by default; right-click the tray icon to quit),
   and update checks.
 - Radio and file sharing exist in the terminal client only; the window keeps

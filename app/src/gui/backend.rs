@@ -243,6 +243,8 @@ async fn sign_in(
     }
 }
 
+const RESYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
 async fn run_session(
     ui: &Ui,
     args: &Args,
@@ -277,9 +279,16 @@ async fn run_session(
         ui.send(ToUi::Snapshot(Box::new(snap)));
     };
     publish(&app);
+    // Updates normally arrive by themselves; this repairs what got lost.
+    let mut resync =
+        tokio::time::interval_at(tokio::time::Instant::now() + RESYNC_EVERY, RESYNC_EVERY);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
+            _ = resync.tick() => {
+                let _ = app.resync(false);
+            }
             msg = rx.recv() => match msg {
                 None => break,
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),
