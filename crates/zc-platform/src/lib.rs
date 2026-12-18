@@ -2,3 +2,4 @@
 
 pub mod dialog;
 pub mod keystore;
+pub mod tray;

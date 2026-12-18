@@ -16,7 +16,7 @@ pub mod resample;
 pub mod sim;
 mod vhs;
 
-pub use device::{Audio, AudioSettings};
+pub use device::{Audio, AudioSettings, DeviceChoice, DeviceInfo, input_devices, output_devices};
 pub use jitter::{JitterBuffer, JitterConfig, JitterStats};
 pub use mixer::{Mixer, TrackKey, TrackKind};
 pub use opus::{Decoder, Encoder, FRAME, Mode, SAMPLE_RATE};

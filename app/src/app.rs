@@ -813,6 +813,13 @@ impl App {
             "name" => self.set_name(rest)?,
             "voice" => match rest {
                 "off" => self.voice_off(),
+                "restart" => {
+                    if self.media.reopen_devices()? {
+                        vec!["Switched to the new microphone and speakers.".into()]
+                    } else {
+                        vec![]
+                    }
+                }
                 _ => self.voice_on()?,
             },
             "share" => self.share_on(rest)?,

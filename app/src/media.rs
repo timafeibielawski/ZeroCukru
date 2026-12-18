@@ -233,7 +233,9 @@ pub struct MediaShared {
     muted: AtomicBool,
     deafened: AtomicBool,
     vhs: AtomicBool,
-    /// Where the tape-effect choice is kept between runs.
+    /// The microphone and speakers picked in settings.
+    devices: Mutex<zc_voice::DeviceChoice>,
+    /// Where the audio choices are kept between runs.
     prefs: Mutex<Option<std::path::PathBuf>>,
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
@@ -257,6 +259,7 @@ impl MediaShared {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             vhs: AtomicBool::new(true),
+            devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
@@ -344,16 +347,50 @@ impl MediaShared {
     pub fn set_vhs(&self, v: bool) {
         self.vhs.store(v, Ordering::Relaxed);
         self.with_mixer(|m| m.vhs = v);
-        if let Some(path) = &*self.prefs.lock().unwrap() {
-            let _ = std::fs::write(path, if v { "vhs=on\n" } else { "vhs=off\n" });
+        self.save_prefs();
+    }
+
+    /// The microphone and speakers to use (`None`: Windows' default).
+    pub fn devices(&self) -> zc_voice::DeviceChoice {
+        self.devices.lock().unwrap().clone()
+    }
+
+    /// Takes effect when audio next opens; the app reopens it right away
+    /// (`/voice restart`).
+    pub fn set_devices(&self, choice: zc_voice::DeviceChoice) {
+        *self.devices.lock().unwrap() = choice;
+        self.save_prefs();
+    }
+
+    fn save_prefs(&self) {
+        let Some(path) = self.prefs.lock().unwrap().clone() else {
+            return;
+        };
+        let d = self.devices();
+        let mut text = format!("vhs={}\n", if self.vhs() { "on" } else { "off" });
+        if let Some(i) = d.input {
+            text += &format!("input={i}\n");
         }
+        if let Some(o) = d.output {
+            text += &format!("output={o}\n");
+        }
+        let _ = std::fs::write(path, text);
     }
 
     /// Reads the saved audio choices from `dir` and saves changes there.
     pub fn load_prefs(&self, dir: &std::path::Path) {
         let path = dir.join("audio.prefs");
         if let Ok(text) = std::fs::read_to_string(&path) {
-            self.vhs.store(!text.contains("vhs=off"), Ordering::Relaxed);
+            let mut d = zc_voice::DeviceChoice::default();
+            for line in text.lines() {
+                match line.split_once('=') {
+                    Some(("vhs", v)) => self.vhs.store(v != "off", Ordering::Relaxed),
+                    Some(("input", v)) if !v.is_empty() => d.input = Some(v.to_string()),
+                    Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+            *self.devices.lock().unwrap() = d;
         }
         *self.prefs.lock().unwrap() = Some(path);
     }
@@ -617,7 +654,8 @@ impl Media {
         // The last frames sent, for listeners whose link loses packets.
         let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
             std::collections::VecDeque::with_capacity(MAX_REDUNDANCY);
-        let audio = Audio::start(move |seq, pkt| {
+        let devices = self.shared.devices();
+        let audio = Audio::start(&devices, move |seq, pkt| {
             // Only copies of the frames right before this one help; after a
             // pause they would be stale.
             recent.retain(|(s, _)| seq.wrapping_sub(*s) as usize <= MAX_REDUNDANCY);
@@ -653,6 +691,23 @@ impl Media {
             _audio: audio,
         });
         Ok(())
+    }
+
+    /// Reopens the microphone and speakers in use, after new ones were
+    /// picked. Says whether anything was open.
+    pub fn reopen_devices(&mut self) -> AppResult<bool> {
+        if let Some(g) = self.call_group() {
+            self.join_call(g)?;
+            return Ok(true);
+        }
+        if let Some(w) = &mut self.watch
+            && w.speaker.take().is_some()
+        {
+            self.shared.detach();
+            self.ensure_watch_speaker();
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn leave_call(&mut self) {
@@ -951,7 +1006,7 @@ impl Media {
             return;
         }
         // Without speakers the picture plays silently; nothing else to do.
-        if let Ok(a) = Audio::playback() {
+        if let Ok(a) = Audio::playback(&self.shared.devices()) {
             self.shared.attach(w.group, &a);
             w.speaker = Some(a);
         }

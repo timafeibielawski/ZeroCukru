@@ -108,6 +108,7 @@ pub mod icon {
     pub const SAVE: char = '\u{E74E}';
     pub const FOLDER: char = '\u{E838}';
     pub const DELETE: char = '\u{E74D}';
+    pub const SETTINGS: char = '\u{E713}';
 }
 
 const SERIF: &str = "serif";
@@ -115,6 +116,7 @@ const SERIF_ITALIC: &str = "serif-italic";
 const MASTHEAD: &str = "masthead";
 const POSTER: &str = "poster";
 const SEMIBOLD: &str = "semibold";
+const HAND: &str = "hand";
 static HAVE_ICONS: AtomicBool = AtomicBool::new(false);
 static HAVE_KANA: AtomicBool = AtomicBool::new(false);
 
@@ -135,6 +137,11 @@ pub fn masthead() -> FontFamily {
 /// Segoe UI Black, for poster type.
 pub fn poster() -> FontFamily {
     FontFamily::Name(POSTER.into())
+}
+
+/// Scrawly handwriting (Ink Free, else Comic Sans), for the notepad.
+pub fn hand() -> FontFamily {
+    FontFamily::Name(HAND.into())
 }
 
 pub fn semibold() -> FontFamily {
@@ -288,6 +295,10 @@ fn load_fonts(ctx: &egui::Context) {
         (
             POSTER,
             add_font(&mut fonts, POSTER, &["seguibl.ttf", "ariblk.ttf"]),
+        ),
+        (
+            HAND,
+            add_font(&mut fonts, HAND, &["Inkfree.ttf", "comic.ttf"]),
         ),
     ];
     let icons = add_font(

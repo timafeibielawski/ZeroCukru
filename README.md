@@ -21,6 +21,10 @@ terminal client (`zerocukru-cli`):
   own stream while ZeroCukru has focus.
 - Votes: open votes, their results and history are in each group's
   **admin** tab.
+- **Settings** (toolbar): pick the microphone and speakers (switches live,
+  even mid-call), the old tape tone, and whether closing the window keeps
+  ZeroCukru running in the tray (on by default; right-click the tray icon to
+  quit).
 - Radio and file sharing exist in the terminal client only; the window keeps
   to talking and streaming.
 
@@ -96,8 +100,10 @@ powershell -ExecutionPolicy Bypass -File .\packaging\windows\build-msi.ps1
 
 This builds `target\wix\ZeroCukru-Setup-<version>.msi`: a two-click,
 per-user install (no admin needed) into `%LOCALAPPDATA%\Programs\ZeroCukru`,
-with Start-menu and desktop shortcuts, `zerocukru-cli` on PATH and a
-"Launch ZeroCukru" box at the end. Its artwork comes from
+with Start-menu and desktop shortcuts, an **Uninstall ZeroCukru** entry in
+the Start menu, `zerocukru-cli` on PATH and a "Launch ZeroCukru" box at the
+end. A newer installer closes the running app (even from the tray) and
+replaces the old version in place. Its artwork comes from
 [make_setup_art.py](packaging/windows/make_setup_art.py). Uninstalling keeps your profile in
 `%APPDATA%\ZeroCukru`. To sign the exe and MSI, see the header of
 [build-msi.ps1](packaging/windows/build-msi.ps1).

@@ -4,6 +4,7 @@
 
 mod backend;
 mod board;
+mod settings;
 pub mod theme;
 
 use std::sync::Arc;
@@ -39,6 +40,7 @@ enum Login {
 enum Tab {
     Chat,
     Admin,
+    Settings,
 }
 
 enum Dialog {
@@ -116,7 +118,21 @@ pub struct Gui {
     finding: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
     /// A Windows Open/Save box that is open, and what its answer is for.
     picking: Option<(Pick, std::sync::mpsc::Receiver<std::path::PathBuf>)>,
+    /// This PC's data folder, for window preferences.
+    data_dir: std::path::PathBuf,
+    /// Closing the window hides it in the tray instead of quitting.
+    close_to_tray: bool,
+    tray: Option<zc_platform::tray::Tray>,
+    /// Our own window, found once it exists.
+    app_window: Option<zc_platform::tray::WindowId>,
+    /// Said once per run that the app went on running in the tray.
+    told_tray: bool,
+    /// Microphones and speakers, listed when Settings first opens.
+    devices: Option<(Vec<zc_voice::DeviceInfo>, Vec<zc_voice::DeviceInfo>)>,
 }
+
+/// Window choices kept per PC (not per account), in the data folder.
+const WINDOW_PREFS: &str = "window.prefs";
 
 #[derive(Clone, Copy)]
 enum Pick {
@@ -145,6 +161,10 @@ impl Gui {
         let auto_open = profile_exists && zerocukru::store::is_remembered(&args.data);
         let saved_name = zerocukru::store::saved_name(&args.data);
         let finding = (!profile_exists).then(|| find_accounts(&ctx));
+        let data_dir = args.data.clone();
+        // On unless turned off, like most voice apps.
+        let close_to_tray = !std::fs::read_to_string(data_dir.join(WINDOW_PREFS))
+            .is_ok_and(|t| t.contains("tray=off"));
         Gui {
             #[cfg(test)]
             last_command: None,
@@ -180,6 +200,58 @@ impl Gui {
             found: Vec::new(),
             finding,
             picking: None,
+            data_dir,
+            close_to_tray,
+            tray: None,
+            app_window: None,
+            told_tray: false,
+            devices: None,
+        }
+    }
+
+    fn set_close_to_tray(&mut self, on: bool) {
+        self.close_to_tray = on;
+        if !on {
+            self.tray = None;
+        }
+        let _ = std::fs::write(
+            self.data_dir.join(WINDOW_PREFS),
+            if on { "tray=on\n" } else { "tray=off\n" },
+        );
+    }
+
+    /// Finds our window, keeps the tray icon in step with the setting, and
+    /// turns closing into hiding when it is on.
+    fn manage_window(&mut self, ctx: &egui::Context) {
+        use zc_platform::tray;
+        if self.app_window.is_none() {
+            self.app_window = tray::own_window("ZeroCukru");
+        }
+        let Some(window) = self.app_window else {
+            return;
+        };
+        if self.close_to_tray && self.tray.is_none() {
+            // Tried once per setting change; failing leaves closing as quit.
+            match tray::Tray::new(window, "ZeroCukru") {
+                Ok(t) => self.tray = Some(t),
+                Err(_) => self.close_to_tray = false,
+            }
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        let Some(t) = &self.tray else { return };
+        if t.quitting() || !matches!(self.screen, Screen::Main) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        tray::hide(window);
+        if !self.told_tray {
+            self.told_tray = true;
+            t.notify(
+                "ZeroCukru is still running",
+                "Click the can here to open it again. Right-click it to quit.",
+            );
         }
     }
 
@@ -800,6 +872,14 @@ impl Gui {
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let on = self.tab == Tab::Settings;
+                            if ui
+                                .selectable_label(on, theme::with_icon(icon::SETTINGS, "Settings"))
+                                .on_hover_text("Microphone, speakers and the tray")
+                                .clicked()
+                            {
+                                self.tab = if on { Tab::Chat } else { Tab::Settings };
+                            }
                             let me = theme::with_icon(icon::CONTACT, &self.snapshot.me);
                             ui.menu_button(me, |ui| {
                                 if ui
@@ -1364,6 +1444,10 @@ impl Gui {
         egui::CentralPanel::default_margins()
             .frame(frame)
             .show(ui, |ui| {
+                if self.tab == Tab::Settings {
+                    self.settings_page(ui);
+                    return;
+                }
                 if self.snapshot.groups.is_empty() {
                     self.welcome(ui);
                     return;
@@ -1476,7 +1560,11 @@ impl Gui {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            for (tab, label) in [(Tab::Chat, "chat"), (Tab::Admin, "admin")] {
+            for (tab, label) in [
+                (Tab::Chat, "chat"),
+                (Tab::Admin, "admin"),
+                (Tab::Settings, "settings"),
+            ] {
                 let on = self.tab == tab;
                 let text = RichText::new(label).color(if on { theme::INK } else { theme::TEXT });
                 let button = egui::Button::new(text)
@@ -2500,6 +2588,7 @@ fn default_export_path() -> String {
 
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.manage_window(&ui.ctx().clone());
         self.poll_backend();
         self.poll_pickers();
         if !self.fullscreen {

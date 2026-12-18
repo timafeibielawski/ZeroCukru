@@ -39,6 +39,53 @@ impl AudioSettings {
     }
 }
 
+/// A microphone or speaker the user can pick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Stable across runs and reboots; what gets saved.
+    pub id: String,
+    pub name: String,
+}
+
+/// Which devices to use; `None` (or one that is gone) means the system's
+/// default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceChoice {
+    pub input: Option<String>,
+    pub output: Option<String>,
+}
+
+fn list(devices: impl Iterator<Item = cpal::Device>) -> Vec<DeviceInfo> {
+    devices
+        .filter_map(|d| {
+            let id = d.id().ok()?.to_string();
+            let name = d.description().ok()?.name().to_string();
+            Some(DeviceInfo { id, name })
+        })
+        .collect()
+}
+
+/// Microphones, in the order Windows lists them.
+pub fn input_devices() -> Vec<DeviceInfo> {
+    cpal::default_host()
+        .input_devices()
+        .map(list)
+        .unwrap_or_default()
+}
+
+/// Speakers and headphones.
+pub fn output_devices() -> Vec<DeviceInfo> {
+    cpal::default_host()
+        .output_devices()
+        .map(list)
+        .unwrap_or_default()
+}
+
+fn pick(host: &cpal::Host, id: Option<&str>) -> Option<cpal::Device> {
+    let id: cpal::DeviceId = id?.parse().ok()?;
+    host.device_by_id(&id)
+}
+
 /// A running call: microphone capture and speaker playback. Dropping it
 /// closes both devices.
 pub struct Audio {
@@ -49,18 +96,22 @@ pub struct Audio {
 }
 
 impl Audio {
-    /// Opens the default microphone and speakers. `on_packet(seq, opus)` is
-    /// called for every 20 ms of speech; silence sends nothing.
-    pub fn start(on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static) -> Result<Audio> {
-        Self::open(Some(Box::new(on_packet)))
+    /// Opens the chosen (or default) microphone and speakers.
+    /// `on_packet(seq, opus)` is called for every 20 ms of speech; silence
+    /// sends nothing.
+    pub fn start(
+        choice: &DeviceChoice,
+        on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
+    ) -> Result<Audio> {
+        Self::open(choice.clone(), Some(Box::new(on_packet)))
     }
 
     /// Speakers only, no microphone: for watching a share outside a call.
-    pub fn playback() -> Result<Audio> {
-        Self::open(None)
+    pub fn playback(choice: &DeviceChoice) -> Result<Audio> {
+        Self::open(choice.clone(), None)
     }
 
-    fn open(on_packet: Option<OnPacket>) -> Result<Audio> {
+    fn open(choice: DeviceChoice, on_packet: Option<OnPacket>) -> Result<Audio> {
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let settings = Arc::new(AudioSettings::default());
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -72,7 +123,7 @@ impl Audio {
                 .name("zc-audio".into())
                 .spawn(move || {
                     // cpal streams must stay on the thread that made them.
-                    let streams = open_streams(mixer, settings, on_packet);
+                    let streams = open_streams(&choice, mixer, settings, on_packet);
                     match streams {
                         Ok(s) => {
                             let _ = ready_tx.send(Ok(()));
@@ -114,16 +165,17 @@ fn dev(e: impl std::fmt::Display) -> Error {
 type OnPacket = Box<dyn FnMut(u32, Vec<u8>) + Send + 'static>;
 
 fn open_streams(
+    choice: &DeviceChoice,
     mixer: Arc<Mutex<Mixer>>,
     settings: Arc<AudioSettings>,
     on_packet: Option<OnPacket>,
 ) -> Result<(Option<cpal::Stream>, cpal::Stream)> {
     let host = cpal::default_host();
-    let output = host
-        .default_output_device()
+    let output = pick(&host, choice.output.as_deref())
+        .or_else(|| host.default_output_device())
         .ok_or_else(|| dev("no speakers or headphones found"))?;
     let in_stream = match on_packet {
-        Some(on_packet) => Some(open_input(&host, settings, on_packet)?),
+        Some(on_packet) => Some(open_input(&host, choice, settings, on_packet)?),
         None => None,
     };
     let out_cfg = output.default_output_config().map_err(dev)?;
@@ -153,11 +205,12 @@ fn open_streams(
 
 fn open_input(
     host: &cpal::Host,
+    choice: &DeviceChoice,
     settings: Arc<AudioSettings>,
     on_packet: OnPacket,
 ) -> Result<cpal::Stream> {
-    let input = host
-        .default_input_device()
+    let input = pick(host, choice.input.as_deref())
+        .or_else(|| host.default_input_device())
         .ok_or_else(|| dev("no microphone found"))?;
     let in_cfg = input.default_input_config().map_err(dev)?;
     let in_rate = in_cfg.sample_rate();
