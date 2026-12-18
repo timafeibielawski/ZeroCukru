@@ -11,4 +11,4 @@ symphonia = { version = "0.6", features = ["mp3", "aac", "isomp4", "flac", "vorb
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
-zc-voice = { version = "0.2.1", path = "../zc-voice" }
+zc-voice = { version = "1.0.0", path = "../zc-voice" }
