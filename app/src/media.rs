@@ -270,6 +270,8 @@ pub struct MediaShared {
     prefs: Mutex<Option<std::path::PathBuf>>,
     /// File transfer speed limits (saved with the audio choices).
     speed: Mutex<crate::transfer::SpeedLimits>,
+    /// Microphone clean-up (saved with the audio choices).
+    effects: Mutex<zc_voice::VoiceEffects>,
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
     screen_volume: AtomicU32,
@@ -337,6 +339,7 @@ impl MediaShared {
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             speed: Mutex::new(Default::default()),
+            effects: Mutex::new(Default::default()),
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             screen_volume: AtomicU32::new(1.0f32.to_bits()),
@@ -464,13 +467,29 @@ impl MediaShared {
                 .clone()
                 .map(|m| m.lock().unwrap().delay_ms())
                 .unwrap_or(0);
-            let enc = self
-                .audio
-                .lock()
-                .unwrap()
+            let audio = self.audio.lock().unwrap().clone();
+            let enc = audio
                 .as_ref()
                 .map(|a| a.encode_us.load(Ordering::Relaxed))
                 .unwrap_or(0);
+            if let Some(a) = &audio {
+                let e = self.effects();
+                let echo = if e.echo {
+                    format!(
+                        "echo {:.0} dB quieter ({} ms back)",
+                        a.echo_cut.load(Ordering::Relaxed) as f32 / 10.0,
+                        a.echo_delay_ms.load(Ordering::Relaxed)
+                    )
+                } else {
+                    "echo removal off".into()
+                };
+                let gain = if e.auto_volume {
+                    format!("mic turned {:+.1} dB", a.auto_gain_db())
+                } else {
+                    "automatic volume off".into()
+                };
+                out.push(("Voice", format!("{echo}, {gain}")));
+            }
             out.push((
                 "Voice",
                 format!(
@@ -587,6 +606,11 @@ impl MediaShared {
             "files_up={}\nfiles_down={}\nfiles_slow={}\nfiles_busy={}\n",
             s.up, s.down, s.slow_when_busy, s.busy
         );
+        let e = self.effects();
+        text += &format!(
+            "noise={}\necho={}\nauto_volume={}\nfocus={}\n",
+            e.noise, e.echo, e.auto_volume, e.focus
+        );
         let _ = std::fs::write(path, text);
     }
 
@@ -620,6 +644,16 @@ impl MediaShared {
                             }
                         }
                     }
+                    Some((k @ ("noise" | "echo" | "auto_volume" | "focus"), v)) => {
+                        let on = v != "false";
+                        let mut e = self.effects.lock().unwrap();
+                        match k {
+                            "noise" => e.noise = on,
+                            "echo" => e.echo = on,
+                            "auto_volume" => e.auto_volume = on,
+                            _ => e.focus = on,
+                        }
+                    }
                     Some(("files_slow", v)) => {
                         self.speed.lock().unwrap().slow_when_busy = v == "true";
                     }
@@ -630,6 +664,21 @@ impl MediaShared {
             *self.devices.lock().unwrap() = d;
         }
         *self.prefs.lock().unwrap() = Some(path);
+    }
+
+    /// Microphone clean-up: noise and echo removal, automatic volume,
+    /// voice focus.
+    pub fn effects(&self) -> zc_voice::VoiceEffects {
+        *self.effects.lock().unwrap()
+    }
+
+    /// Applies at once to a call in progress.
+    pub fn set_effects(&self, e: zc_voice::VoiceEffects) {
+        *self.effects.lock().unwrap() = e;
+        if let Some(a) = &*self.audio.lock().unwrap() {
+            a.apply(e);
+        }
+        self.save_prefs();
     }
 
     /// File transfer speed limits.
@@ -759,6 +808,7 @@ impl MediaShared {
 
     fn attach(&self, g: GroupId, audio: &Audio) {
         audio.settings.muted.store(self.muted(), Ordering::Relaxed);
+        audio.settings.apply(self.effects());
         {
             let mut m = audio.mixer.lock().unwrap();
             m.deafened = self.deafened();

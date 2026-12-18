@@ -221,6 +221,20 @@ pub struct AudioSettings {
     pub muted: AtomicBool,
     /// Noise suppression on (the default) or off.
     pub raw_mic: AtomicBool,
+    /// Echo cancellation off (on by default).
+    pub echo_off: AtomicBool,
+    /// Automatic mic volume off (on by default).
+    pub auto_volume_off: AtomicBool,
+    /// Voice focus (presence lift and compressor) off (on by default).
+    pub focus_off: AtomicBool,
+    /// What the speakers play, for the echo canceller.
+    pub(crate) reference: crate::aec::Reference,
+    /// How much quieter the echo is made, in tenths of a dB, and its delay
+    /// in ms, for the details panel.
+    pub echo_cut: AtomicU32,
+    pub echo_delay_ms: AtomicU32,
+    /// The automatic volume's gain, in tenths of a dB plus 1000.
+    auto_gain: AtomicU32,
     mic_level: AtomicU32,
     /// Speaker callbacks that ran out of sound.
     pub underruns: AtomicU64,
@@ -233,6 +247,39 @@ pub struct AudioSettings {
 impl AudioSettings {
     pub fn mic_level(&self) -> f32 {
         f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+    }
+
+    /// The automatic volume's gain in dB (0 when off).
+    pub fn auto_gain_db(&self) -> f32 {
+        (self.auto_gain.load(Ordering::Relaxed) as f32 - 1000.0) / 10.0
+    }
+
+    pub fn apply(&self, e: VoiceEffects) {
+        self.raw_mic.store(!e.noise, Ordering::Relaxed);
+        self.echo_off.store(!e.echo, Ordering::Relaxed);
+        self.auto_volume_off.store(!e.auto_volume, Ordering::Relaxed);
+        self.focus_off.store(!e.focus, Ordering::Relaxed);
+    }
+}
+
+/// The microphone clean-up a call runs, as the settings show it. All on
+/// by default, as in Discord and Teams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceEffects {
+    pub noise: bool,
+    pub echo: bool,
+    pub auto_volume: bool,
+    pub focus: bool,
+}
+
+impl Default for VoiceEffects {
+    fn default() -> Self {
+        Self {
+            noise: true,
+            echo: true,
+            auto_volume: true,
+            focus: true,
+        }
     }
 }
 
@@ -500,6 +547,7 @@ where
                     if mixed.is_empty() {
                         break;
                     }
+                    settings.reference.push_stereo(&mixed);
                     buf.extend(resampler.process(&mixed));
                 }
                 if buf.len() < frames * 2 {
@@ -542,6 +590,12 @@ fn encoder_loop(
     let half = nnnoiseless::FRAME_SIZE;
     let mut scratch_in = vec![0f32; half];
     let mut scratch_out = vec![0f32; half];
+    let mut rumble = crate::dsp::Biquad::high_pass(90.0);
+    let mut echo = crate::aec::EchoCanceller::new();
+    let mut agc = crate::dsp::AutoGain::default();
+    let mut focus = crate::dsp::VoiceFocus::default();
+    let mut floor = crate::dsp::NoiseFloor::default();
+    let mut resyncs = settings.reference.resyncs();
     raise_priority();
     let mut worst = 0u64;
     let mut worst_since = std::time::Instant::now();
@@ -551,6 +605,32 @@ fn encoder_loop(
             let started = std::time::Instant::now();
             let mut frame: Vec<f32> = pending.drain(..FRAME).collect();
             seq = seq.wrapping_add(1);
+            rumble.process(&mut frame);
+            // Always pulled, so the reference keeps pace with the mic even
+            // while cancelling is off.
+            let far = settings.reference.pull(FRAME);
+            let r = settings.reference.resyncs();
+            if r != resyncs {
+                resyncs = r;
+                echo.realign();
+            }
+            let mut echo_only = false;
+            if !settings.echo_off.load(Ordering::Relaxed) {
+                echo_only = true;
+                for (m, f) in frame
+                    .chunks_mut(crate::aec::BLOCK)
+                    .zip(far.chunks(crate::aec::BLOCK))
+                {
+                    echo.process(m, f);
+                    echo_only &= echo.echo_only;
+                }
+                settings
+                    .echo_cut
+                    .store((echo.erle_db.max(0.0) * 10.0) as u32, Ordering::Relaxed);
+                settings
+                    .echo_delay_ms
+                    .store(echo.delay_ms() as u32, Ordering::Relaxed);
+            }
             let mut voice = 1.0f32;
             if !settings.raw_mic.load(Ordering::Relaxed) {
                 voice = 0.0;
@@ -572,6 +652,27 @@ fn encoder_loop(
                 gate.reset();
                 continue;
             }
+            // Loud enough to count only well above the room's own noise,
+            // and leftovers of the other side's voice are not us talking.
+            let stands_out = floor.push(level);
+            let (voice, level) = if echo_only {
+                (0.0, 0.0)
+            } else {
+                (voice, if stands_out { level } else { 0.0 })
+            };
+            if !settings.auto_volume_off.load(Ordering::Relaxed) {
+                agc.process(&mut frame, voice >= 0.6 && stands_out);
+                settings.auto_gain.store(
+                    (agc.gain_db() * 10.0 + 1000.0).max(0.0) as u32,
+                    Ordering::Relaxed,
+                );
+            } else {
+                settings.auto_gain.store(1000, Ordering::Relaxed);
+            }
+            if !settings.focus_off.load(Ordering::Relaxed) {
+                focus.process(&mut frame);
+            }
+            crate::dsp::soft_limit(&mut frame);
             let Some((out, audible)) = gate.push(frame, voice, level) else {
                 continue;
             };
@@ -606,6 +707,54 @@ mod tests {
             .iter()
             .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
             .collect()
+    }
+
+    /// The whole microphone path on real speech with a fan behind it,
+    /// effects on and off: ZC_SPEECH_WAV=<16-bit 48 kHz wav>.
+    #[test]
+    #[ignore]
+    fn whole_mic_path() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        for on in [true, false] {
+            let settings = Arc::new(AudioSettings::default());
+            settings.apply(VoiceEffects {
+                noise: true,
+                echo: on,
+                auto_volume: on,
+                focus: on,
+            });
+            let (tx, rx) = mpsc::sync_channel(speech.len() / 480 + 1);
+            let mut rng = 7u32;
+            for c in speech.chunks(480) {
+                let c: Vec<f32> = c
+                    .iter()
+                    .map(|s| {
+                        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        s * 0.3 + 0.004 * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
+                    })
+                    .collect();
+                tx.send(c).unwrap();
+            }
+            drop(tx);
+            let mut packets = 0;
+            let mut decoded: Vec<f32> = Vec::new();
+            let mut dec = crate::opus::Decoder::new().unwrap();
+            encoder_loop(rx, SAMPLE_RATE, settings.clone(), |_, p| {
+                packets += 1;
+                decoded.extend(dec.decode(Some(&p), false).iter().step_by(2).copied());
+            });
+            let peak = decoded.iter().fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "effects {on}: {packets} packets of {} frames, level {:.1} dBFS, peak {peak:.2}, mic gain {:+.1} dB, {} us worst",
+                speech.len() / FRAME,
+                20.0 * crate::rms(&decoded).max(1e-9).log10(),
+                settings.auto_gain_db(),
+                settings.encode_us.load(Ordering::Relaxed),
+            );
+        }
     }
 
     /// Runs speech through suppression and a gate; returns (speech frames,

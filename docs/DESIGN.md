@@ -53,7 +53,7 @@ app (egui UI, worn old-web "zero sugar" theme)
 | Audio I/O | `cpal` |
 | Voice/music codec | Opus 1.5+ (`opus` bindings) |
 | Noise suppression | `nnnoiseless` |
-| Echo cancellation | `webrtc-audio-processing` |
+| Echo cancellation | own two-path frequency-domain filter (`realfft`) |
 | UI | `egui` / `eframe` with a custom renderer theme |
 | Scripting | `rhai` |
 | Key storage | `keyring` (DPAPI / Secret Service) |
@@ -192,6 +192,26 @@ app (egui UI, worn old-web "zero sugar" theme)
   hangover it fades out over 160 ms instead of cutting. The encoder sees
   zeros while closed, so its state stays smooth. This follows the usual fix
   for noise-gate front clipping: lookahead plus attack and release ramps.
+- Since 1.0.9 the mic runs the clean-up Discord and Teams default to, each
+  with its own switch in Settings (all on): 90 Hz rumble filter → echo
+  removal → RNNoise → automatic volume → voice focus → soft limiter → gate.
+  - Echo removal: what the mixer plays is tapped as a reference. The delay
+    from speaker to mic is found by matching loudness over time (up to
+    400 ms), then a partitioned frequency-domain adaptive filter (150 ms, 5 ms
+    blocks, Valin's double-talk-robust learning rate) subtracts the echo, and
+    a per-frequency suppressor turns down what it misses. As in Speex, a
+    foreground filter keeps the last good state, so talking over the other
+    side can't break it. When the delay moves, the filter shifts with it;
+    a move that would drop echo the filter has found is refused. Measured
+    on speech: echo 28 dB quieter after about 3 s, our voice kept within
+    1 dB while talking over it, about 75 µs of CPU a 5 ms block. Frames that
+    are only leftover echo are not sent.
+  - Automatic volume brings speech toward −20 dBFS (−12 to +20 dB, up
+    slowly, down fast) and learns only on speech frames.
+  - Voice focus: −2 dB at 350 Hz, +3.5 dB at 3 kHz, and a 3:1 soft-knee
+    compressor from −24 dBFS.
+  - The gate counts sound as loud only about 10 dB over a tracked noise
+    floor, so a fan doesn't hold it open.
 - Volume sliders map position to gain as `gain = position^2.85` (100% = 1.0,
   max 200%). Loudness roughly doubles every +10 dB, so 150% gives about
   +10 dB, which sounds twice as loud, 200% about +17 dB (three times), and

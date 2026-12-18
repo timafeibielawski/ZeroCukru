@@ -5,7 +5,9 @@
 //! The Opus build is libopus 1.3 transpiled to Rust (no C toolchain needed);
 //! it has in-band FEC and DTX but not the 1.5 DRED/NoLACE extras.
 
+pub mod aec;
 mod device;
+pub mod dsp;
 mod jitter;
 #[cfg(windows)]
 pub mod loopback;
@@ -15,7 +17,9 @@ pub mod resample;
 #[doc(hidden)]
 pub mod sim;
 
-pub use device::{Audio, AudioSettings, DeviceChoice, DeviceInfo, input_devices, output_devices};
+pub use device::{
+    Audio, AudioSettings, DeviceChoice, DeviceInfo, VoiceEffects, input_devices, output_devices,
+};
 pub use jitter::{JitterBuffer, JitterConfig, JitterStats};
 pub use mixer::{Mixer, TrackKey, TrackKind};
 pub use opus::{Decoder, Encoder, FRAME, Mode, SAMPLE_RATE};
