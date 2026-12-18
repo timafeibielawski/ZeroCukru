@@ -39,14 +39,85 @@ pub struct Mixer {
     pub screen_muted: bool,
     /// Silences voices and the radio, not a watched stream.
     pub deafened: bool,
-    /// The limiter's current gain (1.0 = untouched).
-    limit: f32,
+    limiter: Limiter,
 }
 
 /// Peaks are held under this; leaves room for resampling overshoot.
 const CEILING: f32 = 0.89;
 /// How fast the limiter lets go once it is loud no more (about 150 ms).
 const RELEASE: f32 = 1.0 / (0.15 * 48_000.0);
+/// The limiter hears this far ahead (5 ms), so it can glide the gain down
+/// before a loud start instead of snapping it on the first loud sample
+/// (that snap clicked at the start of words with the volume up).
+const LOOKAHEAD: usize = 240;
+
+/// A look-ahead peak limiter: the target gain of each sample is held as a
+/// minimum over the look-ahead window, then averaged over the same window,
+/// so the gain ramps down smoothly and is already low enough when the
+/// peak, delayed by the window, comes out. It lets go slowly.
+struct Limiter {
+    /// Delayed stereo samples.
+    delay: std::collections::VecDeque<[f32; 2]>,
+    /// Sliding minimum of the target gains: (index, gain).
+    mins: std::collections::VecDeque<(u64, f32)>,
+    /// The last LOOKAHEAD held minimums and their sum.
+    held: std::collections::VecDeque<f32>,
+    sum: f64,
+    index: u64,
+    gain: f32,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self {
+            delay: std::iter::repeat_n([0.0; 2], LOOKAHEAD - 1).collect(),
+            mins: Default::default(),
+            held: std::iter::repeat_n(1.0, LOOKAHEAD).collect(),
+            sum: LOOKAHEAD as f64,
+            index: 0,
+            gain: 1.0,
+        }
+    }
+}
+
+impl Limiter {
+    fn process(&mut self, out: &mut [f32]) {
+        for pair in out.chunks_mut(2) {
+            let (l, r) = (pair[0], pair.get(1).copied().unwrap_or(pair[0]));
+            let peak = l.abs().max(r.abs());
+            let target = if peak > CEILING { CEILING / peak } else { 1.0 };
+            // Sliding minimum over the last LOOKAHEAD targets.
+            while self.mins.back().is_some_and(|m| m.1 >= target) {
+                self.mins.pop_back();
+            }
+            self.mins.push_back((self.index, target));
+            while self
+                .mins
+                .front()
+                .is_some_and(|m| m.0 + LOOKAHEAD as u64 <= self.index)
+            {
+                self.mins.pop_front();
+            }
+            let low = self.mins.front().map_or(1.0, |m| m.1);
+            // ...averaged over the same window: a straight ramp down.
+            self.sum += low as f64 - self.held.pop_front().unwrap_or(1.0) as f64;
+            self.held.push_back(low);
+            let smooth = (self.sum / LOOKAHEAD as f64) as f32;
+            self.gain = if smooth < self.gain {
+                smooth
+            } else {
+                self.gain + (smooth - self.gain) * RELEASE * 4.0
+            };
+            self.index += 1;
+            self.delay.push_back([l, r]);
+            let [dl, dr] = self.delay.pop_front().unwrap_or([0.0; 2]);
+            pair[0] = (dl * self.gain).clamp(-1.0, 1.0);
+            if let Some(s) = pair.get_mut(1) {
+                *s = (dr * self.gain).clamp(-1.0, 1.0);
+            }
+        }
+    }
+}
 
 impl Default for Mixer {
     fn default() -> Self {
@@ -57,7 +128,7 @@ impl Default for Mixer {
             screen_volume: 1.0,
             screen_muted: false,
             deafened: false,
-            limit: 1.0,
+            limiter: Limiter::default(),
         }
     }
 }
@@ -113,23 +184,8 @@ impl Mixer {
     /// Turns the whole mix down when it gets too loud and back up slowly,
     /// instead of bending each loud sample (that bending is what sounds
     /// like crackle). Both channels share one gain, so the image holds.
-    fn limit_peaks(&mut self, out: &mut [f32]) {
-        for pair in out.chunks_mut(Decoder::CHANNELS) {
-            let peak = pair.iter().fold(0f32, |m, s| m.max(s.abs()));
-            let need = if peak * self.limit > CEILING {
-                CEILING / peak
-            } else {
-                1.0
-            };
-            if need < self.limit {
-                self.limit = need;
-            } else {
-                self.limit += (1.0 - self.limit) * RELEASE;
-            }
-            for s in pair.iter_mut() {
-                *s = (*s * self.limit).clamp(-1.0, 1.0);
-            }
-        }
+    pub(crate) fn limit_peaks(&mut self, out: &mut [f32]) {
+        self.limiter.process(out);
     }
 
     /// Current loudness per track, for "who is talking" indicators.
@@ -183,6 +239,6 @@ mod tests {
             let mut f = tone(0.5);
             m.limit_peaks(&mut f);
         }
-        assert!(m.limit > 0.95, "{}", m.limit);
+        assert!(m.limiter.gain > 0.95, "{}", m.limiter.gain);
     }
 }

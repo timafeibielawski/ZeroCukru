@@ -37,8 +37,6 @@ const MAX_RADIO_QUEUE: usize = 50;
 /// Shared files expire after this: their copies are deleted and they can no
 /// longer be downloaded, so old chats don't keep the vault growing.
 pub const FILE_TTL_SECS: u64 = 30 * 24 * 3600;
-/// How far back the automatic resync looks for missing messages.
-const RESYNC_WINDOW_SECS: u64 = 15 * 60;
 /// Marks the state format with channels and admins.
 const FORMAT: [u8; 4] = *b"ZC04";
 
@@ -207,6 +205,10 @@ enum Signal {
     },
     /// I'm leaving this group. The member with the lowest id removes me.
     Leave,
+    /// "Tell me your state again" (Refresh). Unlike a non-reply
+    /// `Profile`, it does not mean I just came online, so nobody forgets
+    /// what I am doing.
+    StateQuery,
 }
 
 /// The radio as others see it.
@@ -912,24 +914,25 @@ impl App {
         self.resync(true)
     }
 
-    /// Asks every member again for their state (voice, streams, names), the
-    /// commits we lack and missing messages: over the whole history when
-    /// `full`, else the last 15 minutes (cheap enough to run every few
-    /// seconds, and it repairs anything lost on the way).
-    pub fn resync(&mut self, full: bool) -> AppResult<()> {
-        let since = if full {
-            now().saturating_sub(ARCHIVE_AFTER_SECS)
-        } else {
-            now().saturating_sub(RESYNC_WINDOW_SECS)
-        };
+    /// Asks every member for their state (voice, streams, names), the
+    /// commits we lack and messages we miss. `startup`: we just came
+    /// online, so others reset what they thought we were doing and we load
+    /// the addresses we saved. Refresh passes false: it only asks, and
+    /// leaves calls, streams and connections alone.
+    pub fn resync(&mut self, startup: bool) -> AppResult<()> {
+        let since = now().saturating_sub(ARCHIVE_AFTER_SECS);
         let groups: Vec<_> = self.groups.keys().copied().collect();
         for g in groups {
-            for p in self.others(g) {
-                if let Some(a) = self.groups[&g].addrs.get(&p) {
-                    self.node.remember_addr(p, a);
+            if startup {
+                for p in self.others(g) {
+                    if let Some(a) = self.groups[&g].addrs.get(&p) {
+                        self.node.remember_addr(p, a);
+                    }
                 }
+                self.send_profile(g, None, false)?;
+            } else {
+                self.send_signal(g, &Signal::StateQuery, None)?;
             }
-            self.send_profile(g, None, false)?;
             let epoch = self.mls.epoch(g)?;
             self.broadcast_wire(g, &Wire::CatchUp { group: g, epoch }, None);
             self.sync_channels(g, since)?;
@@ -1086,7 +1089,7 @@ impl App {
             "help" => vec![HELP.into()],
             "whoami" => vec![format!("You are {}", self.peer_id())],
             "refresh" => {
-                self.resync(true)?;
+                self.resync(false)?;
                 vec!["Asked everyone for the latest.".into()]
             }
             "create" => self.create_group(rest)?,
@@ -1349,6 +1352,37 @@ impl App {
             }]);
         }
         self.propose(g, Action::SetAdmin { peer, admin })
+    }
+
+    /// Tells `to` what we are doing: name, call, screen share, radio.
+    fn send_state(&mut self, g: GroupId, to: PeerId) -> AppResult<()> {
+        self.send_profile(g, Some(to), true)?;
+        if self.media.call_group() == Some(g) {
+            self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
+        }
+        if let Some((sg, q, _)) = self.media.sharing()
+            && sg == g
+        {
+            let quality = Some(q.label());
+            let private = self.share_private;
+            self.send_signal(g, &Signal::Screen { quality, private }, Some(to))?;
+        }
+        if let Some(h) = &self.radio_host
+            && h.group == g
+        {
+            let state = Signal::RadioState {
+                on: true,
+                now: h.now.clone(),
+                loading: h.loading,
+                queue: h
+                    .queue
+                    .iter()
+                    .map(|u| zc_radio::title_from_url(u))
+                    .collect(),
+            };
+            self.send_signal(g, &state, Some(to))?;
+        }
+        Ok(())
     }
 
     /// Leaves a group for myself only. The others drop me from the group
@@ -2505,35 +2539,10 @@ impl App {
                     // They just came online or joined, so whatever we thought
                     // they were doing (voice, screen, radio) is over.
                     self.forget_activity(g, sender);
-                    // Tell them who we are and what we are doing.
-                    self.send_profile(g, Some(sender), true)?;
-                    if self.media.call_group() == Some(g) {
-                        self.send_signal(g, &Signal::Voice { on: true }, Some(sender))?;
-                    }
-                    if let Some((sg, q, _)) = self.media.sharing()
-                        && sg == g
-                    {
-                        let quality = Some(q.label());
-                        let private = self.share_private;
-                        self.send_signal(g, &Signal::Screen { quality, private }, Some(sender))?;
-                    }
-                    if let Some(h) = &self.radio_host
-                        && h.group == g
-                    {
-                        let state = Signal::RadioState {
-                            on: true,
-                            now: h.now.clone(),
-                            loading: h.loading,
-                            queue: h
-                                .queue
-                                .iter()
-                                .map(|u| zc_radio::title_from_url(u))
-                                .collect(),
-                        };
-                        self.send_signal(g, &state, Some(sender))?;
-                    }
+                    self.send_state(g, sender)?;
                 }
             }
+            Signal::StateQuery => self.send_state(g, sender)?,
             Signal::Voice { on } => {
                 let set = self.voice.entry(g).or_default();
                 let changed = if on {

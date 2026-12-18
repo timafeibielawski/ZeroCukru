@@ -131,7 +131,13 @@ impl SoftGate {
                 }
                 self.open = true;
                 self.fading = 0;
-                (1.0, 1.0)
+                // Nothing held (just unmuted mid-word): this frame fades
+                // in itself, so sending never starts at full level.
+                if self.held.is_empty() {
+                    (0.0, 1.0)
+                } else {
+                    (1.0, 1.0)
+                }
             }
             Gated::Send => {
                 self.open = true;
@@ -579,6 +585,119 @@ mod tests {
             sent_before = sent;
         }
         (total, missed, cuts)
+    }
+
+    /// Speech-like bursts through the whole chain a call uses (soft gate,
+    /// Opus with DTX, only audible packets sent, jitter buffer, decoder,
+    /// volume at 200% and the limiter). The biggest step between two
+    /// samples around each start and end of talking must not beat steady
+    /// speech: a bigger one is a pop. (The old instant limiter scored 1.8x.)
+    #[test]
+    fn talk_spurt_edges_end_to_end() {
+        use crate::jitter::JitterBuffer;
+        use std::time::{Duration, Instant};
+        let mut enc = Encoder::new(Mode::Voice, 1, 32_000).unwrap();
+        let mut jb = JitterBuffer::new().unwrap();
+        let mut gate = SoftGate::new(GATE);
+        let mut mixer = crate::mixer::Mixer::default();
+        // The top of the volume slider (200%).
+        let gain = 7.2f32;
+        let t0 = Instant::now();
+        let mut out: Vec<f32> = vec![];
+        let mut talking_at = vec![];
+        let (burst, gap) = (30usize, 40usize); // 600 ms talk, 800 ms quiet
+        let mut phase = 0f32;
+        for i in 0..(burst + gap) * 5 {
+            let talk = i % (burst + gap) < burst;
+            if talk && i % (burst + gap) == 0 {
+                talking_at.push(i);
+            }
+            let mut frame = vec![0f32; FRAME];
+            for (j, s) in frame.iter_mut().enumerate() {
+                // A voice: 140 Hz with harmonics, a little noise underneath.
+                phase += 140.0 * std::f32::consts::TAU / 48_000.0;
+                let noise = (((i * FRAME + j) as u32).wrapping_mul(2654435761) >> 16) as f32
+                    / 65536.0
+                    - 0.5;
+                let v = (1..6)
+                    .map(|h| (phase * h as f32).sin() / h as f32)
+                    .sum::<f32>();
+                // Words swell and fade over ~30 ms, as real speech does.
+                let pos = (i % (burst + gap)) * FRAME + j;
+                let edge = 1440.0;
+                let env = if talk {
+                    let from_end = (burst * FRAME - pos) as f32;
+                    (pos as f32 / edge).min(from_end / edge).min(1.0)
+                } else {
+                    0.0
+                };
+                *s = 0.25 * v * env * env + 0.0005 * noise;
+            }
+            let level = crate::rms(&frame);
+            let voice = if talk { 0.95 } else { 0.0 };
+            let now = t0 + Duration::from_millis(i as u64 * 20);
+            if let Some((f, audible)) = gate.push(frame, voice, level) {
+                let p = enc.encode(&f).unwrap();
+                if audible && p.len() > 2 {
+                    jb.push_at(i as u32, p, now + Duration::from_millis(30));
+                }
+            }
+            let mut pcm = jb
+                .pull_at(now + Duration::from_millis(30))
+                .unwrap_or_else(|| vec![0.0; FRAME * 2]);
+            // Played at the top of the volume slider, through the limiter.
+            for s in pcm.iter_mut() {
+                *s *= gain;
+            }
+            mixer.limit_peaks(&mut pcm);
+            out.extend(pcm.chunks(2).map(|c| c[0]));
+        }
+        let step = |a: usize, b: usize| {
+            out[a.max(1)..b.min(out.len())]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0f32, f32::max)
+        };
+        // The steadiest 100 ms: the middle of a talk spurt.
+        let mid = (talking_at[1] + burst / 2 + 8) * FRAME;
+        let steady = step(mid, mid + 5 * FRAME);
+        // Where sound begins and ends in what was played.
+        let loud: Vec<bool> = out
+            .chunks(FRAME / 4)
+            .map(|c| crate::rms(c) > 0.003)
+            .collect();
+        let mut worst = 0f32;
+        for k in 1..loud.len() {
+            if loud[k] != loud[k - 1] {
+                let at = k * FRAME / 4;
+                let s = step(at.saturating_sub(FRAME), at + FRAME);
+                eprintln!(
+                    "{} at {:.3}s: biggest step {:.4} (steady {:.4})",
+                    if loud[k] { "start" } else { "stop " },
+                    at as f32 / 48_000.0,
+                    s,
+                    steady
+                );
+                worst = worst.max(s / steady);
+            }
+        }
+        eprintln!("worst edge vs steady: {worst:.2}x");
+        assert!(
+            worst < 1.2,
+            "a talk-spurt edge jumps {worst:.2}x harder than speech"
+        );
+    }
+
+    #[test]
+    fn unmuting_mid_word_fades_in() {
+        let mut gate = SoftGate::new(GATE);
+        let loud = vec![0.3f32; FRAME];
+        let first = (0..10)
+            .find_map(|_| gate.push(loud.clone(), 0.95, 0.3))
+            .unwrap();
+        assert!(first.1);
+        assert!(first.0[0].abs() < 0.01, "starts at {}", first.0[0]);
+        assert!(first.0[FRAME - 1] > 0.25);
     }
 
     #[test]

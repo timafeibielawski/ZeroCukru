@@ -201,9 +201,17 @@ app (egui UI, worn old-web "zero sugar" theme)
 - Playback has no hard edges: the first frame after silence fades in, and
   concealed frames fade out step by step to silence on the last one (100 ms),
   so packets stopping or resuming never pop.
-- The mix goes through a limiter (instant attack, 150 ms release, ceiling
-  −1 dBFS) that turns everything down together rather than bending loud
-  samples, which is what made loud voices crackle before 1.0.5.
+- The mix goes through a look-ahead limiter (5 ms look-ahead: the target
+  gain is min-held and averaged over the window, so the gain glides down
+  before a loud start; slow release; ceiling −1 dBFS). It turns everything
+  down together rather than bending loud samples, which made loud voices
+  crackle before 1.0.5; 1.0.5's instant attack still clicked at word starts
+  with the volume up (`talk_spurt_edges_end_to_end` checks the whole chain
+  at 200%).
+- Refresh asks members for their state with `StateQuery`; only coming
+  online sends the non-reply `Profile` that makes others forget what you
+  were doing (the 15-second automatic resync in 1.0.5 used that, and cut
+  calls and streams).
 - Deafen also mutes the microphone; unmuting while deafened undeafens.
   Deafen silences voices and radio only; streams have their own mute.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
