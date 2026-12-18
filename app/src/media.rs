@@ -47,9 +47,9 @@ const FRAME_HEADER: usize = 9;
 /// quality comes before delay for screens: a second of slack rides out a
 /// slow patch without dropping frames.
 const VIEWER_QUEUE: usize = 30;
-/// Over this many frames queued (0.4 s), a viewer's link is really behind
-/// and the bitrate steps down before frames have to be dropped.
-const QUEUE_BACKOFF: usize = 12;
+/// Over this many frames queued (0.2 s), a viewer's link is behind and the
+/// bitrate steps down, keeping the frame rate instead of dropping frames.
+const QUEUE_BACKOFF: usize = 6;
 /// How long a backlog must last before the bitrate steps down.
 const RATE_PATIENCE: Duration = Duration::from_millis(500);
 /// How long all links must keep up before the bitrate steps back up.
@@ -71,6 +71,23 @@ pub fn loudness(position: f32) -> f32 {
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Four bytes of the group id, so packets for another group are dropped.
+/// A screen frame as it goes on the wire (for tests).
+#[cfg(test)]
+pub(crate) fn frame_packet(g: GroupId, seq: u32, data: &[u8]) -> Vec<u8> {
+    let mut b = gtag(g).to_vec();
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.push(1);
+    b.extend_from_slice(data);
+    b
+}
+
+#[cfg(test)]
+impl MediaShared {
+    pub(crate) fn frames_received(&self) -> u64 {
+        self.stats.received.load(Ordering::Relaxed)
+    }
+}
+
 fn gtag(g: GroupId) -> [u8; 4] {
     [g.0[0], g.0[1], g.0[2], g.0[3]]
 }
@@ -261,6 +278,47 @@ pub struct MediaShared {
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
     /// How much of each speaker's voice we lose, per thousand.
     loss: Mutex<HashMap<[u8; 32], u16>>,
+    /// What happens to the stream we watch.
+    pub stats: VideoStats,
+    /// What happens to the stream we share.
+    share_stats: Mutex<Option<Arc<zc_video::ShareStats>>>,
+    /// The counters a second ago, to turn them into rates.
+    diag_prev: Mutex<Option<(Instant, Counters)>>,
+}
+
+/// Counters for the screen we watch.
+#[derive(Default)]
+pub struct VideoStats {
+    received: AtomicU64,
+    bytes: AtomicU64,
+    /// Frames that arrived while the decoder was still full.
+    dropped: AtomicU64,
+    decoded: AtomicU64,
+    decode_us: AtomicU64,
+}
+
+impl VideoStats {
+    fn received(&self, len: usize) {
+        self.received.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+}
+
+/// Every counter the diagnostics panel turns into a per-second rate.
+#[derive(Clone, Copy, Default)]
+struct Counters {
+    received: u64,
+    bytes: u64,
+    dropped: u64,
+    decoded: u64,
+    shown: u64,
+    captured: u64,
+    unchanged: u64,
+    skipped: u64,
+    encoded: u64,
+    voice: zc_voice::JitterStats,
+    underruns: u64,
+    overruns: u64,
 }
 
 impl MediaShared {
@@ -285,7 +343,145 @@ impl MediaShared {
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
             loss: Mutex::new(HashMap::new()),
+            stats: VideoStats::default(),
+            share_stats: Mutex::new(None),
+            diag_prev: Mutex::new(None),
         })
+    }
+
+    fn counters(&self) -> Counters {
+        let v = &self.stats;
+        let mut c = Counters {
+            received: v.received.load(Ordering::Relaxed),
+            bytes: v.bytes.load(Ordering::Relaxed),
+            dropped: v.dropped.load(Ordering::Relaxed),
+            decoded: v.decoded.load(Ordering::Relaxed),
+            shown: self.video_gen.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        if let Some(s) = &*self.share_stats.lock().unwrap() {
+            c.captured = s.captured.load(Ordering::Relaxed);
+            c.unchanged = s.unchanged.load(Ordering::Relaxed);
+            c.skipped = s.dropped.load(Ordering::Relaxed);
+            c.encoded = s.encoded.load(Ordering::Relaxed);
+        }
+        if let Some(m) = self.mixer.lock().unwrap().clone() {
+            c.voice = m.lock().unwrap().stats();
+        }
+        if let Some(a) = &*self.audio.lock().unwrap() {
+            c.underruns = a.underruns.load(Ordering::Relaxed);
+            c.overruns = a.overruns.load(Ordering::Relaxed);
+        }
+        c
+    }
+
+    /// Live numbers for the diagnostics panel: (section, line) pairs.
+    /// Rates are over the last second or so.
+    pub fn diagnostics(&self) -> Vec<(&'static str, String)> {
+        let now = Instant::now();
+        let cur = self.counters();
+        let (dt, prev) = {
+            let mut p = self.diag_prev.lock().unwrap();
+            let (at, prev) = p.get_or_insert((now, cur));
+            let dt = now.duration_since(*at).as_secs_f64();
+            let out = (dt, *prev);
+            if dt >= 1.0 {
+                *p = Some((now, cur));
+            }
+            out
+        };
+        let rate = |a: u64, b: u64| {
+            if dt < 0.05 {
+                0.0
+            } else {
+                a.saturating_sub(b) as f64 / dt
+            }
+        };
+        let mut out = vec![];
+        if let Some(s) = &*self.share_stats.lock().unwrap() {
+            let us = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1000.0;
+            out.push((
+                "Your stream",
+                format!(
+                    "{:.0} captured, {:.0} sent a second ({:.0} unchanged, {:.0} too late)",
+                    rate(cur.captured, prev.captured),
+                    rate(cur.encoded, prev.encoded),
+                    rate(cur.unchanged, prev.unchanged),
+                    rate(cur.skipped, prev.skipped),
+                ),
+            ));
+            out.push((
+                "Your stream",
+                format!(
+                    "{}p, scaling {:.1} ms, encoding {:.1} ms a frame",
+                    s.height.load(Ordering::Relaxed),
+                    us(&s.convert_us),
+                    us(&s.encode_us),
+                ),
+            ));
+            out.push((
+                "Your stream",
+                format!("Encoder: {}", s.encoder.lock().unwrap()),
+            ));
+        }
+        if self.video.lock().unwrap().is_some() {
+            out.push((
+                "Watching",
+                format!(
+                    "{:.0} received, {:.0} decoded, {:.0} shown a second, {:.1} Mbit/s",
+                    rate(cur.received, prev.received),
+                    rate(cur.decoded, prev.decoded),
+                    rate(cur.shown, prev.shown),
+                    rate(cur.bytes, prev.bytes) * 8.0 / 1e6,
+                ),
+            ));
+            out.push((
+                "Watching",
+                format!(
+                    "decoding {:.1} ms a frame, {:.0} dropped a second",
+                    self.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    rate(cur.dropped, prev.dropped),
+                ),
+            ));
+        }
+        if self.mixer.lock().unwrap().is_some() {
+            let (v, p) = (cur.voice, prev.voice);
+            out.push((
+                "Voice",
+                format!(
+                    "a second: {:.0} played, {:.0} rebuilt, {:.0} guessed, {:.0} late, {:.0} trimmed",
+                    rate(v.played, p.played),
+                    rate(v.fec, p.fec),
+                    rate(v.concealed, p.concealed),
+                    rate(v.late, p.late),
+                    rate(v.skipped, p.skipped),
+                ),
+            ));
+            let delay = self
+                .mixer
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|m| m.lock().unwrap().delay_ms())
+                .unwrap_or(0);
+            let enc = self
+                .audio
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| a.encode_us.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            out.push((
+                "Voice",
+                format!(
+                    "buffer {delay} ms, mic processing {:.1} ms at worst, speaker gaps {}, mic overflows {}",
+                    enc as f64 / 1000.0,
+                    cur.underruns,
+                    cur.overruns,
+                ),
+            ));
+        }
+        out
     }
 
     fn set_loss(&self, peer: PeerId, permille: u16) {
@@ -626,7 +822,6 @@ type SystemSound = ();
 struct Watching {
     group: GroupId,
     peer: PeerId,
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     /// Speakers for the share's sound when we are not in the call.
     speaker: Option<Audio>,
 }
@@ -636,16 +831,170 @@ struct RadioPlayer {
     _player: zc_radio::Player,
 }
 
-pub struct Media {
+/// Where incoming voice and video go. The network tasks call this
+/// directly, so a packet never waits behind chat, saving or the UI (a
+/// stall there used to make voices drop out and come back).
+pub struct Inbound {
     node: Node,
-    me: PeerId,
-    pub shared: Arc<MediaShared>,
-    internal: mpsc::UnboundedSender<Internal>,
+    shared: Arc<MediaShared>,
+    their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
+    routes: Mutex<Routes>,
+}
+
+#[derive(Default)]
+struct Routes {
+    /// The call we are in.
+    call: Option<GroupId>,
     /// Members in voice per group, minus us: who gets our audio, and
     /// whose voice we play.
     targets: HashMap<GroupId, Arc<Mutex<Vec<PeerId>>>>,
     /// Whose radio we play, per group.
     djs: HashMap<GroupId, PeerId>,
+    /// The share we watch: group, sharer, and the decoder's queue.
+    watch: Option<(GroupId, PeerId, std::sync::mpsc::SyncSender<Vec<u8>>)>,
+    /// Our own share, for viewers asking for a keyframe.
+    share: Option<ShareRoute>,
+    /// What we receive of each speaker.
+    reception: HashMap<PeerId, Reception>,
+}
+
+struct ShareRoute {
+    group: GroupId,
+    keyframe: Arc<std::sync::atomic::AtomicBool>,
+    viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+}
+
+impl Inbound {
+    fn targets(&self, g: GroupId) -> Arc<Mutex<Vec<PeerId>>> {
+        self.routes
+            .lock()
+            .unwrap()
+            .targets
+            .entry(g)
+            .or_default()
+            .clone()
+    }
+
+    fn datagram(&self, from: PeerId, data: &[u8]) {
+        if data.len() < AUDIO_HEADER {
+            return;
+        }
+        let tag: [u8; 4] = data[1..5].try_into().expect("4 bytes");
+        let seq = u32::from_le_bytes(data[5..9].try_into().expect("4 bytes"));
+        let payload = &data[AUDIO_HEADER..];
+        let mut r = self.routes.lock().unwrap();
+        let call = r.call.filter(|g| gtag(*g) == tag);
+        let in_call = |r: &Routes, g: GroupId| {
+            r.targets
+                .get(&g)
+                .is_some_and(|t| t.lock().unwrap().contains(&from))
+        };
+        match data[0] {
+            KIND_VOICE_RED => {
+                let Some(g) = call.filter(|g| in_call(&r, *g)) else {
+                    return;
+                };
+                let Some(parts) = split_red(seq, payload) else {
+                    return;
+                };
+                self.note_reception(&mut r, g, from, seq);
+                drop(r);
+                let key = TrackKey {
+                    peer: from.0,
+                    kind: TrackKind::Voice,
+                };
+                for (s, p) in parts {
+                    self.shared.push_audio(g, key, s, p);
+                }
+            }
+            KIND_SCREEN_AUDIO => {
+                let Some((g, peer, _)) = &r.watch else { return };
+                if *peer != from || gtag(*g) != tag {
+                    return;
+                }
+                let g = *g;
+                drop(r);
+                let key = TrackKey {
+                    peer: from.0,
+                    kind: TrackKind::Screen,
+                };
+                self.shared.push_audio(g, key, seq, payload);
+            }
+            KIND_REPORT => {
+                if call.is_some() && payload.len() >= 2 {
+                    let permille = u16::from_le_bytes([payload[0], payload[1]]);
+                    self.their_loss.lock().unwrap().insert(from, permille);
+                }
+            }
+            KIND_VOICE | KIND_RADIO => {
+                let Some(g) = call else { return };
+                // Only members in this call speak, and only the DJ plays music.
+                let kind = if data[0] == KIND_VOICE {
+                    if !in_call(&r, g) {
+                        return;
+                    }
+                    self.note_reception(&mut r, g, from, seq);
+                    TrackKind::Voice
+                } else {
+                    if r.djs.get(&g) != Some(&from) {
+                        return;
+                    }
+                    TrackKind::Radio
+                };
+                drop(r);
+                let key = TrackKey { peer: from.0, kind };
+                self.shared.push_audio(g, key, seq, payload);
+            }
+            KIND_KEYFRAME => {
+                if let Some(s) = &r.share
+                    && gtag(s.group) == tag
+                    && s.viewers.lock().unwrap().contains_key(&from)
+                {
+                    s.keyframe.store(true, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Counts a speaker's packet and, once a second, tells them how much
+    /// of their voice we lose, so they can add copies if needed.
+    fn note_reception(&self, r: &mut Routes, g: GroupId, from: PeerId, seq: u32) {
+        if let Some(permille) = r.reception.entry(from).or_default().note(seq) {
+            let b = audio_packet(KIND_REPORT, g, 0, &permille.to_le_bytes());
+            self.node.send_datagram(from, b);
+            self.shared.set_loss(from, permille);
+        }
+    }
+
+    fn frame(&self, from: PeerId, data: Vec<u8>) {
+        if let Some((_, peer, tx)) = &self.routes.lock().unwrap().watch
+            && *peer == from
+        {
+            self.shared.stats.received(data.len());
+            if tx.try_send(data).is_err() {
+                self.shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl zc_net::MediaSink for Inbound {
+    fn datagram(&self, from: PeerId, data: &[u8]) {
+        Inbound::datagram(self, from, data);
+    }
+    fn frame(&self, from: PeerId, data: Vec<u8>) {
+        Inbound::frame(self, from, data);
+    }
+}
+
+pub struct Media {
+    node: Node,
+    me: PeerId,
+    pub shared: Arc<MediaShared>,
+    internal: mpsc::UnboundedSender<Internal>,
+    /// Delivers incoming voice and video straight from the network.
+    pub inbound: Arc<Inbound>,
     call: Option<Call>,
     share: Option<Outgoing>,
     watch: Option<Watching>,
@@ -655,8 +1004,6 @@ pub struct Media {
     pub transfers: Arc<crate::transfer::Transfers>,
     /// What each listener says they lose of our voice, per thousand.
     their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
-    /// What we receive of each speaker.
-    reception: HashMap<PeerId, Reception>,
 }
 
 impl Media {
@@ -673,13 +1020,20 @@ impl Media {
             internal.clone(),
             shared.clone(),
         );
+        let their_loss: Arc<Mutex<HashMap<PeerId, u16>>> = Arc::default();
+        let inbound = Arc::new(Inbound {
+            node: node.clone(),
+            shared: shared.clone(),
+            their_loss: their_loss.clone(),
+            routes: Mutex::default(),
+        });
+        node.set_media_sink(inbound.clone());
         Self {
             shared,
             node,
             me,
             internal,
-            targets: HashMap::new(),
-            djs: HashMap::new(),
+            inbound,
             call: None,
             share: None,
             watch: None,
@@ -687,13 +1041,12 @@ impl Media {
             radio_seq: Arc::new(AtomicU32::new(0)),
             shares: 0,
             transfers,
-            their_loss: Arc::default(),
-            reception: HashMap::new(),
+            their_loss,
         }
     }
 
     fn targets(&mut self, g: GroupId) -> Arc<Mutex<Vec<PeerId>>> {
-        self.targets.entry(g).or_default().clone()
+        self.inbound.targets(g)
     }
 
     /// Who receives our voice and radio in group `g`.
@@ -708,9 +1061,10 @@ impl Media {
     }
 
     pub fn set_dj(&mut self, g: GroupId, dj: Option<PeerId>) {
+        let djs = &mut self.inbound.routes.lock().unwrap().djs;
         match dj {
-            Some(p) => self.djs.insert(g, p),
-            None => self.djs.remove(&g),
+            Some(p) => djs.insert(g, p),
+            None => djs.remove(&g),
         };
     }
 
@@ -766,6 +1120,7 @@ impl Media {
         for p in self.targets(g).lock().unwrap().iter() {
             self.node.warm_up(*p);
         }
+        self.inbound.routes.lock().unwrap().call = Some(g);
         self.call = Some(Call {
             group: g,
             _audio: audio,
@@ -792,97 +1147,14 @@ impl Media {
 
     pub fn leave_call(&mut self) {
         if self.call.take().is_some() {
+            self.inbound.routes.lock().unwrap().call = None;
             self.shared.detach();
             self.ensure_watch_speaker();
         }
     }
 
     pub fn on_datagram(&mut self, from: PeerId, data: &[u8]) {
-        if data.len() < AUDIO_HEADER {
-            return;
-        }
-        let tag: [u8; 4] = data[1..5].try_into().expect("4 bytes");
-        let seq = u32::from_le_bytes(data[5..9].try_into().expect("4 bytes"));
-        let payload = &data[AUDIO_HEADER..];
-        match data[0] {
-            KIND_VOICE_RED => {
-                let Some(g) = self.call_group().filter(|g| gtag(*g) == tag) else {
-                    return;
-                };
-                if !self.targets(g).lock().unwrap().contains(&from) {
-                    return;
-                }
-                let Some(parts) = split_red(seq, payload) else {
-                    return;
-                };
-                self.note_reception(g, from, seq);
-                let key = TrackKey {
-                    peer: from.0,
-                    kind: TrackKind::Voice,
-                };
-                for (s, p) in parts {
-                    self.shared.push_audio(g, key, s, p);
-                }
-            }
-            KIND_SCREEN_AUDIO => {
-                let Some(w) = &self.watch else { return };
-                if w.peer != from || gtag(w.group) != tag {
-                    return;
-                }
-                let key = TrackKey {
-                    peer: from.0,
-                    kind: TrackKind::Screen,
-                };
-                self.shared.push_audio(w.group, key, seq, payload);
-            }
-            KIND_REPORT => {
-                if self.call_group().is_some_and(|g| gtag(g) == tag) && payload.len() >= 2 {
-                    let permille = u16::from_le_bytes([payload[0], payload[1]]);
-                    self.their_loss.lock().unwrap().insert(from, permille);
-                }
-            }
-            KIND_VOICE | KIND_RADIO => {
-                let Some(g) = self.call_group().filter(|g| gtag(*g) == tag) else {
-                    return;
-                };
-                // Only members in this call speak, and only the DJ plays music.
-                let kind = if data[0] == KIND_VOICE {
-                    if !self.targets(g).lock().unwrap().contains(&from) {
-                        return;
-                    }
-                    TrackKind::Voice
-                } else {
-                    if self.djs.get(&g) != Some(&from) {
-                        return;
-                    }
-                    TrackKind::Radio
-                };
-                if kind == TrackKind::Voice {
-                    self.note_reception(g, from, seq);
-                }
-                let key = TrackKey { peer: from.0, kind };
-                self.shared.push_audio(g, key, seq, payload);
-            }
-            KIND_KEYFRAME => {
-                if let Some(s) = &self.share
-                    && gtag(s.group) == tag
-                    && s.viewers.lock().unwrap().contains_key(&from)
-                {
-                    s.share.request_keyframe();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Counts a speaker's packet and, once a second, tells them how much
-    /// of their voice we lose, so they can add copies if needed.
-    fn note_reception(&mut self, g: GroupId, from: PeerId, seq: u32) {
-        if let Some(permille) = self.reception.entry(from).or_default().note(seq) {
-            let b = audio_packet(KIND_REPORT, g, 0, &permille.to_le_bytes());
-            self.node.send_datagram(from, b);
-            self.shared.set_loss(from, permille);
-        }
+        self.inbound.datagram(from, data);
     }
 
     // ---- screen sharing ---------------------------------------------------
@@ -967,10 +1239,16 @@ impl Media {
         };
         let share = zc_video::Share::start(source, quality, on_frame, on_end)?;
         *self.shared.preview.lock().unwrap() = Some(share.preview());
+        *self.shared.share_stats.lock().unwrap() = Some(share.stats());
         let (sound, no_sound) = match self.start_share_sound(g, source, viewers.clone()) {
             Ok(s) => (s, None),
             Err(e) => (None, Some(e)),
         };
+        self.inbound.routes.lock().unwrap().share = Some(ShareRoute {
+            group: g,
+            keyframe: share.keyframe_handle(),
+            viewers: viewers.clone(),
+        });
         self.share = Some(Outgoing {
             id,
             group: g,
@@ -1021,6 +1299,8 @@ impl Media {
 
     pub fn stop_share(&mut self) {
         self.share = None;
+        self.inbound.routes.lock().unwrap().share = None;
+        *self.shared.share_stats.lock().unwrap() = None;
         *self.shared.preview.lock().unwrap() = None;
     }
 
@@ -1060,17 +1340,19 @@ impl Media {
 
     pub fn watch(&mut self, g: GroupId, peer: PeerId) {
         self.stop_watch();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        // Room for a burst: a frame dropped here costs a freeze until the
+        // next keyframe.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE);
         let shared = self.shared.clone();
         let node = self.node.clone();
         let tag = gtag(g);
         let _ = std::thread::Builder::new()
             .name("zc-video-decoder".into())
             .spawn(move || decode_loop(rx, shared, node, peer, tag));
+        self.inbound.routes.lock().unwrap().watch = Some((g, peer, tx));
         self.watch = Some(Watching {
             group: g,
             peer,
-            tx,
             speaker: None,
         });
         self.ensure_watch_speaker();
@@ -1094,6 +1376,7 @@ impl Media {
     }
 
     pub fn stop_watch(&mut self) {
+        self.inbound.routes.lock().unwrap().watch = None;
         if let Some(w) = self.watch.take() {
             self.shared.clear_video();
             if w.speaker.is_some() {
@@ -1103,11 +1386,7 @@ impl Media {
     }
 
     pub fn on_frame(&mut self, from: PeerId, data: Vec<u8>) {
-        if let Some(w) = &self.watch
-            && w.peer == from
-        {
-            let _ = w.tx.try_send(data);
-        }
+        self.inbound.frame(from, data);
     }
 
     // ---- radio ------------------------------------------------------------
@@ -1311,8 +1590,17 @@ fn decode_loop(
             };
             if let Some((_, frame)) = pending.remove(&e) {
                 expected = Some(e.wrapping_add(1));
-                match decoder.decode(&frame) {
-                    Ok(Some(img)) => pacer.push(Instant::now(), img),
+                let t = Instant::now();
+                let decoded = decoder.decode(&frame);
+                let us = t.elapsed().as_micros() as u64;
+                let old = shared.stats.decode_us.load(Ordering::Relaxed);
+                let avg = if old == 0 { us } else { (old * 7 + us) / 8 };
+                shared.stats.decode_us.store(avg, Ordering::Relaxed);
+                match decoded {
+                    Ok(Some(img)) => {
+                        shared.stats.decoded.fetch_add(1, Ordering::Relaxed);
+                        pacer.push(Instant::now(), img)
+                    }
                     Ok(None) => {}
                     Err(_) => {
                         expected = None;

@@ -227,6 +227,20 @@ app (egui UI, worn old-web "zero sugar" theme)
   **AV1** where supported (~3–5 Mbps at 1080p60), else **H.264** (~6–8 Mbps).
   Software fallback (x264 / SVT-AV1) after a first-run encoder self-test.
 - **Simulcast:** 1080p60 and 720p30 layers sent together.
+- **Steady frame rate (built):** a fixed frame clock picks capture frames
+  (a frame may be taken a quarter-frame early; a late one doesn't shift the
+  clock). Scaling runs on the capture thread and encoding on its own, so a
+  frame costs the slower of the two. If this PC can't hold 25 fps, the
+  picture steps down (1080 → 900 → 720 → 540) and back up when there is
+  room. A slow link lowers the bitrate, never the frame rate.
+- **Real-time delivery (built):** voice datagrams and video frames are handed
+  from the network task straight to the mixer and decoder (`MediaSink`),
+  never queued behind chat, saving or the UI. The account is saved on its
+  own thread. File transfers use a lower QUIC stream priority.
+- **Diagnostics (built):** Settings → "Call and stream details" (or click the
+  fps label) shows frames captured, sent, received, decoded and shown per
+  second, scaling and encoding times, the encoder, and voice recovery and
+  buffer numbers.
 
 ### 9.1 Forwarding tree (`zc-tree`)
 

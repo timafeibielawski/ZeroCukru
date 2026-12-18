@@ -69,6 +69,7 @@ impl SystemAudio {
                     // SAFETY: COM is initialised for this thread only and
                     // released when it ends.
                     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                    crate::device::raise_priority();
                     match open(target) {
                         Ok((client, capture)) => {
                             let _ = ready_tx.send(Ok(()));

@@ -399,3 +399,41 @@ async fn files_come_from_anyone_who_has_them() {
     let shared = snap.messages.iter().find_map(|m| m.file.clone()).unwrap();
     assert_eq!(shared.state, crate::app::FileState::Ready);
 }
+
+/// Screen frames reach the viewer straight from the network, without
+/// waiting for the app's event loop (which is busy with chat and saving).
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_skip_the_event_loop() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let bob_id = bob.app.lock().await.peer_id();
+    let shared = {
+        let mut app = bob.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        media.watch(g.unwrap(), alice_id);
+        media.shared.clone()
+    };
+    let (g, node) = {
+        let mut app = alice.app.lock().await;
+        let (g, node, _) = app.test_parts();
+        (g.unwrap(), node)
+    };
+    // Hold Bob's event loop the whole time: frames must arrive anyway.
+    let held = bob.app.lock().await;
+    for seq in 1..=5 {
+        node.send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
+            .await
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while shared.frames_received() < 5 {
+        assert!(std::time::Instant::now() < deadline, "frames didn't arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(held);
+}

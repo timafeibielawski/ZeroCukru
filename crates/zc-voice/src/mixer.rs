@@ -188,6 +188,29 @@ impl Mixer {
         self.limiter.process(out);
     }
 
+    /// What happened to the voice heard so far, summed over every track.
+    pub fn stats(&self) -> crate::JitterStats {
+        let mut s = crate::JitterStats::default();
+        for t in self.tracks.values() {
+            let j = t.jitter.stats();
+            s.played += j.played;
+            s.fec += j.fec;
+            s.concealed += j.concealed;
+            s.skipped += j.skipped;
+            s.late += j.late;
+        }
+        s
+    }
+
+    /// The largest delay any track holds now, in ms.
+    pub fn delay_ms(&self) -> u32 {
+        self.tracks
+            .values()
+            .map(|t| t.jitter.target() as u32 * 20)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Current loudness per track, for "who is talking" indicators.
     pub fn levels(&self) -> Vec<(TrackKey, f32)> {
         self.tracks.iter().map(|(k, t)| (*k, t.level)).collect()

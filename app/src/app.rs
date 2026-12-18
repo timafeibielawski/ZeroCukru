@@ -259,6 +259,7 @@ pub struct App {
     identity: Identity,
     key: SymmetricKey,
     dir: PathBuf,
+    saver: store::Saver,
     mls: MlsClient,
     node: Node,
     vault: Arc<Vault>,
@@ -602,6 +603,7 @@ impl App {
             identity,
             key,
             dir: dir.to_path_buf(),
+            saver: store::Saver::new(),
             mls,
             node,
             vault,
@@ -648,6 +650,12 @@ impl App {
             return self.my_name.clone();
         }
         self.names.get(p).cloned().unwrap_or_else(|| short(p))
+    }
+
+    /// For tests: the open group, the network node and media.
+    #[cfg(test)]
+    pub(crate) fn test_parts(&mut self) -> (Option<GroupId>, Node, &mut Media) {
+        (self.current, self.node.clone(), &mut self.media)
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -811,6 +819,12 @@ impl App {
         self.media.stop_watch();
         self.media.radio_stop();
         self.node.shutdown().await;
+        self.saver.flush();
+    }
+
+    /// Waits until the account state is on disk, before reading it back.
+    pub fn flush_saves(&self) {
+        self.saver.flush();
     }
 
     fn save(&mut self) -> AppResult<()> {
@@ -835,7 +849,7 @@ impl App {
             st.messages.clear();
         }
         let sealed = crypto::seal(&self.key, b"zc-app-state", &zeroize::Zeroizing::new(bytes?))?;
-        store::write_atomic(&self.dir.join(store::STATE_FILE), &sealed)?;
+        self.saver.put(self.dir.join(store::STATE_FILE), sealed)?;
         Ok(())
     }
 

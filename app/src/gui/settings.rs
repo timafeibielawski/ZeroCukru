@@ -854,6 +854,20 @@ impl Gui {
             }
             ui.add_space(16.0);
         }
+        if self.media.is_some() {
+            heading(ui, "Call and stream details", 44);
+            tick(
+                ui,
+                &mut self.diagnostics,
+                "Show live numbers while I talk, share or watch",
+                45,
+            );
+            note(
+                ui,
+                "frames and sound at each step, so you can tell a slow PC from a slow network",
+            );
+            ui.add_space(16.0);
+        }
 
         // ---- window
         let h = heading(ui, "Window", 50);

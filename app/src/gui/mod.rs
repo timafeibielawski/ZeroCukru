@@ -125,10 +125,14 @@ pub struct Gui {
     login: Login,
     /// The account's name, shown on the sign-in screen.
     saved_name: Option<String>,
+    /// The password hint chosen when the account was made.
+    saved_hint: Option<String>,
+    /// The hint being typed on the create-account form.
+    hint: String,
     username: String,
     import_path: String,
     keep_signed_in: bool,
-    /// "Forgot your passphrase?" is open.
+    /// "Forgot your password?" is open.
     forgot: bool,
     passphrase: String,
     passphrase_repeat: String,
@@ -147,6 +151,8 @@ pub struct Gui {
     theater: bool,
     /// The watched stream plays in a small always-on-top window.
     pip: bool,
+    /// The live call and stream numbers window.
+    diagnostics: bool,
     /// Empty room left and right of everything on a wide window, so the
     /// columns sit together in the middle (see [`Gui::side_gutters`]).
     side_pad: f32,
@@ -239,6 +245,7 @@ impl Gui {
         let profile_exists = zerocukru::store::exists(&args.data);
         let auto_open = profile_exists && zerocukru::store::is_remembered(&args.data);
         let saved_name = zerocukru::store::saved_name(&args.data);
+        let saved_hint = zerocukru::store::saved_hint(&args.data);
         let finding = (!profile_exists).then(|| find_accounts(&ctx));
         let data_dir = args.data.clone();
         // On unless turned off, like most voice apps.
@@ -264,6 +271,8 @@ impl Gui {
                 Login::Create
             },
             saved_name,
+            saved_hint,
+            hint: String::new(),
             username: String::new(),
             import_path: String::new(),
             keep_signed_in: true,
@@ -281,6 +290,7 @@ impl Gui {
             stream_hidden: false,
             theater: false,
             pip: false,
+            diagnostics: false,
             side_pad: 0.0,
             left_w: 220.0,
             right_w: 240.0,
@@ -520,6 +530,7 @@ impl Gui {
                     self.reset_to_sign_in();
                     self.profile_exists = false;
                     self.saved_name = None;
+                    self.saved_hint = None;
                     self.login = Login::Create;
                     self.found.clear();
                     self.note("Your account was removed from this PC.".into(), false);
@@ -768,9 +779,16 @@ impl Gui {
                     });
                 });
                 ui.add_space(6.0);
-                Self::field_label(ui, "Passphrase");
+                Self::field_label(ui, "Password");
                 let r = Self::passphrase_field(ui, &mut self.passphrase, !self.busy);
                 submit |= enter(&r, ui);
+                if let Some(hint) = &self.saved_hint {
+                    ui.label(
+                        RichText::new(format!("Hint: {hint}"))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                }
             }
             Login::Create => {
                 Self::heading(ui, "create your account");
@@ -785,16 +803,33 @@ impl Gui {
                 if self.username.is_empty() && !r.has_focus() && !r.lost_focus() && !self.busy {
                     r.request_focus();
                 }
-                Self::field_label(ui, "Passphrase");
+                Self::field_label(ui, "Password");
                 let _ = Self::passphrase_field(ui, &mut self.passphrase, false);
                 ui.label(
                     RichText::new("At least 8 characters. A few words you can remember work well.")
                         .small()
                         .color(theme::MUTED),
                 );
-                Self::field_label(ui, "Confirm passphrase");
+                Self::field_label(ui, "Confirm password");
                 let r = Self::passphrase_field(ui, &mut self.passphrase_repeat, false);
                 submit |= enter(&r, ui);
+                Self::field_label(ui, "Password hint (optional)");
+                let r = ui.add(
+                    TextEdit::singleline(&mut self.hint)
+                        .hint_text("Something only you would understand")
+                        .char_limit(80)
+                        .margin(Margin::symmetric(8, 6))
+                        .desired_width(f32::INFINITY),
+                );
+                submit |= enter(&r, ui);
+                ui.label(
+                    RichText::new(
+                        "Shown when you sign in. Anyone using this PC can read it, \
+                         so don't write the password itself.",
+                    )
+                    .small()
+                    .color(theme::MUTED),
+                );
             }
             Login::Import => {
                 Self::heading(ui, "sign in");
@@ -848,7 +883,7 @@ impl Gui {
                             .desired_width(f32::INFINITY),
                     );
                 });
-                Self::field_label(ui, "Passphrase");
+                Self::field_label(ui, "Password");
                 let r = Self::passphrase_field(ui, &mut self.passphrase, false);
                 submit |= enter(&r, ui);
             }
@@ -878,13 +913,13 @@ impl Gui {
         ui.add_space(14.0);
         match self.login {
             Login::SignIn => {
-                if Self::link(ui, "Forgot your passphrase?") {
+                if Self::link(ui, "Forgot your password?") {
                     self.forgot = !self.forgot;
                 }
                 if self.forgot {
                     ui.label(
                         RichText::new(
-                            "It can't be reset. There is no server: the passphrase is the \
+                            "It can't be reset. There is no server: the password is the \
                              only key to your account, and nobody else has a copy.",
                         )
                         .small()
@@ -939,16 +974,27 @@ impl Gui {
                     return;
                 }
                 if self.passphrase.chars().count() < 8 {
-                    self.error = Some("Use at least 8 characters for the passphrase.".into());
+                    self.error = Some("Use at least 8 characters for the password.".into());
                     return;
                 }
                 if self.passphrase != self.passphrase_repeat {
-                    self.error = Some("The passphrases don't match.".into());
+                    self.error = Some("The passwords don't match.".into());
                     return;
                 }
+                let hint = self.hint.trim().to_string();
+                if !hint.is_empty()
+                    && hint
+                        .to_lowercase()
+                        .contains(&self.passphrase.to_lowercase())
+                {
+                    self.error = Some("The hint can't contain the password itself.".into());
+                    return;
+                }
+                self.saved_hint = (!hint.is_empty()).then(|| hint.clone());
                 ToBackend::Create {
                     name: self.username.trim().to_string(),
                     passphrase,
+                    hint,
                     remember,
                 }
             }
@@ -965,7 +1011,7 @@ impl Gui {
             }
         };
         if self.passphrase.is_empty() {
-            self.error = Some("Enter your passphrase.".into());
+            self.error = Some("Enter your password.".into());
             return;
         }
         self.busy = true;
@@ -1131,7 +1177,7 @@ impl Gui {
                                 ui.separator();
                                 if ui
                                     .button(theme::with_icon(icon::LOCK, "Sign out"))
-                                    .on_hover_text("This PC will ask for your passphrase next time")
+                                    .on_hover_text("This PC will ask for your password next time")
                                     .clicked()
                                 {
                                     self.backend.send(ToBackend::SignOut);
@@ -1760,13 +1806,67 @@ impl Gui {
             {
                 self.set_fullscreen(ui.ctx(), true);
             }
-            ui.label(
-                RichText::new(format!("{} fps", m.fps()))
+            if ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(format!("{} fps", m.fps()))
+                            .small()
+                            .color(theme::MUTED),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_text(
+                    "Frames shown each second (a still picture sends fewer). Click for details.",
+                )
+                .clicked()
+            {
+                self.diagnostics = !self.diagnostics;
+            }
+        });
+    }
+
+    /// Live numbers for the call and the streams: where frames or sound
+    /// get lost, so a problem can be pinned on the PC or the network.
+    fn diagnostics_window(&mut self, ctx: &egui::Context) {
+        if !self.diagnostics {
+            return;
+        }
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        let lines = media.diagnostics();
+        let mut open = true;
+        egui::Window::new("Call and stream details")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                if lines.is_empty() {
+                    ui.label("Nothing running: join a call, share or watch a screen.");
+                }
+                let mut section = "";
+                for (s, line) in &lines {
+                    if *s != section {
+                        section = s;
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(*s).strong());
+                    }
+                    ui.label(RichText::new(line).small());
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Hover a member's signal bars for their ping and whether the link is direct.",
+                    )
                     .small()
                     .color(theme::MUTED),
-            )
-            .on_hover_text("Frames arriving each second (a still picture sends fewer)");
-        });
+                );
+            });
+        if !open {
+            self.diagnostics = false;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     /// Picture-in-picture: the watched stream in its own small window that
@@ -3036,7 +3136,7 @@ impl Gui {
                                 ui.label(
                                     "Saves your account (identity, groups and names) as one \
                                  encrypted file. On the other PC choose \"Sign in with your \
-                                 account file\" and enter your passphrase. Use the account on \
+                                 account file\" and enter your password. Use the account on \
                                  one PC at a time.",
                                 );
                                 ui.add_space(6.0);
@@ -3050,7 +3150,7 @@ impl Gui {
                                     }
                                     ui.add(TextEdit::singleline(path).desired_width(f32::INFINITY));
                                 });
-                                ui.label(RichText::new("Your passphrase").color(theme::MUTED));
+                                ui.label(RichText::new("Your password").color(theme::MUTED));
                                 let r = ui.add(
                                     TextEdit::singleline(pass)
                                         .password(true)
@@ -3098,7 +3198,7 @@ impl Gui {
                                 );
                                 ui.add_space(6.0);
                                 theme::switch(ui, sure, "I understand, delete it");
-                                ui.label(RichText::new("Your passphrase").color(theme::MUTED));
+                                ui.label(RichText::new("Your password").color(theme::MUTED));
                                 let r = ui.add(
                                     TextEdit::singleline(pass)
                                         .password(true)
@@ -3524,6 +3624,7 @@ impl eframe::App for Gui {
                 self.central(ui);
                 self.dialogs(&ctx);
                 self.pip_window(&ctx);
+                self.diagnostics_window(&ctx);
                 self.file_drop(ui);
             }
         }

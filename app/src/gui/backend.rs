@@ -21,6 +21,8 @@ pub enum ToBackend {
     Create {
         name: String,
         passphrase: String,
+        /// A reminder shown on the sign-in screen; may be empty.
+        hint: String,
         remember: bool,
     },
     /// Set up this PC with an account file from another one.
@@ -120,7 +122,7 @@ fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocke
         return Err("Choose a username.".into());
     }
     if passphrase.chars().count() < 8 {
-        return Err("Use at least 8 characters for the passphrase.".into());
+        return Err("Use at least 8 characters for the password.".into());
     }
     store::create(&args.data, passphrase, Identity::generate()?)
 }
@@ -176,7 +178,7 @@ async fn open_remembered(ui: &Ui, args: &Args) -> Option<Opened> {
     }
     let Some(unlocked) = store::unlock_remembered(&args.data) else {
         ui.send(ToUi::Error(
-            "This PC can't sign you in by itself any more. Enter your passphrase.".into(),
+            "This PC can't sign you in by itself any more. Enter your password.".into(),
         ));
         return None;
     };
@@ -202,15 +204,26 @@ async fn sign_in(
                 remember,
             } => (
                 store::unlock(&args.data, &passphrase)
-                    .map_err(|_| "That passphrase isn't right.".into()),
+                    .map_err(|_| "That password isn't right.".into()),
                 remember,
                 None,
             ),
             ToBackend::Create {
                 name,
                 passphrase,
+                hint,
                 remember,
-            } => (create(args, &name, &passphrase), remember, Some(name)),
+            } => {
+                let made = create(args, &name, &passphrase);
+                if made.is_ok()
+                    && let Err(e) = store::save_hint(&args.data, &hint)
+                {
+                    ui.send(ToUi::Notice(format!(
+                        "Couldn't keep the password hint: {e}"
+                    )));
+                }
+                (made, remember, Some(name))
+            }
             ToBackend::Import {
                 path,
                 passphrase,
@@ -285,6 +298,7 @@ async fn run_session(
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),
                 Some(ToBackend::Say(text)) => ui.deliver(app.send_text(&text)),
                 Some(ToBackend::ExportAccount { path, passphrase }) => {
+                    app.flush_saves();
                     let dir = args.data.clone();
                     // Argon2 takes a moment; keep the network loop running.
                     let done = tokio::task::spawn_blocking(move || {
@@ -311,7 +325,7 @@ async fn run_session(
                         .await
                         .unwrap_or(false);
                     if !ok {
-                        ui.send(ToUi::Error("That passphrase isn't right.".into()));
+                        ui.send(ToUi::Error("That password isn't right.".into()));
                         continue;
                     }
                     // Close everything first, so nothing writes the account

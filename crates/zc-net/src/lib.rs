@@ -133,6 +133,15 @@ struct Shared {
     addrs: Mutex<HashMap<PeerId, EndpointAddr>>,
     /// Peers we are connecting to in the background.
     dialing: Mutex<HashSet<PeerId>>,
+    /// Takes voice and video as they arrive, instead of the media queue.
+    sink: RwLock<Option<Arc<dyn MediaSink>>>,
+}
+
+/// Real-time media handed over on the network task itself, so it never
+/// waits in a queue behind slower work. Must return quickly.
+pub trait MediaSink: Send + Sync {
+    fn datagram(&self, from: PeerId, data: &[u8]);
+    fn frame(&self, from: PeerId, data: Vec<u8>);
 }
 
 #[derive(Clone)]
@@ -243,6 +252,11 @@ impl Node {
         postcard::to_allocvec(&self.router.endpoint().addr()).expect("address always serializes")
     }
 
+    /// Voice and video go to `sink` from now on, not to the media queue.
+    pub fn set_media_sink(&self, sink: Arc<dyn MediaSink>) {
+        *self.shared.sink.write().unwrap() = Some(sink);
+    }
+
     pub fn allow(&self, peer: PeerId) {
         self.shared.allow.write().unwrap().insert(peer);
     }
@@ -291,12 +305,18 @@ impl Node {
             .await
             .map_err(connect_err)?;
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
+        tokio::spawn(datagram_loop(
+            conn.clone(),
+            peer,
+            self.media.clone(),
+            self.shared.clone(),
+        ));
         tokio::spawn(read_loop(
             conn.clone(),
             peer,
             self.events.clone(),
             self.media.clone(),
+            self.shared.clone(),
         ));
         Ok(conn)
     }
@@ -404,6 +424,9 @@ impl Node {
     pub async fn open_file(&self, peer: PeerId) -> Result<SendStream> {
         let conn = self.connection(peer, None).await?;
         let mut send = conn.open_uni().await.map_err(net)?;
+        // Files fill whatever the link has left: a stream's frames and
+        // messages go first.
+        let _ = send.set_priority(-1);
         send.write_all(&[StreamKind::File as u8])
             .await
             .map_err(net)?;
@@ -457,6 +480,9 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        // The sink usually holds a clone of this node: let go of it, or the
+        // endpoint (and its port) would never be freed.
+        self.shared.sink.write().unwrap().take();
         let _ = self.router.shutdown().await;
     }
 }
@@ -465,9 +491,23 @@ fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr> {
     postcard::from_bytes(bytes).map_err(|_| Error::BadAddress)
 }
 
-async fn datagram_loop(conn: Connection, peer: PeerId, media: mpsc::Sender<Media>) {
+fn sink_of(shared: &Shared) -> Option<Arc<dyn MediaSink>> {
+    shared.sink.read().unwrap().clone()
+}
+
+async fn datagram_loop(
+    conn: Connection,
+    peer: PeerId,
+    media: mpsc::Sender<Media>,
+    shared: Arc<Shared>,
+) {
     while let Ok(data) = conn.read_datagram().await {
-        let _ = media.try_send(Media::Datagram { from: peer, data });
+        match sink_of(&shared) {
+            Some(s) => s.datagram(peer, &data),
+            None => {
+                let _ = media.try_send(Media::Datagram { from: peer, data });
+            }
+        }
     }
 }
 
@@ -476,10 +516,12 @@ async fn read_loop(
     peer: PeerId,
     events: mpsc::Sender<Event>,
     media: mpsc::Sender<Media>,
+    shared: Arc<Shared>,
 ) {
     while let Ok(mut recv) = conn.accept_uni().await {
         let events = events.clone();
         let media = media.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             let mut kind = [0u8];
             if recv.read_exact(&mut kind).await.is_err() {
@@ -494,7 +536,12 @@ async fn read_loop(
                 },
                 k if k == StreamKind::Frame as u8 => {
                     if let Ok(data) = recv.read_to_end(MAX_FRAME).await {
-                        let _ = media.try_send(Media::Frame { from: peer, data });
+                        match sink_of(&shared) {
+                            Some(s) => s.frame(peer, data),
+                            None => {
+                                let _ = media.try_send(Media::Frame { from: peer, data });
+                            }
+                        }
                     }
                 }
                 k if k == StreamKind::File as u8 => {
@@ -532,8 +579,20 @@ impl ProtocolHandler for MainProtocol {
             return Ok(());
         }
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
-        read_loop(conn, peer, self.events.clone(), self.media.clone()).await;
+        tokio::spawn(datagram_loop(
+            conn.clone(),
+            peer,
+            self.media.clone(),
+            self.shared.clone(),
+        ));
+        read_loop(
+            conn,
+            peer,
+            self.events.clone(),
+            self.media.clone(),
+            self.shared.clone(),
+        )
+        .await;
         Ok(())
     }
 }

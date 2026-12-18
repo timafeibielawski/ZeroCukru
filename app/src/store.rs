@@ -28,6 +28,8 @@ pub const STATE_FILE: &str = "state.zc";
 /// The name shown on the sign-in screen: the one thing kept unencrypted,
 /// like the user name on a PC's own sign-in screen.
 const NAME_FILE: &str = "name.txt";
+/// A reminder of the password, chosen by the user; never the password.
+const HINT_FILE: &str = "hint.txt";
 const ACCOUNT_MAGIC: &[u8; 8] = b"ZCACCT01";
 
 /// An account carried to another PC.
@@ -93,7 +95,7 @@ pub fn unlock(dir: &Path, passphrase: &str) -> AppResult<Unlocked> {
 /// Writes the account to one file that the passphrase opens on any PC.
 /// Checks the passphrase first, so the file is never one nobody can open.
 pub fn export_account(dir: &Path, passphrase: &str, to: &Path) -> AppResult<()> {
-    unlock(dir, passphrase).map_err(|_| "wrong passphrase")?;
+    unlock(dir, passphrase).map_err(|_| "wrong password")?;
     let state = match fs::read(dir.join(STATE_FILE)) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -121,13 +123,13 @@ pub fn import_account(dir: &Path, from: &Path, passphrase: &str) -> AppResult<Un
     let bytes = fs::read(from)?;
     let Some(body) = bytes.strip_prefix(ACCOUNT_MAGIC) else {
         let identity = Identity::import_backup(passphrase, &bytes)
-            .map_err(|_| "wrong passphrase, or not a ZeroCukru account file")?;
+            .map_err(|_| "wrong password, or not a ZeroCukru account file")?;
         return create(dir, passphrase, identity);
     };
     let file: AccountFile =
         postcard::from_bytes(body).map_err(|_| "not a ZeroCukru account file")?;
     let plain =
-        crypto::open_with_passphrase(passphrase, &file.identity).map_err(|_| "wrong passphrase")?;
+        crypto::open_with_passphrase(passphrase, &file.identity).map_err(|_| "wrong password")?;
     let kf: KeyFile = postcard::from_bytes(&plain)?;
     fs::create_dir_all(dir)?;
     if let Some(state) = &file.state {
@@ -145,7 +147,7 @@ pub fn import_account(dir: &Path, from: &Path, passphrase: &str) -> AppResult<Un
 /// received files and settings. Checks the passphrase first. Account files
 /// saved elsewhere with "Move account to another PC" are left alone.
 pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
-    unlock(dir, passphrase).map_err(|_| "That passphrase isn't right.")?;
+    unlock(dir, passphrase).map_err(|_| "That password isn't right.")?;
     // The key file first: once it is gone nothing left can be opened, even
     // if a later step fails.
     for name in [
@@ -153,6 +155,7 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
         DEVICE_FILE,
         STATE_FILE,
         NAME_FILE,
+        HINT_FILE,
         "audio.prefs",
         crate::app::PORT_FILE,
     ] {
@@ -290,6 +293,25 @@ pub fn saved_name(dir: &Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
+/// The password hint, for the sign-in screen.
+pub fn saved_hint(dir: &Path) -> Option<String> {
+    let hint = std::fs::read_to_string(dir.join(HINT_FILE)).ok()?;
+    let hint = hint.trim();
+    (!hint.is_empty()).then(|| hint.to_string())
+}
+
+/// Keeps a password hint next to the account; an empty one removes it.
+pub fn save_hint(dir: &Path, hint: &str) -> std::io::Result<()> {
+    let hint = hint.trim();
+    if hint.is_empty() {
+        return match fs::remove_file(dir.join(HINT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    write_atomic(&dir.join(HINT_FILE), hint.as_bytes())
+}
+
 pub fn save_name(dir: &Path, name: &str) -> std::io::Result<()> {
     write_atomic(&dir.join(NAME_FILE), name.as_bytes())
 }
@@ -303,9 +325,117 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
+/// Writes the account state on its own thread. Waiting for the disk
+/// used to hold up everything else, voice packets included, on every chat
+/// message. Only the newest state is written; older ones queued behind it
+/// are skipped.
+pub struct Saver {
+    state: std::sync::Arc<(std::sync::Mutex<SaverState>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct SaverState {
+    next: Option<(PathBuf, Vec<u8>)>,
+    busy: bool,
+    stop: bool,
+    error: Option<String>,
+}
+
+impl Saver {
+    pub fn new() -> Self {
+        let state: std::sync::Arc<(std::sync::Mutex<SaverState>, std::sync::Condvar)> =
+            Default::default();
+        let s = state.clone();
+        let thread = std::thread::Builder::new()
+            .name("zc-save".into())
+            .spawn(move || {
+                let (lock, cv) = &*s;
+                loop {
+                    let mut st = lock.lock().unwrap();
+                    while st.next.is_none() && !st.stop {
+                        st = cv.wait(st).unwrap();
+                    }
+                    let Some((path, bytes)) = st.next.take() else {
+                        return;
+                    };
+                    st.busy = true;
+                    drop(st);
+                    let r = write_atomic(&path, &bytes);
+                    let mut st = lock.lock().unwrap();
+                    st.busy = false;
+                    if let Err(e) = r {
+                        eprintln!("saving the account failed: {e}");
+                        st.error = Some(e.to_string());
+                    }
+                    cv.notify_all();
+                }
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    /// Queues `bytes` to be written to `path`; returns at once. An earlier
+    /// write that failed is reported here.
+    pub fn put(&self, path: PathBuf, bytes: Vec<u8>) -> std::io::Result<()> {
+        if self.thread.is_none() {
+            return write_atomic(&path, &bytes);
+        }
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        st.next = Some((path, bytes));
+        cv.notify_all();
+        match st.error.take() {
+            Some(e) => Err(std::io::Error::other(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits until everything queued is on disk.
+    pub fn flush(&self) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while st.next.is_some() || st.busy {
+            st = cv.wait(st).unwrap();
+        }
+    }
+}
+
+impl Default for Saver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.flush();
+        self.state.0.lock().unwrap().stop = true;
+        self.state.1.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saver_writes_the_newest_state() {
+        let dir = std::env::temp_dir().join(format!("zc-saver-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state");
+        let saver = Saver::new();
+        for i in 0..50u8 {
+            saver.put(path.clone(), vec![i; 1000]).unwrap();
+        }
+        saver.flush();
+        assert_eq!(fs::read(&path).unwrap(), vec![49u8; 1000]);
+        drop(saver);
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn create_then_unlock() {

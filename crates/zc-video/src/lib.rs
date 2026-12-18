@@ -182,7 +182,28 @@ pub struct Share {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     preview: Arc<Preview>,
+    stats: Arc<ShareStats>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// How a share is doing, for the diagnostics panel. Counters only grow;
+/// times are recent averages in microseconds.
+#[derive(Default)]
+pub struct ShareStats {
+    /// Pictures the capture delivered.
+    pub captured: AtomicU64,
+    /// Pictures that were the same as the last one (nothing sent).
+    pub unchanged: AtomicU64,
+    /// Pictures replaced by a newer one before the encoder got to them.
+    pub dropped: AtomicU64,
+    /// Frames out of the encoder.
+    pub encoded: AtomicU64,
+    pub convert_us: AtomicU64,
+    pub encode_us: AtomicU64,
+    /// The height being sent now (lowered when this PC can't keep up).
+    pub height: AtomicU64,
+    pub on_gpu: AtomicBool,
+    pub encoder: Mutex<String>,
 }
 
 impl Share {
@@ -199,6 +220,7 @@ impl Share {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(true));
         let preview = Arc::new(Preview::default());
+        let stats = Arc::new(ShareStats::default());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = {
             let job = Job {
@@ -207,6 +229,7 @@ impl Share {
                 stop: stop.clone(),
                 keyframe: keyframe.clone(),
                 preview: preview.clone(),
+                stats: stats.clone(),
             };
             std::thread::Builder::new()
                 .name("zc-screen".into())
@@ -220,8 +243,18 @@ impl Share {
             stop,
             keyframe,
             preview,
+            stats,
             thread: Some(thread),
         })
+    }
+
+    pub fn stats(&self) -> Arc<ShareStats> {
+        self.stats.clone()
+    }
+
+    /// Set it to make the next frame a keyframe, from any thread.
+    pub fn keyframe_handle(&self) -> Arc<AtomicBool> {
+        self.keyframe.clone()
     }
 
     /// What the sharer sees of their own stream.
@@ -275,24 +308,74 @@ enum Grabber {
         frames: xcap::FrameReceiver,
     },
     #[cfg(windows)]
-    Window(wgc_window::WindowCapture, Pace),
+    Window(wgc_window::WindowCapture),
     #[cfg(not(windows))]
-    Window(xcap::Window, Pace),
+    Window(xcap::Window),
 }
 
-/// Paces polled capture: waits only for what is left of the frame interval
-/// after encoding, instead of a whole interval on top of it.
-struct Pace(Option<Instant>);
+/// The frame clock: a fixed grid of due times. A frame is taken up to a
+/// quarter of a frame early, and a late one doesn't move the grid, so the
+/// rate holds at the target. (Restarting the clock on every late frame,
+/// as the capture library does, turned 30 fps into about 25 on a 60 Hz
+/// screen.)
+struct Clock {
+    interval: Duration,
+    due: Instant,
+}
 
-impl Pace {
-    fn wait(&mut self, interval: Duration) {
-        let now = Instant::now();
-        let due = self.0.map_or(now, |last| last + interval);
-        if due > now {
-            std::thread::sleep(due - now);
+impl Clock {
+    fn new(fps: u32) -> Self {
+        Self {
+            interval: Duration::from_secs_f64(1.0 / fps.max(1) as f64),
+            due: Instant::now(),
         }
-        // Behind by more than a frame: start counting afresh.
-        self.0 = Some(if now > due + interval { now } else { due });
+    }
+
+    /// The earliest a frame for the current slot may be taken.
+    fn opens(&self) -> Instant {
+        self.due.checked_sub(self.interval / 4).unwrap_or(self.due)
+    }
+
+    /// How long to keep looking for a frame for this slot.
+    fn closes(&self) -> Instant {
+        self.due + self.interval / 2
+    }
+
+    /// Moves to the next slot. Far behind (a long stall): start again now,
+    /// without a burst of catch-up frames.
+    fn advance(&mut self) {
+        let now = Instant::now();
+        self.due = (self.due + self.interval).max(now - self.interval / 4);
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    /// Frames from a 60 Hz screen, each arriving up to 15 ms late, still
+    /// fill every slot of a 30 fps clock.
+    #[test]
+    fn late_frames_keep_the_rate() {
+        let mut c = Clock::new(30);
+        let start = c.due;
+        let mut taken = 0;
+        let mut t = start;
+        let mut jitter = 7u64;
+        for i in 0..600u32 {
+            jitter = (jitter * 31 + 11) % 16;
+            let arrival = start + Duration::from_micros(i as u64 * 16_667 + jitter * 1000);
+            if arrival < t {
+                continue;
+            }
+            t = arrival;
+            if t >= c.opens() {
+                taken += 1;
+                c.due = (c.due + c.interval).max(t - c.interval / 4);
+            }
+        }
+        // 600 frames at 60 Hz = 10 s: 30 fps is 300 frames.
+        assert!(taken >= 295, "{taken}");
     }
 }
 
@@ -302,7 +385,7 @@ impl Grabber {
             #[cfg(windows)]
             Source::Window(id) => {
                 return wgc_window::WindowCapture::new(id)
-                    .map(|w| Grabber::Window(w, Pace(None)))
+                    .map(Grabber::Window)
                     .map_err(cap);
             }
             #[cfg(not(windows))]
@@ -312,7 +395,7 @@ impl Grabber {
                     .into_iter()
                     .find(|w| w.id().ok() == Some(id))
                     .ok_or_else(|| cap("that window is gone"))?;
-                return Ok(Grabber::Window(w, Pace(None)));
+                return Ok(Grabber::Window(w));
             }
             Source::Screen(id) => {
                 let monitors = xcap::Monitor::all().map_err(cap)?;
@@ -335,8 +418,9 @@ impl Grabber {
         };
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let r = monitor.video_recorder_with_options(
+            // Well above the share's rate: [`Clock`] picks the frames.
             xcap::VideoRecorderOptions::default()
-                .fps(fps)
+                .fps((fps * 4).min(240))
                 .channel_capacity(1),
         );
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -349,39 +433,78 @@ impl Grabber {
         Ok(Grabber::Screen { recorder, frames })
     }
 
-    /// The next frame, waiting at most `wait`.
-    fn next(&mut self, wait: Duration) -> Grab {
+    /// The frame for the clock's current slot: the newest one once the
+    /// slot opens, or `Idle` if none came before it closes.
+    fn next(&mut self, clock: &Clock) -> Grab {
         match self {
-            Grabber::Screen { frames, .. } => match frames.recv_timeout(wait) {
-                Ok(f) => Grab::Frame(Raw {
-                    width: f.width,
-                    height: f.height,
-                    data: f.raw,
-                    bgra: false,
-                }),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Grab::Idle,
-                Err(_) => Grab::Ended("screen capture stopped".into()),
-            },
-            #[cfg(windows)]
-            Grabber::Window(w, pace) => {
-                pace.wait(wait);
-                if w.is_closed() {
-                    return Grab::Ended("the shared window was closed".into());
+            Grabber::Screen { frames, .. } => {
+                let mut newest = None;
+                loop {
+                    let now = Instant::now();
+                    if newest.is_some() && now >= clock.opens() {
+                        break;
+                    }
+                    let until = if newest.is_some() {
+                        clock.opens()
+                    } else {
+                        clock.closes()
+                    };
+                    if now >= until {
+                        break;
+                    }
+                    match frames.recv_timeout(until - now) {
+                        Ok(f) => newest = Some(f),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => return Grab::Ended("screen capture stopped".into()),
+                    }
                 }
-                match w.latest() {
-                    Ok(Some(f)) => Grab::Frame(Raw {
+                match newest {
+                    Some(f) => Grab::Frame(Raw {
                         width: f.width,
                         height: f.height,
-                        data: f.data,
-                        bgra: true,
+                        data: f.raw,
+                        bgra: false,
                     }),
-                    Ok(None) => Grab::Idle,
-                    Err(e) => Grab::Ended(format!("window capture failed: {e}")),
+                    None => Grab::Idle,
+                }
+            }
+            #[cfg(windows)]
+            Grabber::Window(w) => {
+                // Windows keep their newest frame for us: look once the slot
+                // opens, then every couple of ms until one comes.
+                let opens = clock.opens();
+                let now = Instant::now();
+                if opens > now {
+                    std::thread::sleep(opens - now);
+                }
+                loop {
+                    if w.is_closed() {
+                        return Grab::Ended("the shared window was closed".into());
+                    }
+                    match w.latest() {
+                        Ok(Some(f)) => {
+                            return Grab::Frame(Raw {
+                                width: f.width,
+                                height: f.height,
+                                data: f.data,
+                                bgra: true,
+                            });
+                        }
+                        Ok(None) if Instant::now() < clock.closes() => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Ok(None) => return Grab::Idle,
+                        Err(e) => return Grab::Ended(format!("window capture failed: {e}")),
+                    }
                 }
             }
             #[cfg(not(windows))]
-            Grabber::Window(w, pace) => {
-                pace.wait(wait);
+            Grabber::Window(w) => {
+                let opens = clock.opens();
+                let now = Instant::now();
+                if opens > now {
+                    std::thread::sleep(opens - now);
+                }
                 match w.capture_image() {
                     Ok(img) => Grab::Frame(Raw {
                         width: img.width(),
@@ -718,12 +841,77 @@ struct Job {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     preview: Arc<Preview>,
+    stats: Arc<ShareStats>,
 }
 
+/// Heights a share steps down through when this PC can't keep the frame
+/// rate up at full size, largest first.
+fn steps(max_height: u32) -> Vec<u32> {
+    let mut v: Vec<u32> = [max_height, 900, 720, 540]
+        .into_iter()
+        .filter(|h| *h <= max_height)
+        .collect();
+    v.dedup();
+    v
+}
+
+/// The fewest frames a second a share should send; below it the picture
+/// gets smaller instead.
+pub const MIN_FPS: f64 = 25.0;
+/// How long the frame rate must stay low before stepping down, and stay
+/// comfortable before stepping back up.
+const STEP_DOWN_AFTER: Duration = Duration::from_secs(2);
+const STEP_UP_AFTER: Duration = Duration::from_secs(15);
+
+/// A running average.
+fn ema(cell: &AtomicU64, us: u64) {
+    let old = cell.load(Ordering::Relaxed);
+    let new = if old == 0 { us } else { (old * 7 + us) / 8 };
+    cell.store(new, Ordering::Relaxed);
+}
+
+/// The newest picture waiting for the encoder. A newer one replaces it:
+/// sending what's on screen now beats sending everything late.
+#[derive(Default)]
+struct Mailbox {
+    slot: Mutex<(Option<Arc<Planes>>, bool)>,
+    cv: std::sync::Condvar,
+}
+
+impl Mailbox {
+    fn put(&self, p: Arc<Planes>) -> bool {
+        let mut s = self.slot.lock().unwrap();
+        let replaced = s.0.replace(p).is_some();
+        self.cv.notify_one();
+        replaced
+    }
+
+    fn close(&self) {
+        self.slot.lock().unwrap().1 = true;
+        self.cv.notify_one();
+    }
+
+    /// The next picture, or `None` once closed.
+    fn take(&self) -> Option<Arc<Planes>> {
+        let mut s = self.slot.lock().unwrap();
+        loop {
+            if let Some(p) = s.0.take() {
+                return Some(p);
+            }
+            if s.1 {
+                return None;
+            }
+            s = self.cv.wait(s).unwrap();
+        }
+    }
+}
+
+/// Capture and scaling run on this thread, encoding on another, so the
+/// two overlap: a frame costs the slower of the two, not their sum.
 fn capture_loop(
     job: Job,
     ready: std::sync::mpsc::Sender<Result<()>>,
-    mut on_frame: impl FnMut(EncodedFrame) -> FrameReply,
+    on_frame: impl FnMut(EncodedFrame) -> FrameReply + Send + 'static,
     on_end: impl FnOnce(String),
 ) {
     let Job {
@@ -732,11 +920,10 @@ fn capture_loop(
         stop,
         keyframe,
         preview,
+        stats,
     } = job;
-    let mut rate = 1000;
-    let mut applied_rate = 1000;
     let opened = Grabber::open(source, q.fps).and_then(|g| new_encoder(q).map(|e| (g, e)));
-    let (mut grabber, mut encoder) = match opened {
+    let (mut grabber, encoder) = match opened {
         Ok(v) => v,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -744,26 +931,32 @@ fn capture_loop(
         }
     };
     let _ = ready.send(Ok(()));
-    let interval = Duration::from_secs_f64(1.0 / q.fps.max(1) as f64);
-    let mut size = (0, 0);
-    let mut sliced = false;
-    // The graphics card's encoder when there is one; openh264 otherwise,
-    // or for the rest of the share if the card's encoder fails.
-    #[cfg(windows)]
-    let mut gpu: Option<hw::HwEncoder> = None;
-    #[cfg(windows)]
-    let mut gpu_ok = std::env::var("ZC_SOFTWARE_VIDEO").as_deref() != Ok("1");
+    let mailbox = Arc::new(Mailbox::default());
+    let encoding = {
+        let (mailbox, keyframe, stats) = (mailbox.clone(), keyframe.clone(), stats.clone());
+        std::thread::Builder::new()
+            .name("zc-screen-encode".into())
+            .spawn(move || encode_loop(q, encoder, &mailbox, &keyframe, &stats, on_frame))
+    };
+    let mut clock = Clock::new(q.fps);
+    let heights = steps(q.max_height);
+    let mut step = 0usize;
+    let mut low_since: Option<Instant> = None;
+    let mut fine_since = Instant::now();
     // The last captured picture: re-encoded as a keyframe when a viewer
     // joins while nothing on screen is changing.
-    let mut last: Option<Planes> = None;
+    let mut last: Option<Arc<Planes>> = None;
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     let mut ended = None;
     while !stop.load(Ordering::Relaxed) {
-        match grabber.next(interval) {
+        let grabbed = grabber.next(&clock);
+        clock.advance();
+        match grabbed {
             Grab::Frame(raw) => {
                 if raw.data.is_empty() || raw.width < 16 || raw.height < 16 {
                     continue;
                 }
+                stats.captured.fetch_add(1, Ordering::Relaxed);
                 if preview.wanted() && last_preview.elapsed() >= PREVIEW_INTERVAL {
                     last_preview = Instant::now();
                     let (pw, ph) = target_size(raw.width, raw.height, PREVIEW_HEIGHT);
@@ -773,21 +966,31 @@ fn capture_loop(
                         rgba: scale_to_rgba(&raw.data, raw.width, raw.height, pw, ph, raw.bgra),
                     });
                 }
-                let (w, h) = target_size(raw.width, raw.height, q.max_height);
+                let (w, h) = target_size(raw.width, raw.height, heights[step]);
+                let t = Instant::now();
                 let planes = to_planes(&raw.data, raw.width, raw.height, w, h, raw.bgra);
+                ema(&stats.convert_us, t.elapsed().as_micros() as u64);
+                stats.height.store(h as u64, Ordering::Relaxed);
                 let same = last
                     .as_ref()
                     .is_some_and(|l| (l.width, l.height, l.print) == (w, h, planes.print));
-                last = Some(planes);
+                let planes = Arc::new(planes);
+                last = Some(planes.clone());
                 // Nothing changed (a redraw of the same picture): send
                 // nothing, unless someone needs a keyframe.
                 if same && !keyframe.load(Ordering::Relaxed) {
+                    stats.unchanged.fetch_add(1, Ordering::Relaxed);
                     continue;
+                }
+                if mailbox.put(planes) {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Grab::Idle => {
-                if last.is_none() || !keyframe.load(Ordering::Relaxed) {
-                    continue;
+                if let Some(l) = &last
+                    && keyframe.load(Ordering::Relaxed)
+                {
+                    mailbox.put(l.clone());
                 }
             }
             Grab::Ended(why) => {
@@ -795,23 +998,95 @@ fn capture_loop(
                 break;
             }
         }
-        let Some(planes) = &last else { continue };
+        // Keep at least MIN_FPS: if either stage is too slow for it, send
+        // a smaller picture; go back up once there is plenty of room.
+        let busy = stats
+            .convert_us
+            .load(Ordering::Relaxed)
+            .max(stats.encode_us.load(Ordering::Relaxed)) as f64;
+        let can = if busy > 0.0 { 1e6 / busy } else { f64::MAX };
+        let want = (q.fps as f64).clamp(MIN_FPS + 2.0, 30.0);
+        if can < want {
+            fine_since = Instant::now();
+            let since = *low_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= STEP_DOWN_AFTER && step + 1 < heights.len() {
+                step += 1;
+                low_since = None;
+                tracing::info!(
+                    "screen share: this PC can't keep up, sending {}p",
+                    heights[step]
+                );
+            }
+        } else {
+            low_since = None;
+            // Room for the next size up too (it costs about (up/now)^2).
+            let up = heights.get(step.wrapping_sub(1)).copied();
+            if let Some(up) = up {
+                let grow = (up as f64 / heights[step] as f64).powi(2);
+                if can >= want * grow * 1.2 && fine_since.elapsed() >= STEP_UP_AFTER {
+                    step -= 1;
+                    fine_since = Instant::now();
+                }
+            }
+        }
+    }
+    mailbox.close();
+    if let Ok(t) = encoding {
+        let _ = t.join();
+    }
+    drop(grabber);
+    if let Some(why) = ended
+        && !stop.load(Ordering::Relaxed)
+    {
+        on_end(why);
+    }
+}
+
+fn encode_loop(
+    q: Quality,
+    mut encoder: Encoder,
+    mailbox: &Mailbox,
+    keyframe: &AtomicBool,
+    stats: &ShareStats,
+    mut on_frame: impl FnMut(EncodedFrame) -> FrameReply,
+) {
+    let mut rate = 1000;
+    let mut applied_rate = 1000;
+    let mut size = (0, 0);
+    let mut sliced = false;
+    // The graphics card's encoder when there is one; openh264 otherwise,
+    // or for the rest of the share if the card's encoder fails.
+    #[cfg(windows)]
+    let mut gpu: Option<hw::HwEncoder> = None;
+    #[cfg(windows)]
+    let mut gpu_ok = std::env::var("ZC_SOFTWARE_VIDEO").as_deref() != Ok("1");
+    *stats.encoder.lock().unwrap() = "CPU (openh264)".into();
+    while let Some(planes) = mailbox.take() {
         let (w, h) = (planes.width, planes.height);
         let bps = (q.bitrate as u64 * rate as u64 / 1000) as u32;
         if (w, h) != size {
             size = (w, h);
             keyframe.store(true, Ordering::Relaxed);
             sliced = false;
+            // A new encoder starts at the current rate.
+            encoder = match new_encoder(q) {
+                Ok(e) => e,
+                Err(_) => encoder,
+            };
+            applied_rate = 0;
             #[cfg(windows)]
             if gpu_ok {
                 gpu = None;
                 match hw::HwEncoder::new(w, h, q.fps, bps) {
                     Ok(e) => {
                         tracing::info!("encoding on {}", e.name());
+                        *stats.encoder.lock().unwrap() = e.name().to_string();
+                        stats.on_gpu.store(true, Ordering::Relaxed);
                         gpu = Some(e);
                     }
                     Err(e) => {
                         tracing::info!("no graphics card encoder, using the CPU: {e}");
+                        stats.on_gpu.store(false, Ordering::Relaxed);
                         gpu_ok = false;
                     }
                 }
@@ -826,6 +1101,7 @@ fn capture_loop(
             set_encoder_bitrate(&mut encoder, bps);
         }
         let forced = keyframe.swap(false, Ordering::Relaxed);
+        let started = Instant::now();
         // (data, keyframe) for each finished frame.
         let mut done: Vec<(Vec<u8>, bool)> = vec![];
         let mut on_gpu = false;
@@ -838,6 +1114,8 @@ fn capture_loop(
                     tracing::warn!("graphics card encoder failed, using the CPU: {e}");
                     gpu = None;
                     gpu_ok = false;
+                    stats.on_gpu.store(false, Ordering::Relaxed);
+                    *stats.encoder.lock().unwrap() = format!("CPU (openh264; card failed: {e})");
                     keyframe.store(true, Ordering::Relaxed);
                     applied_rate = 0;
                     continue;
@@ -868,6 +1146,7 @@ fn capture_loop(
                 done.push((data, matches!(kind, FrameType::IDR | FrameType::I)));
             }
         }
+        ema(&stats.encode_us, started.elapsed().as_micros() as u64);
         if done.is_empty() {
             // Dropped by rate control or still in the encoder; a keyframe
             // someone needs is still owed.
@@ -875,6 +1154,7 @@ fn capture_loop(
             continue;
         }
         for (data, key) in done {
+            stats.encoded.fetch_add(1, Ordering::Relaxed);
             let reply = on_frame(EncodedFrame {
                 data,
                 keyframe: key,
@@ -886,12 +1166,6 @@ fn capture_loop(
                 keyframe.store(true, Ordering::Relaxed);
             }
         }
-    }
-    drop(grabber);
-    if let Some(why) = ended
-        && !stop.load(Ordering::Relaxed)
-    {
-        on_end(why);
     }
 }
 
@@ -1077,6 +1351,118 @@ mod tests {
         assert_eq!(img.rgba.len(), w * h * 4);
     }
 
+    /// Which graphics card encoder a share picks, and how long it takes per
+    /// 1080p frame including the wait for its output. Run with
+    /// `cargo test --release -p zc-video gpu_timings -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn gpu_timings() {
+        let (w, h) = (1920u32, 1080u32);
+        for (q, label) in [
+            (Quality::FULL_HD_30, "1080p30"),
+            (Quality::FULL_HD_60, "1080p60"),
+        ] {
+            let mut enc = hw::HwEncoder::new(w, h, q.fps, q.bitrate).unwrap();
+            let mut times = vec![];
+            let mut out = 0usize;
+            let mut dec = VideoDecoder::new().unwrap();
+            let mut dtimes = vec![];
+            for f in 0..180u32 {
+                let raw: Vec<u8> = (0..h)
+                    .flat_map(|y| {
+                        (0..w).flat_map(move |x| {
+                            let v = if (x / 64 + y / 64 + f) % 7 == 0 {
+                                230
+                            } else {
+                                ((x ^ y) & 0x3f) as u8 + 20
+                            };
+                            [v, v / 2, 255 - v, 255]
+                        })
+                    })
+                    .collect();
+                let planes = to_planes(&raw, w, h, w, h, true);
+                let t = Instant::now();
+                let frames = enc.encode(&planes.yuv, f == 0).unwrap();
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+                out += frames.len();
+                for fr in frames {
+                    let t = Instant::now();
+                    let _ = dec.decode(&fr.data);
+                    dtimes.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            dtimes.sort_by(f64::total_cmp);
+            let d = dtimes.len();
+            println!(
+                "{label} viewer decode + RGBA: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms",
+                dtimes[d / 2],
+                dtimes[d * 95 / 100],
+                dtimes[d - 1]
+            );
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{label} on {}: p50 {:.1} ms, p95 {:.1} ms, max {:.1} ms, {out} of 180 frames out",
+                enc.name(),
+                times[90],
+                times[171],
+                times[179]
+            );
+        }
+    }
+
+    /// Shares the main screen for a few seconds at each quality and prints
+    /// what the pipeline managed. Needs something moving on screen. Run with
+    /// `cargo test --release -p zc-video screen_share_rate -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn screen_share_rate() {
+        // ZC_FPS_WINDOW names a window to share instead of the screen.
+        let source = std::env::var("ZC_FPS_WINDOW")
+            .ok()
+            .and_then(|t| sources().into_iter().find(|s| s.title == t))
+            .map_or(Source::MainScreen, |s| s.source);
+        for q in [Quality::FULL_HD_30, Quality::FULL_HD_60] {
+            let sent = Arc::new(AtomicU64::new(0));
+            let s2 = sent.clone();
+            let share = Share::start(
+                source,
+                q,
+                move |_| {
+                    s2.fetch_add(1, Ordering::Relaxed);
+                    FrameReply {
+                        keyframe: false,
+                        rate: 1000,
+                    }
+                },
+                |why| panic!("capture ended: {why}"),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_secs(2));
+            let st = share.stats();
+            let (c0, e0, s0) = (
+                st.captured.load(Ordering::Relaxed),
+                st.encoded.load(Ordering::Relaxed),
+                sent.load(Ordering::Relaxed),
+            );
+            std::thread::sleep(Duration::from_secs(6));
+            let per = |a: u64, b: u64| (a - b) as f64 / 6.0;
+            println!(
+                "{}: captured {:.1}/s, encoded {:.1}/s, sent {:.1}/s, {}p, scale {:.1} ms, encode {:.1} ms on {}, unchanged {}, too late {}",
+                q.label(),
+                per(st.captured.load(Ordering::Relaxed), c0),
+                per(st.encoded.load(Ordering::Relaxed), e0),
+                per(sent.load(Ordering::Relaxed), s0),
+                st.height.load(Ordering::Relaxed),
+                st.convert_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                st.encode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                st.encoder.lock().unwrap(),
+                st.unchanged.load(Ordering::Relaxed),
+                st.dropped.load(Ordering::Relaxed),
+            );
+        }
+    }
+
     /// Times each stage of sharing at 1080p60 on this PC. Run with
     /// `cargo test --release -p zc-video stage_timings -- --ignored --nocapture`.
     #[test]
@@ -1140,11 +1526,14 @@ mod tests {
         }
         // The real screen: how many frames capture hands over in 3 s.
         let mut g = Grabber::open(Source::MainScreen, 60).unwrap();
+        let mut clock = Clock::new(60);
         let t = Instant::now();
         let mut frames = 0;
         let mut size = (0, 0);
         while t.elapsed() < Duration::from_secs(3) {
-            if let Grab::Frame(r) = g.next(Duration::from_millis(16)) {
+            let grabbed = g.next(&clock);
+            clock.advance();
+            if let Grab::Frame(r) = grabbed {
                 frames += 1;
                 size = (r.width, r.height);
             }
@@ -1223,10 +1612,13 @@ mod tests {
         drop(share);
         // Capture alone, no encoding: what the window itself delivers.
         let mut g = Grabber::open(window.source, 60).unwrap();
+        let mut clock = Clock::new(60);
         let t = Instant::now();
         let (mut got, mut work) = (0, Duration::ZERO);
         while t.elapsed() < Duration::from_secs(3) {
-            if let Grab::Frame(raw) = g.next(Duration::from_millis(16)) {
+            let grabbed = g.next(&clock);
+            clock.advance();
+            if let Grab::Frame(raw) = grabbed {
                 got += 1;
                 let w0 = Instant::now();
                 let (w, h) = target_size(raw.width, raw.height, 1080);

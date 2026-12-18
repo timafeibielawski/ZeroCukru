@@ -1,7 +1,7 @@
 //! Microphone and speakers through `cpal`, plus the encoder thread.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -222,11 +222,34 @@ pub struct AudioSettings {
     /// Noise suppression on (the default) or off.
     pub raw_mic: AtomicBool,
     mic_level: AtomicU32,
+    /// Speaker callbacks that ran out of sound.
+    pub underruns: AtomicU64,
+    /// Microphone blocks dropped because the encoder fell behind.
+    pub overruns: AtomicU64,
+    /// Slowest 20 ms of microphone processing lately, in microseconds.
+    pub encode_us: AtomicU64,
 }
 
 impl AudioSettings {
     pub fn mic_level(&self) -> f32 {
         f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+    }
+}
+
+/// Microphone blocks queued for the encoder before new ones are dropped
+/// (about a second at 10 ms each): a stalled encoder can't pile up delay.
+const PCM_QUEUE: usize = 100;
+
+/// Runs the calling thread ahead of ordinary work, so screen sharing or
+/// a busy PC can't make the microphone late.
+pub(crate) fn raise_priority() {
+    #[cfg(windows)]
+    // SAFETY: changes only the calling thread's own scheduling priority.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 }
 
@@ -366,24 +389,25 @@ fn open_streams(
         .or_else(|| host.default_output_device())
         .ok_or_else(|| dev("no speakers or headphones found"))?;
     let in_stream = match on_packet {
-        Some(on_packet) => Some(open_input(&host, choice, settings, on_packet)?),
+        Some(on_packet) => Some(open_input(&host, choice, settings.clone(), on_packet)?),
         None => None,
     };
     let out_cfg = output.default_output_config().map_err(dev)?;
     let out_ch = out_cfg.channels() as usize;
     let out_rate = out_cfg.sample_rate();
+    let st = settings.clone();
     let out_stream = match out_cfg.sample_format() {
         SampleFormat::F32 => {
-            build_output::<f32>(&output, out_cfg.config(), out_ch, out_rate, mixer)
+            build_output::<f32>(&output, out_cfg.config(), out_ch, out_rate, mixer, st)
         }
         SampleFormat::I16 => {
-            build_output::<i16>(&output, out_cfg.config(), out_ch, out_rate, mixer)
+            build_output::<i16>(&output, out_cfg.config(), out_ch, out_rate, mixer, st)
         }
         SampleFormat::U16 => {
-            build_output::<u16>(&output, out_cfg.config(), out_ch, out_rate, mixer)
+            build_output::<u16>(&output, out_cfg.config(), out_ch, out_rate, mixer, st)
         }
         SampleFormat::I32 => {
-            build_output::<i32>(&output, out_cfg.config(), out_ch, out_rate, mixer)
+            build_output::<i32>(&output, out_cfg.config(), out_ch, out_rate, mixer, st)
         }
         f => Err(dev(format!("unsupported speaker format {f:?}"))),
     }?;
@@ -406,12 +430,13 @@ fn open_input(
     let in_cfg = input.default_input_config().map_err(dev)?;
     let in_rate = in_cfg.sample_rate();
     let in_ch = in_cfg.channels() as usize;
-    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE);
+    let s = settings.clone();
     let in_stream = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), in_ch, pcm_tx),
+        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), in_ch, pcm_tx, s),
+        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), in_ch, pcm_tx, s),
+        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), in_ch, pcm_tx, s),
+        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), in_ch, pcm_tx, s),
         f => Err(dev(format!("unsupported microphone format {f:?}"))),
     }?;
     std::thread::Builder::new()
@@ -426,7 +451,8 @@ fn build_input<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    tx: Sender<Vec<f32>>,
+    tx: SyncSender<Vec<f32>>,
+    settings: Arc<AudioSettings>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
@@ -440,7 +466,10 @@ where
                     .chunks(channels)
                     .map(|f| f.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32)
                     .collect();
-                let _ = tx.send(mono);
+                // Never block the device's thread; count what is lost.
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(mono) {
+                    settings.overruns.fetch_add(1, Ordering::Relaxed);
+                }
             },
             |e| tracing::warn!("microphone: {e}"),
             None,
@@ -454,6 +483,7 @@ fn build_output<T>(
     channels: usize,
     rate: u32,
     mixer: Arc<Mutex<Mixer>>,
+    settings: Arc<AudioSettings>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -471,6 +501,9 @@ where
                         break;
                     }
                     buf.extend(resampler.process(&mixed));
+                }
+                if buf.len() < frames * 2 {
+                    settings.underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 for f in out.chunks_mut(channels) {
                     let l = buf.pop_front().unwrap_or(0.0);
@@ -509,9 +542,13 @@ fn encoder_loop(
     let half = nnnoiseless::FRAME_SIZE;
     let mut scratch_in = vec![0f32; half];
     let mut scratch_out = vec![0f32; half];
+    raise_priority();
+    let mut worst = 0u64;
+    let mut worst_since = std::time::Instant::now();
     while let Ok(chunk) = rx.recv() {
         pending.extend(resampler.process(&chunk));
         while pending.len() >= FRAME {
+            let started = std::time::Instant::now();
             let mut frame: Vec<f32> = pending.drain(..FRAME).collect();
             seq = seq.wrapping_add(1);
             let mut voice = 1.0f32;
@@ -544,6 +581,12 @@ fn encoder_loop(
             match encoder.encode(&out) {
                 Ok(p) if audible && p.len() > 2 => on_packet(seq, p),
                 _ => {}
+            }
+            worst = worst.max(started.elapsed().as_micros() as u64);
+            if worst_since.elapsed().as_secs() >= 2 {
+                settings.encode_us.store(worst, Ordering::Relaxed);
+                worst = 0;
+                worst_since = std::time::Instant::now();
             }
         }
     }
