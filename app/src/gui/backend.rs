@@ -51,6 +51,8 @@ pub enum ToUi {
     SignedOut,
     /// The account is gone from this PC; back to "create your account".
     Deleted,
+    /// Delete stopped partway; the text says what is left.
+    DeleteFailed(String),
     Snapshot(Box<Snapshot>),
     Notice(String),
     Error(String),
@@ -128,6 +130,8 @@ enum End {
     Quit,
     SignedOut,
     Deleted,
+    /// Delete was asked for but files are left; the text says which.
+    DeleteFailed(String),
 }
 
 type Opened = (App, Streams, Option<String>);
@@ -154,6 +158,7 @@ async fn run(
             End::Quit => return,
             End::SignedOut => ui.send(ToUi::SignedOut),
             End::Deleted => ui.send(ToUi::Deleted),
+            End::DeleteFailed(e) => ui.send(ToUi::DeleteFailed(e)),
         }
     }
 }
@@ -318,12 +323,11 @@ async fn run_session(
                         store::delete_account(&dir, &passphrase).map_err(|e| e.to_string())
                     })
                     .await;
-                    match done {
-                        Ok(Ok(())) => return End::Deleted,
-                        Ok(Err(e)) => ui.send(ToUi::Error(format!("Couldn't remove everything: {e}"))),
-                        Err(e) => ui.send(ToUi::Error(e.to_string())),
-                    }
-                    return End::Deleted;
+                    return match done {
+                        Ok(Ok(())) => End::Deleted,
+                        Ok(Err(e)) => End::DeleteFailed(e),
+                        Err(e) => End::DeleteFailed(e.to_string()),
+                    };
                 }
                 Some(ToBackend::SignIn { .. } | ToBackend::Create { .. } | ToBackend::Import { .. }) => {}
             },

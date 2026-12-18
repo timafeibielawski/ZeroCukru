@@ -9,5 +9,5 @@ blake3 = "1.8.9"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
-zc-core = { version = "1.0.1", path = "../zc-core" }
-zc-files = { version = "1.0.1", path = "../zc-files" }
+zc-core = { version = "1.0.2", path = "../zc-core" }
+zc-files = { version = "1.0.2", path = "../zc-files" }

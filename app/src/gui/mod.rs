@@ -362,6 +362,18 @@ impl Gui {
                     self.note("Your account was removed from this PC.".into(), false);
                     self.error = Some("Your account was removed from this PC.".into());
                 }
+                ToUi::DeleteFailed(e) => {
+                    self.reset_to_sign_in();
+                    // Whatever is left decides where you can go from here.
+                    self.profile_exists = zerocukru::store::exists(&self.data_dir);
+                    if !self.profile_exists {
+                        self.login = Login::Create;
+                    }
+                    self.error = Some(format!(
+                        "Your account wasn't fully removed ({e}). Close other ZeroCukru \
+                         windows, sign in and delete it again."
+                    ));
+                }
                 ToUi::SignedOut => {
                     self.reset_to_sign_in();
                 }

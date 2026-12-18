@@ -157,15 +157,31 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
         crate::app::PORT_FILE,
     ] {
         for path in [dir.join(name), dir.join(name).with_extension("tmp")] {
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+            retrying(|| fs::remove_file(&path))
+                .map_err(|e| format!("couldn't remove {}: {e}", path.display()))?;
         }
     }
-    match fs::remove_dir_all(dir.join("vault")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    let vault = dir.join("vault");
+    retrying(|| fs::remove_dir_all(&vault))
+        .map_err(|e| format!("couldn't remove {}: {e}", vault.display()))?;
+    Ok(())
+}
+
+/// Runs a removal, treating "already gone" as done. Windows often holds a
+/// file for a moment after it was read (antivirus, the search indexer), so
+/// a refusal is retried for a few seconds before giving up.
+fn retrying(mut remove: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match remove() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if tries >= 30 => return Err(e),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
 }
 
@@ -372,6 +388,33 @@ mod tests {
         assert_eq!(account_files_in(dir.path()).len(), 1);
         std::fs::write(dir.path().join("fake.zca"), b"not an account").unwrap();
         assert_eq!(account_files_in(dir.path()).len(), 1, "only real ones");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_waits_out_a_briefly_held_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("profile");
+        create(&p, "pw", Identity::generate().unwrap()).unwrap();
+        // Something (like an antivirus scan) holds the key file without
+        // letting it be deleted (share mode: read only), then lets go.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(p.join(KEY_FILE))
+            .unwrap();
+        assert!(
+            std::fs::remove_file(p.join(KEY_FILE)).is_err(),
+            "really held"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        delete_account(&p, "pw").unwrap();
+        release.join().unwrap();
+        assert!(!exists(&p));
     }
 
     #[cfg(windows)]
