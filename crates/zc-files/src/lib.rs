@@ -109,6 +109,14 @@ impl Vault {
         self.dir.join(id.file_name()).exists()
     }
 
+    /// Deletes a stored file; one that isn't there is fine.
+    pub fn remove(&self, id: FileId) -> Result<()> {
+        match fs::remove_file(self.dir.join(id.file_name())) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Writes the file into `dest_dir` under a safe, non-clashing name.
     pub fn export(&self, id: FileId, dest_dir: &Path) -> Result<Exported> {
         let (name, data) = self.get(id)?;

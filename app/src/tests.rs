@@ -164,6 +164,76 @@ async fn both_restart_and_still_meet() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn channels_admins_and_deleting_a_group() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+
+    // The admin's channel passes at once, for everyone.
+    let out = alice.cmd("/channel new Board Games").await;
+    assert!(
+        out.iter().any(|l| l.contains("#board-games created")),
+        "{out:?}"
+    );
+    bob.expect("#board-games created").await;
+    let names = |s: &crate::app::Snapshot| {
+        s.channels
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>()
+    };
+    bob.until("bob sees both channels", |s| {
+        names(s) == ["general", "board-games"]
+    })
+    .await;
+
+    // Messages stay in their channel.
+    bob.cmd("/channel 2").await;
+    bob.cmd("gg").await;
+    alice.expect("gg").await;
+    alice
+        .until("gg is not in #general", |s| {
+            !s.messages.iter().any(|m| m.text == "gg")
+        })
+        .await;
+    alice.cmd("/channel 2").await;
+    alice
+        .until("gg is in #board-games", |s| {
+            s.messages.iter().any(|m| m.text == "gg")
+        })
+        .await;
+
+    // A plain member's rename needs a vote; the admin's yes carries it.
+    let out = bob.cmd("/channel rename arcade").await;
+    assert!(out[0].contains("needs the group's vote"), "{out:?}");
+    alice.expect("proposes to rename").await;
+    alice.cmd("/vote 1 yes").await;
+    bob.expect("#board-games is now #arcade").await;
+
+    // Channels and admins survive a restart.
+    alice.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut alice = reopen(alice).await;
+    alice
+        .until("channels kept", |s| {
+            names(s) == ["general", "arcade"] && s.admin
+        })
+        .await;
+
+    // Alice makes Bob an admin; now he can delete the group alone.
+    let bob_id = bob.app.lock().await.peer_id().short();
+    alice.cmd(&format!("/admin {bob_id} on")).await;
+    bob.expect("is now an admin").await;
+    let out = bob.cmd("/deletegroup").await;
+    assert!(out.iter().any(|l| l.contains("deleted by vote")), "{out:?}");
+    alice.expect("deleted by vote").await;
+    alice.until("group gone", |s| s.groups.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invite_vote_chat_and_catch_up() {
     let mut alice = peer().await;
     let mut bob = peer().await;
@@ -188,12 +258,13 @@ async fn invite_vote_chat_and_catch_up() {
             .contains("already used")
     );
 
-    // With two members, an invite needs both votes.
-    let out = alice.cmd("/invite").await;
+    // With two members, a plain member's invite needs the other's vote
+    // (Alice made the group, so she is its admin).
+    let out = bob.cmd("/invite").await;
     assert!(out[0].contains("needs a majority vote"), "{out:?}");
-    bob.expect("proposes to invite").await;
-    bob.cmd("/vote 1 yes").await;
-    let approved = alice.expect("Invite approved").await;
+    alice.expect("proposes to invite").await;
+    alice.cmd("/vote 1 yes").await;
+    let approved = bob.expect("Invite approved").await;
     let t2 = approved
         .lines()
         .find(|l| l.starts_with("zc1"))

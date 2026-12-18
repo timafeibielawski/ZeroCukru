@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use zc_chat::{ChannelLog, Content, DEFAULT_RETENTION_SECS, GroupPayload, Message};
+use zc_chat::{ChannelId, ChannelLog, Content, GroupPayload, Message};
 use zc_core::crypto::SymmetricKey;
 use zc_core::governance::{self, Action, Outcome, Proposal, Vote};
 use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
@@ -20,6 +20,7 @@ use zc_net::{Config, Event, Node};
 use zc_video::{Quality, Source};
 
 use crate::AppResult;
+use crate::archive::{self, ARCHIVE_AFTER_SECS};
 use crate::media::{Internal, Media, MediaShared};
 use crate::store::{self, Unlocked};
 
@@ -33,6 +34,11 @@ const MAX_PENDING: usize = 256;
 const MAX_RETRIES: u8 = 5;
 const MAX_NAME: usize = 32;
 const MAX_RADIO_QUEUE: usize = 50;
+/// Shared files expire after this: their copies are deleted and they can no
+/// longer be downloaded, so old chats don't keep the vault growing.
+pub const FILE_TTL_SECS: u64 = 30 * 24 * 3600;
+/// Marks the state format with channels and admins.
+const FORMAT: [u8; 4] = *b"ZC04";
 
 /// Messages between peers on the main protocol.
 #[derive(Serialize, Deserialize)]
@@ -61,6 +67,8 @@ enum JoinResponse {
         name: String,
         joined: BTreeMap<PeerId, u64>,
         addrs: BTreeMap<PeerId, Vec<u8>>,
+        channels: BTreeMap<ChannelId, String>,
+        admins: BTreeSet<PeerId>,
     },
     Refused(String),
 }
@@ -82,17 +90,70 @@ struct GroupState {
     /// Commits keyed by the epoch they apply to, for members who were offline.
     commits: Vec<(u64, Vec<u8>)>,
     messages: Vec<Message>,
+    /// Text channels by id; the group's own id is the first ("general").
+    channels: BTreeMap<ChannelId, String>,
+    /// Members whose vote weighs [`governance::ADMIN_WEIGHT`].
+    admins: BTreeSet<PeerId>,
+}
+
+/// Group state before channels and admins (1.0.3 and older).
+#[derive(Serialize, Deserialize, Default)]
+struct GroupStateV2 {
+    name: String,
+    joined: BTreeMap<PeerId, u64>,
+    last_seen: BTreeMap<PeerId, u64>,
+    addrs: BTreeMap<PeerId, Vec<u8>>,
+    proposals: Vec<Proposal>,
+    votes: Vec<Vote>,
+    decided: BTreeSet<[u8; 16]>,
+    approved_tokens: BTreeSet<[u8; 16]>,
+    used_tokens: BTreeSet<[u8; 16]>,
+    my_invites: BTreeSet<[u8; 16]>,
+    commits: Vec<(u64, Vec<u8>)>,
+    messages: Vec<Message>,
+}
+
+impl From<GroupStateV2> for GroupState {
+    fn from(o: GroupStateV2) -> Self {
+        GroupState {
+            name: o.name,
+            joined: o.joined,
+            last_seen: o.last_seen,
+            addrs: o.addrs,
+            proposals: o.proposals,
+            votes: o.votes,
+            decided: o.decided,
+            approved_tokens: o.approved_tokens,
+            used_tokens: o.used_tokens,
+            my_invites: o.my_invites,
+            commits: o.commits,
+            messages: o.messages,
+            channels: BTreeMap::new(),
+            admins: BTreeSet::new(),
+        }
+    }
 }
 
 /// The first state format, still read so older profiles open.
 #[derive(Serialize, Deserialize)]
 struct SavedV1 {
     mls: Vec<u8>,
-    groups: BTreeMap<GroupId, GroupState>,
+    groups: BTreeMap<GroupId, GroupStateV2>,
+}
+
+/// 1.0.0 to 1.0.3.
+#[derive(Serialize, Deserialize)]
+struct SavedV2 {
+    mls: Vec<u8>,
+    groups: BTreeMap<GroupId, GroupStateV2>,
+    names: BTreeMap<PeerId, String>,
+    my_name: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
+    /// [`FORMAT`]: tells this format from the older ones.
+    format: [u8; 4],
     mls: Vec<u8>,
     groups: BTreeMap<GroupId, GroupState>,
     /// Display names members chose for themselves.
@@ -170,6 +231,8 @@ pub enum FileState {
     Ready,
     Saved(String),
     Failed(String),
+    /// Older than [`FILE_TTL_SECS`]: gone.
+    Expired,
 }
 
 /// What [`App::open`] hands back besides the app.
@@ -187,8 +250,12 @@ pub struct App {
     node: Node,
     vault: Arc<Vault>,
     groups: BTreeMap<GroupId, GroupState>,
-    logs: HashMap<GroupId, ChannelLog>,
+    logs: HashMap<(GroupId, ChannelId), ChannelLog>,
     current: Option<GroupId>,
+    /// The channel open in each group (not saved; "general" by default).
+    channel: HashMap<GroupId, ChannelId>,
+    /// Show the archived (older than three months) messages too.
+    show_archive: bool,
     /// Messages that arrived before the commit they depend on.
     pending: Vec<(PeerId, Vec<u8>, u8)>,
     names: BTreeMap<PeerId, String>,
@@ -232,6 +299,20 @@ pub struct Snapshot {
     /// Whose screen we watch: name and full id.
     pub watching: Option<(String, String)>,
     pub radio: Option<RadioView>,
+    /// The current group's text channels, in order.
+    pub channels: Vec<ChannelView>,
+    /// We are an admin of the current group.
+    pub admin: bool,
+    /// Archived messages are shown (older than three months).
+    pub showing_archive: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelView {
+    pub name: String,
+    /// 1-based, as `/channel <n>` takes it.
+    pub number: usize,
+    pub current: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +327,7 @@ pub struct MemberView {
     pub sharing: Option<String>,
     /// Their share is only for people in the call.
     pub sharing_private: bool,
+    pub admin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +358,8 @@ pub struct MessageView {
     pub mine: bool,
     pub text: String,
     pub file: Option<FileView>,
+    /// From the archive (older than three months).
+    pub archived: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -317,9 +401,25 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// M1 has one channel per group, sharing the group's id.
-fn channel_of(g: GroupId) -> [u8; 16] {
+/// Every group's first channel shares the group's id.
+fn general(g: GroupId) -> ChannelId {
     g.0
+}
+
+/// Channel names as Discord writes them: lowercase, dashes for spaces.
+fn channel_name(name: &str) -> AppResult<String> {
+    let n: String = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_whitespace() { '-' } else { c })
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(MAX_NAME)
+        .collect();
+    if n.trim_matches('-').is_empty() {
+        return Err("a channel needs a name with letters or numbers".into());
+    }
+    Ok(n)
 }
 
 fn short(p: &PeerId) -> String {
@@ -372,6 +472,12 @@ fn describe(action: &Action) -> String {
         Action::Kick { peer } => format!("remove {}", short(peer)),
         Action::CreateChannel { name } => format!("create channel #{name}"),
         Action::DeleteChannel { .. } => "delete a channel".into(),
+        Action::RenameChannel { name, .. } => format!("rename a channel to #{name}"),
+        Action::SetAdmin { peer, admin: true } => format!("make {} an admin", short(peer)),
+        Action::SetAdmin { peer, admin: false } => {
+            format!("take admin from {}", short(peer))
+        }
+        Action::DeleteGroup => "delete this group for everyone".into(),
         Action::SetHistorySharing { enabled, .. } => format!(
             "set history sharing {}",
             if *enabled { "on" } else { "off" }
@@ -392,17 +498,30 @@ impl App {
         let (mls, groups, names, my_name) = match std::fs::read(dir.join(store::STATE_FILE)) {
             Ok(sealed) => {
                 let plain = crypto::open(&key, b"zc-app-state", &sealed)?;
+                let up = |g: BTreeMap<GroupId, GroupStateV2>| {
+                    g.into_iter().map(|(k, v)| (k, v.into())).collect()
+                };
                 let saved = match postcard::from_bytes::<Saved>(&plain) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let v1: SavedV1 = postcard::from_bytes(&plain)?;
-                        Saved {
-                            mls: v1.mls,
-                            groups: v1.groups,
-                            names: BTreeMap::new(),
-                            my_name: String::new(),
+                    Ok(s) if s.format == FORMAT => s,
+                    _ => match postcard::from_bytes::<SavedV2>(&plain) {
+                        Ok(v2) => Saved {
+                            format: FORMAT,
+                            mls: v2.mls,
+                            groups: up(v2.groups),
+                            names: v2.names,
+                            my_name: v2.my_name,
+                        },
+                        Err(_) => {
+                            let v1: SavedV1 = postcard::from_bytes(&plain)?;
+                            Saved {
+                                format: FORMAT,
+                                mls: v1.mls,
+                                groups: up(v1.groups),
+                                names: BTreeMap::new(),
+                                my_name: String::new(),
+                            }
                         }
-                    }
+                    },
                 };
                 (
                     MlsClient::load(&identity, &key, &saved.mls)?,
@@ -447,14 +566,22 @@ impl App {
             internal.clone(),
         );
         media.shared.load_prefs(dir);
-        let mut logs = HashMap::new();
-        for (g, st) in &groups {
-            let mut log = ChannelLog::new(channel_of(*g));
-            for m in &st.messages {
-                let _ = log.insert(m.clone(), now());
+        let mut groups = groups;
+        let mut logs: HashMap<(GroupId, ChannelId), ChannelLog> = HashMap::new();
+        for (g, st) in groups.iter_mut() {
+            st.channels
+                .entry(general(*g))
+                .or_insert_with(|| "general".into());
+            for ch in st.channels.keys() {
+                logs.insert((*g, *ch), ChannelLog::new(*ch));
             }
-            log.prune(now(), DEFAULT_RETENTION_SECS);
-            logs.insert(*g, log);
+            for m in std::mem::take(&mut st.messages) {
+                let ch = m.body.channel;
+                let _ = logs
+                    .entry((*g, ch))
+                    .or_insert_with(|| ChannelLog::new(ch))
+                    .insert(m, now());
+            }
         }
         let mut app = App {
             identity,
@@ -466,6 +593,8 @@ impl App {
             current: groups.keys().next().copied(),
             groups,
             logs,
+            channel: HashMap::new(),
+            show_archive: false,
             pending: Vec::new(),
             names,
             my_name,
@@ -479,6 +608,10 @@ impl App {
             internal,
         };
         app.refresh_allowlist();
+        // Housekeeping on every start; trouble here mustn't stop the app.
+        // (It is retried on the next start.)
+        let _ = app.archive_old();
+        app.expire_files();
         Ok((
             app,
             Streams {
@@ -541,34 +674,56 @@ impl App {
             .filter(|(sg, _, _)| *sg == g)
             .map(|(_, q, n)| (q.label(), n));
         snap.sharing_private = snap.sharing.is_some() && self.share_private;
-        snap.messages = self
-            .logs
-            .get(&g)
-            .map(|log| {
-                log.messages()
-                    .map(|m| {
-                        let (text, file) = match &m.body.content {
-                            Content::Text(t) => (t.clone(), None),
-                            Content::File { id, name, size } => (
-                                format!("{name} ({})", human_size(*size)),
-                                Some(FileView {
-                                    id: hex(&id.0),
-                                    state: self.file_state(*id, m.author == me),
-                                }),
-                            ),
-                        };
-                        MessageView {
-                            author: self.name_of(&m.author),
-                            mine: m.author == me,
-                            text,
-                            file,
-                        }
-                    })
-                    .collect()
+        let ch = self.chan(g);
+        let view = |m: &Message, archived: bool| {
+            let (text, file) = match &m.body.content {
+                Content::Text(t) => (t.clone(), None),
+                Content::File { id, name, size } => (
+                    format!("{name} ({})", human_size(*size)),
+                    Some(FileView {
+                        id: hex(&id.0),
+                        state: if Self::file_expired(m.body.sent_unix) {
+                            FileState::Expired
+                        } else {
+                            self.file_state(*id, m.author == me)
+                        },
+                    }),
+                ),
+            };
+            MessageView {
+                author: self.name_of(&m.author),
+                mine: m.author == me,
+                text,
+                file,
+                archived,
+            }
+        };
+        if self.show_archive {
+            snap.messages = archive::read(&self.dir, &self.key, g)
+                .unwrap_or_default()
+                .iter()
+                .filter(|m| m.body.channel == ch)
+                .map(|m| view(m, true))
+                .collect();
+        }
+        snap.showing_archive = self.show_archive;
+        if let Some(log) = self.logs.get(&(g, ch)) {
+            snap.messages.extend(log.messages().map(|m| view(m, false)));
+        }
+        snap.channels = self
+            .channel_order(g)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (c, name))| ChannelView {
+                name,
+                number: i + 1,
+                current: c == ch,
             })
-            .unwrap_or_default();
+            .collect();
         let voice = self.voice.get(&g);
         let screens = self.screens.get(&g);
+        let admins = &self.groups[&g].admins;
+        snap.admin = admins.contains(&me);
         snap.members = self
             .mls
             .members(g)
@@ -582,6 +737,7 @@ impl App {
                 in_voice: voice.is_some_and(|v| v.contains(p)),
                 sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
                 sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
+                admin: admins.contains(p),
             })
             .collect();
         let st = &self.groups[&g];
@@ -644,11 +800,15 @@ impl App {
 
     fn save(&mut self) -> AppResult<()> {
         for (g, st) in self.groups.iter_mut() {
-            if let Some(log) = self.logs.get(g) {
-                st.messages = log.messages().cloned().collect();
-            }
+            st.messages = self
+                .logs
+                .iter()
+                .filter(|((lg, _), _)| lg == g)
+                .flat_map(|(_, log)| log.messages().cloned())
+                .collect();
         }
         let saved = Saved {
+            format: FORMAT,
             mls: self.mls.save(&self.key)?,
             groups: std::mem::take(&mut self.groups),
             names: self.names.clone(),
@@ -656,6 +816,9 @@ impl App {
         };
         let bytes = postcard::to_allocvec(&saved);
         self.groups = saved.groups;
+        for st in self.groups.values_mut() {
+            st.messages.clear();
+        }
         let sealed = crypto::seal(&self.key, b"zc-app-state", &zeroize::Zeroizing::new(bytes?))?;
         store::write_atomic(&self.dir.join(store::STATE_FILE), &sealed)?;
         Ok(())
@@ -751,11 +914,111 @@ impl App {
             self.send_profile(g, None, false)?;
             let epoch = self.mls.epoch(g)?;
             self.broadcast_wire(g, &Wire::CatchUp { group: g, epoch }, None);
-            let since = now().saturating_sub(DEFAULT_RETENTION_SECS);
-            let req = self.logs[&g].sync_request(since);
+            self.sync_channels(g, now().saturating_sub(ARCHIVE_AFTER_SECS))?;
+        }
+        Ok(())
+    }
+
+    /// Asks the group for messages we miss, channel by channel.
+    fn sync_channels(&mut self, g: GroupId, since: u64) -> AppResult<()> {
+        let reqs: Vec<GroupPayload> = self
+            .logs
+            .iter()
+            .filter(|((lg, _), _)| *lg == g)
+            .map(|(_, log)| log.sync_request(since))
+            .collect();
+        for req in reqs {
             self.send_payload(g, &req, None)?;
         }
         Ok(())
+    }
+
+    /// The channel open in `g`: the chosen one while it exists, else the
+    /// first.
+    fn chan(&self, g: GroupId) -> ChannelId {
+        let st = self.groups.get(&g);
+        self.channel
+            .get(&g)
+            .copied()
+            .filter(|c| st.is_some_and(|s| s.channels.contains_key(c)))
+            .or_else(|| self.channel_order(g).first().map(|(c, _)| *c))
+            .unwrap_or(general(g))
+    }
+
+    /// "general" first, then by name.
+    fn channel_order(&self, g: GroupId) -> Vec<(ChannelId, String)> {
+        let mut v: Vec<(ChannelId, String)> = self
+            .groups
+            .get(&g)
+            .map(|s| s.channels.iter().map(|(c, n)| (*c, n.clone())).collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| (a.0 != general(g), &a.1).cmp(&(b.0 != general(g), &b.1)));
+        v
+    }
+
+    fn log_mut(&mut self, g: GroupId, ch: ChannelId) -> &mut ChannelLog {
+        self.logs
+            .entry((g, ch))
+            .or_insert_with(|| ChannelLog::new(ch))
+    }
+
+    fn group_messages(&self, g: GroupId) -> impl Iterator<Item = &Message> {
+        self.logs
+            .iter()
+            .filter(move |((lg, _), _)| *lg == g)
+            .flat_map(|(_, log)| log.messages())
+    }
+
+    /// Moves messages older than three months from the live history into
+    /// each group's archive (compressed and sealed).
+    fn archive_old(&mut self) -> AppResult<()> {
+        let cutoff = now().saturating_sub(ARCHIVE_AFTER_SECS);
+        let groups: Vec<GroupId> = self.groups.keys().copied().collect();
+        let mut moved = false;
+        for g in groups {
+            let old: Vec<Message> = self
+                .group_messages(g)
+                .filter(|m| m.body.sent_unix < cutoff)
+                .cloned()
+                .collect();
+            if old.is_empty() {
+                continue;
+            }
+            archive::append(&self.dir, &self.key, g, &old)?;
+            for ((lg, _), log) in self.logs.iter_mut() {
+                if *lg == g {
+                    log.prune(now(), ARCHIVE_AFTER_SECS);
+                }
+            }
+            moved = true;
+        }
+        if moved {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Deletes our copies of shared files past [`FILE_TTL_SECS`].
+    fn expire_files(&mut self) {
+        let cutoff = now().saturating_sub(FILE_TTL_SECS);
+        let old: Vec<FileId> = self
+            .logs
+            .values()
+            .flat_map(|l| l.messages())
+            .filter(|m| m.body.sent_unix < cutoff)
+            .filter_map(|m| match &m.body.content {
+                Content::File { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in old {
+            let _ = self.vault.remove(id);
+            self.downloads.insert(id, FileState::Expired);
+        }
+    }
+
+    fn file_expired(sent_unix: u64) -> bool {
+        now().saturating_sub(sent_unix) >= FILE_TTL_SECS
     }
 
     fn group_label(&self, g: GroupId) -> String {
@@ -810,6 +1073,16 @@ impl App {
             "members" => self.list_members()?,
             "history" => self.history()?,
             "invite" => self.propose_invite()?,
+            "channel" => self.channel_cmd(rest)?,
+            "admin" => self.admin_cmd(rest)?,
+            "deletegroup" => {
+                let g = self.current()?;
+                self.propose(g, Action::DeleteGroup)?
+            }
+            "archive" => {
+                self.show_archive = rest != "hide";
+                vec![]
+            }
             "proposals" => self.list_proposals()?,
             "vote" => self.cast_vote(rest)?,
             "join" => self.join(rest).await?,
@@ -848,10 +1121,14 @@ impl App {
         let st = GroupState {
             name: name.into(),
             joined: BTreeMap::from([(self.peer_id(), now())]),
+            channels: BTreeMap::from([(general(g), "general".to_string())]),
+            // Whoever starts a group runs it until others are made admins.
+            admins: BTreeSet::from([self.peer_id()]),
             ..Default::default()
         };
         self.groups.insert(g, st);
-        self.logs.insert(g, ChannelLog::new(channel_of(g)));
+        self.logs
+            .insert((g, general(g)), ChannelLog::new(general(g)));
         self.current = Some(g);
         Ok(vec![format!(
             "Created group \"{name}\". Invite friends with /invite."
@@ -909,10 +1186,11 @@ impl App {
 
     fn history(&self) -> AppResult<Vec<String>> {
         let g = self.current()?;
-        Ok(self.logs[&g]
-            .messages()
-            .map(|m| self.render(g, m))
-            .collect())
+        Ok(self
+            .logs
+            .get(&(g, self.chan(g)))
+            .map(|log| log.messages().map(|m| self.render(g, m)).collect())
+            .unwrap_or_default())
     }
 
     fn say(&mut self, text: &str) -> AppResult<Vec<String>> {
@@ -928,7 +1206,11 @@ impl App {
 
     fn post(&mut self, content: Content) -> AppResult<Vec<String>> {
         let g = self.current()?;
-        let log = self.logs.get_mut(&g).ok_or("group has no log")?;
+        let ch = self.chan(g);
+        let log = self
+            .logs
+            .entry((g, ch))
+            .or_insert_with(|| ChannelLog::new(ch));
         let msg = log.compose(&self.identity, content, now())?;
         self.send_payload(g, &GroupPayload::Chat(msg), None)?;
         Ok(vec![])
@@ -955,6 +1237,120 @@ impl App {
         Ok(vec![format!(
             "Shared \"{name}\" (stored encrypted in your vault)."
         )])
+    }
+
+    /// Puts an action to the group's vote (an admin's own proposal passes
+    /// at once).
+    fn propose(&mut self, g: GroupId, action: Action) -> AppResult<Vec<String>> {
+        let what = describe(&action);
+        let p = governance::propose(&self.identity, g, action, now())?;
+        self.groups
+            .get_mut(&g)
+            .ok_or("unknown group")?
+            .proposals
+            .push(p.clone());
+        self.send_payload(g, &GroupPayload::Proposal(p), None)?;
+        let mut out = self.evaluate(g)?;
+        if out.is_empty() {
+            out.push(format!("Proposed to {what}. It needs the group's vote."));
+        }
+        Ok(out)
+    }
+
+    fn channel_cmd(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let (sub, rest) = arg.split_once(' ').unwrap_or((arg, ""));
+        let rest = rest.trim();
+        match sub {
+            "" => Ok(self
+                .channel_order(g)
+                .iter()
+                .enumerate()
+                .map(|(i, (c, n))| {
+                    let mark = if *c == self.chan(g) { "*" } else { " " };
+                    format!("{mark} {} #{n}", i + 1)
+                })
+                .collect()),
+            "new" => {
+                let name = channel_name(rest)?;
+                self.propose(g, Action::CreateChannel { name })
+            }
+            "rename" => {
+                let name = channel_name(rest)?;
+                let channel = self.chan(g);
+                self.propose(g, Action::RenameChannel { channel, name })
+            }
+            "delete" => {
+                if self.groups[&g].channels.len() < 2 {
+                    return Err("a group keeps at least one channel".into());
+                }
+                let channel = self.chan(g);
+                self.propose(g, Action::DeleteChannel { channel })
+            }
+            n => {
+                let order = self.channel_order(g);
+                let i: usize = n
+                    .parse()
+                    .map_err(|_| "usage: /channel [<n> | new <name> | rename <name> | delete]")?;
+                let (c, name) = order.get(i.wrapping_sub(1)).ok_or("no such channel")?;
+                self.channel.insert(g, *c);
+                Ok(vec![format!("Now in #{name}.")])
+            }
+        }
+    }
+
+    fn admin_cmd(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let usage = "usage: /admin <member id> on|off";
+        let (who, on) = arg.rsplit_once(' ').ok_or(usage)?;
+        let admin = match on.trim() {
+            "on" => true,
+            "off" => false,
+            _ => return Err(usage.into()),
+        };
+        let who = who.trim();
+        let peer = self
+            .mls
+            .members(g)?
+            .into_iter()
+            .find(|p| p.to_string() == who || p.short() == who)
+            .ok_or("no such member")?;
+        if self.groups[&g].admins.contains(&peer) == admin {
+            return Ok(vec![if admin {
+                "They're already an admin.".into()
+            } else {
+                "They aren't an admin.".into()
+            }]);
+        }
+        self.propose(g, Action::SetAdmin { peer, admin })
+    }
+
+    /// Leaves a group's state behind on this PC: calls, shares, logs, the
+    /// archive.
+    fn drop_group(&mut self, g: GroupId) -> String {
+        let name = self.group_label(g);
+        if self.media.call_group() == Some(g) {
+            self.media.leave_call();
+        }
+        if self.media.sharing().is_some_and(|s| s.0 == g) {
+            self.media.stop_share();
+        }
+        if self.media.watching().is_some_and(|w| w.0 == g) {
+            self.media.stop_watch();
+        }
+        if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
+            self.radio_host = None;
+            self.media.radio_stop();
+        }
+        self.groups.remove(&g);
+        self.logs.retain(|(lg, _), _| *lg != g);
+        self.channel.remove(&g);
+        archive::remove(&self.dir, g);
+        if self.current == Some(g) {
+            self.current = self.groups.keys().next().copied();
+        }
+        self.refresh_allowlist();
+        name
     }
 
     fn propose_invite(&mut self) -> AppResult<Vec<String>> {
@@ -996,7 +1392,7 @@ impl App {
         let my_vote = ballots.get(&self.peer_id()).copied().flatten();
         let mut needed = active.len() / 2 + 1;
         let decided = st.decided.contains(&p.body.id);
-        let outcome = governance::tally(p, &st.votes, active, now());
+        let outcome = governance::tally(p, &st.votes, active, &st.admins, now());
         let result = match outcome {
             Outcome::Pending {
                 yes: y,
@@ -1073,7 +1469,7 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let state = match governance::tally(p, &st.votes, &active, now()) {
+                let state = match governance::tally(p, &st.votes, &active, &st.admins, now()) {
                     Outcome::Pending { yes, no, needed } => {
                         format!("{yes} yes / {no} no, needs {needed}")
                     }
@@ -1124,6 +1520,7 @@ impl App {
         let active = self.active_members(g);
         let addr = self.node.addr_bytes();
         let mut out = vec![];
+        let mut delete_group = false;
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         let open: Vec<Proposal> = st
             .proposals
@@ -1132,7 +1529,7 @@ impl App {
             .cloned()
             .collect();
         for p in open {
-            let outcome = governance::tally(&p, &st.votes, &active, now());
+            let outcome = governance::tally(&p, &st.votes, &active, &st.admins, now());
             if matches!(outcome, Outcome::Pending { .. }) {
                 continue;
             }
@@ -1160,11 +1557,47 @@ impl App {
                         out.push("Vote passed: invite a new member.".into());
                     }
                 }
+                Action::CreateChannel { ref name } => {
+                    // Every peer derives the same id from the proposal.
+                    st.channels.insert(p.body.id, name.clone());
+                    self.logs
+                        .entry((g, p.body.id))
+                        .or_insert_with(|| ChannelLog::new(p.body.id));
+                    out.push(format!("Channel #{name} created."));
+                }
+                Action::RenameChannel { channel, ref name } => {
+                    if let Some(n) = st.channels.get_mut(&channel) {
+                        out.push(format!("#{n} is now #{name}."));
+                        *n = name.clone();
+                    }
+                }
+                Action::DeleteChannel { channel } => {
+                    if st.channels.len() > 1
+                        && let Some(n) = st.channels.remove(&channel)
+                    {
+                        self.logs.remove(&(g, channel));
+                        out.push(format!("Channel #{n} deleted."));
+                    }
+                }
+                Action::SetAdmin { peer, admin } => {
+                    if admin {
+                        st.admins.insert(peer);
+                        out.push(format!("{} is now an admin.", short(&peer)));
+                    } else {
+                        st.admins.remove(&peer);
+                        out.push(format!("{} is no longer an admin.", short(&peer)));
+                    }
+                }
+                Action::DeleteGroup => delete_group = true,
                 ref other => out.push(format!(
                     "Vote passed: {} (takes effect in a later milestone)",
                     describe(other)
                 )),
             }
+        }
+        if delete_group {
+            let name = self.drop_group(g);
+            out.push(format!("The group \"{name}\" was deleted by vote."));
         }
         Ok(out)
     }
@@ -1183,16 +1616,24 @@ impl App {
             .node
             .request_join(&inv.body.addr, &postcard::to_allocvec(&req)?)
             .await?;
-        let (welcome, name, joined, mut addrs) = match postcard::from_bytes(&reply)? {
-            JoinResponse::Accepted {
-                welcome,
-                name,
-                joined,
-                addrs,
-            } => (welcome, name, joined, addrs),
-            JoinResponse::Refused(why) => return Err(format!("join refused: {why}").into()),
-        };
+        let (welcome, name, joined, mut addrs, mut channels, admins) =
+            match postcard::from_bytes(&reply)? {
+                JoinResponse::Accepted {
+                    welcome,
+                    name,
+                    joined,
+                    addrs,
+                    channels,
+                    admins,
+                } => (welcome, name, joined, addrs, channels, admins),
+                JoinResponse::Refused(why) => {
+                    return Err(format!("join refused: {why}").into());
+                }
+            };
         let g = self.mls.join(&welcome)?;
+        channels
+            .entry(general(g))
+            .or_insert_with(|| "general".into());
         if g != inv.body.group {
             return Err("joined a different group than the ticket named".into());
         }
@@ -1203,17 +1644,20 @@ impl App {
                 name: name.clone(),
                 joined,
                 addrs,
+                channels: channels.clone(),
+                admins,
                 ..Default::default()
             },
         );
-        self.logs.insert(g, ChannelLog::new(channel_of(g)));
+        for ch in channels.keys() {
+            self.logs.insert((g, *ch), ChannelLog::new(*ch));
+        }
         self.current = Some(g);
         self.refresh_allowlist();
         for (p, a) in &self.groups[&g].addrs {
             self.node.remember_addr(*p, a);
         }
-        let req = self.logs[&g].sync_request(0);
-        self.send_payload(g, &req, None)?;
+        self.sync_channels(g, 0)?;
         self.send_profile(g, None, false)?;
         Ok(vec![format!(
             "Joined \"{name}\" with {} members.",
@@ -1314,6 +1758,8 @@ impl App {
             name: st.name.clone(),
             joined: st.joined.clone(),
             addrs,
+            channels: st.channels.clone(),
+            admins: st.admins.clone(),
         };
         self.refresh_allowlist();
         self.broadcast_wire(g, &Wire::Mls(commit), Some(from));
@@ -1362,26 +1808,7 @@ impl App {
             },
             Incoming::MembershipChanged => self.membership_changed(g, bytes),
             Incoming::Removed => {
-                let name = self.group_label(g);
-                if self.media.call_group() == Some(g) {
-                    self.media.leave_call();
-                }
-                if self.media.sharing().is_some_and(|s| s.0 == g) {
-                    self.media.stop_share();
-                }
-                if self.media.watching().is_some_and(|w| w.0 == g) {
-                    self.media.stop_watch();
-                }
-                if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
-                    self.radio_host = None;
-                    self.media.radio_stop();
-                }
-                self.groups.remove(&g);
-                self.logs.remove(&g);
-                if self.current == Some(g) {
-                    self.current = self.groups.keys().next().copied();
-                }
-                self.refresh_allowlist();
+                let name = self.drop_group(g);
                 vec![format!("You were removed from \"{name}\".")]
             }
         };
@@ -1442,23 +1869,16 @@ impl App {
                 if msg.author != sender {
                     return Err("chat message author does not match sender".into());
                 }
-                if self
-                    .logs
-                    .get_mut(&g)
-                    .ok_or("no log")?
-                    .insert(msg.clone(), now())?
-                {
+                let ch = msg.body.channel;
+                if self.log_mut(g, ch).insert(msg.clone(), now())? {
                     out.push(self.render(g, &msg));
                 }
             }
             GroupPayload::SyncResponse { messages } => {
                 for msg in messages {
+                    let ch = msg.body.channel;
                     if members.contains(&msg.author)
-                        && self
-                            .logs
-                            .get_mut(&g)
-                            .ok_or("no log")?
-                            .insert(msg.clone(), now())?
+                        && self.log_mut(g, ch).insert(msg.clone(), now())?
                     {
                         out.push(self.render(g, &msg));
                     }
@@ -1469,13 +1889,13 @@ impl App {
                 since_unix,
                 have,
             } => {
-                if channel == channel_of(g) {
+                if let Some(log) = self.logs.get(&(g, channel)) {
                     let visible_from = self.groups[&g]
                         .joined
                         .get(&sender)
                         .copied()
                         .unwrap_or(u64::MAX);
-                    let missing = self.logs[&g].missing_for(since_unix, &have, visible_from);
+                    let missing = log.missing_for(since_unix, &have, visible_from);
                     for chunk in missing.chunks(SYNC_CHUNK) {
                         self.send_payload(
                             g,
@@ -1782,17 +2202,24 @@ impl App {
         let g = self.current()?;
         let id = parse_file_id(arg)?;
         let me = self.peer_id();
-        let (author, name, size) = self.logs[&g]
-            .messages()
+        let (author, name, size, sent) = self
+            .group_messages(g)
             .find_map(|m| match &m.body.content {
                 Content::File {
                     id: fid,
                     name,
                     size,
-                } if *fid == id => Some((m.author, name.clone(), *size)),
+                } if *fid == id => Some((m.author, name.clone(), *size, m.body.sent_unix)),
                 _ => None,
             })
             .ok_or("no such file in this group")?;
+        if Self::file_expired(sent) {
+            return Err(format!(
+                "\"{name}\" expired: shared files last {} days",
+                FILE_TTL_SECS / 86_400
+            )
+            .into());
+        }
         if author == me || self.vault.contains(id) {
             self.downloads.insert(id, FileState::Ready);
             return Ok(vec!["You already have this file; use Save.".into()]);
@@ -2146,11 +2573,10 @@ impl App {
             }
             Signal::FileWant { id } => {
                 let id = FileId(id);
-                let shared_by_me = self.logs.get(&g).is_some_and(|log| {
-                    log.messages().any(|m| {
-                        m.author == me
-                            && matches!(&m.body.content, Content::File { id: fid, .. } if *fid == id)
-                    })
+                let shared_by_me = self.group_messages(g).any(|m| {
+                    m.author == me
+                        && !Self::file_expired(m.body.sent_unix)
+                        && matches!(&m.body.content, Content::File { id: fid, .. } if *fid == id)
                 });
                 if shared_by_me && self.vault.contains(id) {
                     self.media.send_file(sender, id);

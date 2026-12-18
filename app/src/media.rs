@@ -57,7 +57,18 @@ const RATE_PATIENCE: Duration = Duration::from_millis(500);
 const RATE_RECOVER: Duration = Duration::from_millis(1000);
 const MAX_FILE_HEADER: usize = 1024;
 /// Loudest a volume slider goes: 150% (the slider's 3, where 2 is 100%).
+/// Volumes are kept as slider positions (1.0 = 100%); [`loudness`] turns
+/// one into the gain applied.
 pub const MAX_GAIN: f32 = 1.5;
+/// Hearing follows roughly amplitude^0.6, so a gain of position^2.85 makes
+/// 150% sound about twice as loud (+10 dB) and 70% about half (-9 dB),
+/// with 100% unchanged: the slider moves evenly by ear.
+const LOUDNESS_CURVE: f32 = 2.85;
+
+/// The gain for a volume slider position (1.0 = 100%).
+pub fn loudness(position: f32) -> f32 {
+    position.clamp(0.0, MAX_GAIN).powf(LOUDNESS_CURVE)
+}
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Four bytes of the group id, so packets for another group are dropped.
@@ -238,6 +249,8 @@ pub struct MediaShared {
     frame_times: Mutex<std::collections::VecDeque<Instant>>,
     muted: AtomicBool,
     deafened: AtomicBool,
+    /// The watched stream's sound is off (deafen leaves it alone).
+    stream_muted: AtomicBool,
     vhs: AtomicBool,
     /// The microphone and speakers picked in settings.
     devices: Mutex<zc_voice::DeviceChoice>,
@@ -265,6 +278,7 @@ impl MediaShared {
             frame_times: Mutex::new(std::collections::VecDeque::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
+            stream_muted: AtomicBool::new(false),
             vhs: AtomicBool::new(false),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
@@ -438,8 +452,17 @@ impl MediaShared {
     pub fn set_screen_volume(&self, v: f32) {
         let v = v.clamp(0.0, MAX_GAIN);
         self.screen_volume.store(v.to_bits(), Ordering::Relaxed);
-        self.with_mixer(|m| m.screen_volume = v);
+        self.with_mixer(|m| m.screen_volume = loudness(v));
         self.save_prefs();
+    }
+
+    pub fn stream_muted(&self) -> bool {
+        self.stream_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_stream_muted(&self, v: bool) {
+        self.stream_muted.store(v, Ordering::Relaxed);
+        self.with_mixer(|m| m.screen_muted = v);
     }
 
     /// Unmuting while deafened undeafens too, as in other voice apps.
@@ -468,7 +491,7 @@ impl MediaShared {
     pub fn set_voice_volume(&self, v: f32) {
         let v = v.clamp(0.0, MAX_GAIN);
         self.voice_volume.store(v.to_bits(), Ordering::Relaxed);
-        self.with_mixer(|m| m.voice_volume = v);
+        self.with_mixer(|m| m.voice_volume = loudness(v));
         self.save_prefs();
     }
 
@@ -534,9 +557,10 @@ impl MediaShared {
             let mut m = audio.mixer.lock().unwrap();
             m.deafened = self.deafened();
             m.vhs = self.vhs();
-            m.voice_volume = self.voice_volume();
+            m.voice_volume = loudness(self.voice_volume());
             m.radio_volume = self.radio_volume();
-            m.screen_volume = self.screen_volume();
+            m.screen_volume = loudness(self.screen_volume());
+            m.screen_muted = self.stream_muted();
         }
         *self.mixer.lock().unwrap() = Some(audio.mixer.clone());
         *self.audio.lock().unwrap() = Some(audio.settings.clone());
@@ -1293,6 +1317,18 @@ fn decode_loop(
 #[cfg(test)]
 mod voice_packet_tests {
     use super::*;
+
+    #[test]
+    fn volume_moves_evenly_by_ear() {
+        let db = |p: f32| 20.0 * loudness(p).log10();
+        assert_eq!(loudness(1.0), 1.0);
+        // 150% is about twice as loud (+10 dB); 70% clearly quieter than
+        // the old straight 0.7 (-3 dB).
+        assert!((db(1.5) - 10.0).abs() < 0.3, "{}", db(1.5));
+        assert!(db(0.7) < -8.0, "{}", db(0.7));
+        assert_eq!(loudness(0.0), 0.0);
+        assert_eq!(loudness(9.0), loudness(MAX_GAIN));
+    }
 
     #[test]
     fn redundant_packets_round_trip() {

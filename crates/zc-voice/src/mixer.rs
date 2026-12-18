@@ -36,6 +36,9 @@ pub struct Mixer {
     pub radio_volume: f32,
     /// The sound of a watched screen share, apart from voices.
     pub screen_volume: f32,
+    /// The stream has its own mute; deafen leaves it playing.
+    pub screen_muted: bool,
+    /// Silences voices and the radio, not a watched stream.
     pub deafened: bool,
     /// The faint worn-tape colour on voices (not on the radio).
     pub vhs: bool,
@@ -49,6 +52,7 @@ impl Default for Mixer {
             voice_volume: 1.0,
             radio_volume: 0.6,
             screen_volume: 1.0,
+            screen_muted: false,
             deafened: false,
             vhs: false,
             tape: Vhs::default(),
@@ -83,12 +87,12 @@ impl Mixer {
             match t.jitter.pull() {
                 Some(pcm) => {
                     t.level = crate::rms(&pcm).max(t.level * 0.8);
-                    let (gain, bus) = match key.kind {
-                        TrackKind::Voice => (self.voice_volume, &mut voices),
-                        TrackKind::Radio => (self.radio_volume, &mut out),
-                        TrackKind::Screen => (self.screen_volume, &mut out),
+                    let (gain, bus, silent) = match key.kind {
+                        TrackKind::Voice => (self.voice_volume, &mut voices, self.deafened),
+                        TrackKind::Radio => (self.radio_volume, &mut out, self.deafened),
+                        TrackKind::Screen => (self.screen_volume, &mut out, self.screen_muted),
                     };
-                    if !self.deafened {
+                    if !silent {
                         for (o, s) in bus.iter_mut().zip(pcm) {
                             *o += s * gain;
                         }

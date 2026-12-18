@@ -14,18 +14,31 @@ A first prototype of everything works, in a desktop window (`zerocukru`) and a
 terminal client (`zerocukru-cli`):
 
 - End-to-end encrypted group chat, invites approved by vote, offline catch-up.
+- Channels per group: add, rename and delete them (right-click a channel),
+  by vote. Groups can be deleted by vote too.
+- Admins: the group's creator is one; more are made by vote (right-click a
+  member's name). A vote passes with a majority of members, or when an admin
+  votes for it (an admin's vote counts 3). Taking admin away from someone, or
+  removing an admin, still needs a real majority.
+- Chats older than 3 months move to a compressed, encrypted archive on disk;
+  **show archived messages** at the top of a channel brings them back.
+  Shared files expire after 30 days.
 - Voice: Opus at 32 kbit/s with noise suppression, tuned for steady sound
-  over richness. **Use headphones**: there is no echo cancellation yet.
+  over richness. The mic opens 80 ms before your first word is detected and
+  fades in and out, so words aren't clipped. **Use headphones**: there is no
+  echo cancellation yet.
 - Screen sharing at 1080p 30 fps: a whole screen, or one window or app
   (windows covering it stay private), open to the whole group or only to
-  people in the call. Viewers can hide the picture and set the stream's
-  volume apart from voices.
+  people in the call. Streams play in a player under the members list, with
+  their own mute and volume (deafen doesn't touch them), Theater mode,
+  picture-in-picture and full screen.
 - Only the very same version connects to each other. The app looks for new
   releases on GitHub and updates itself (installer or portable).
 - Votes: open votes, their results and history are in each group's
   **admin** tab.
 - **Settings** (toolbar): pick the microphone and speakers (switches live,
-  even mid-call), voice and stream volume (2 on the slider is 100%), the old
+  even mid-call), voice and stream volume (the sliders follow loudness as
+  you hear it: 150% sounds about twice as loud), the old
   tape tone (off by default), whether closing the window keeps ZeroCukru
   running in the tray (on by default; right-click the tray icon to quit),
   and update checks.

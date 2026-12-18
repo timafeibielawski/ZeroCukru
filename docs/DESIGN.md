@@ -113,6 +113,13 @@ app (egui UI, worn old-web "zero sugar" theme)
   applied in order.
 - Retention: last 90 days by default (configurable). Files are kept by the
   sender and by peers who opened them.
+- **Archive** (since 1.0.4): on start, messages older than 90 days move out of
+  the live log into `archive/<group>.zca` (one file per group): chunks of
+  postcard-encoded messages, deflated (level 8) and sealed with the profile's
+  key, each prefixed by its length. A torn last chunk is skipped. The chat
+  loads them only on request.
+- **File expiry**: shared files expire 30 days after sharing; the sharer drops
+  them from the vault and nobody can download them anymore.
 
 ### 5.4 Governance: voting
 - Actions that need a vote: **invite, kick, create/delete channel, change group
@@ -120,6 +127,14 @@ app (egui UI, worn old-web "zero sugar" theme)
 - A member publishes a **signed proposal**; members publish **signed votes**,
   spread via gossip like chat messages. Every peer verifies the tally itself.
 - Passes with a **majority of all active members**; expires after 72 hours.
+- **Admins** (since 1.0.4): a group's creator is an admin; others are made or
+  unmade by vote (`SetAdmin`). An admin's vote weighs 3, and a side holding an
+  admin's vote that reaches 3 and outweighs the other side decides at once.
+  Taking admin away and kicking an admin are protected: they need a real
+  head-count majority, so one admin can't strip another alone. Groups from
+  before 1.0.4 start with no admin.
+- Channel actions: create, rename, delete (the last channel stays), and
+  delete the whole group (`DeleteGroup`).
 - **Inactive members** (not seen for 30 days) stop counting toward the majority
   until they return, so idle members cannot block the group.
 - **Instant self-protection:** anyone can mute/block a person for themselves
@@ -170,15 +185,24 @@ app (egui UI, worn old-web "zero sugar" theme)
 - The encoder runs on every frame; the voice gate only decides what is sent.
   It opens on RNNoise's voice probability or on sound that survives noise
   suppression (RNNoise alone dropped soft syllables mid-sentence; checked
-  on speech with `gate_on_speech`). 100 ms from before speech is detected
-  goes out first, so first words are not cut; 600 ms of hangover keeps word
-  endings and short pauses.
+  on speech with `gate_on_speech`). Since 1.0.4 the gate is soft: audio runs
+  through an 80 ms lookahead line, and when speech is detected the held
+  frames fade in from silence (squared ramp) before the word itself, so the
+  onset is never clipped and the opening has no click. After 600 ms of
+  hangover it fades out over 160 ms instead of cutting. The encoder sees
+  zeros while closed, so its state stays smooth. This follows the usual fix
+  for noise-gate front clipping: lookahead plus attack and release ramps.
+- Volume sliders map position to gain as `gain = position^2.85` (100% = 1.0,
+  max 150%). Loudness roughly doubles every +10 dB, so 150% gives about
+  +10 dB, which sounds twice as loud, and 70% gives about −9 dB, close to half
+  as loud. The same curve serves voices and streams.
 - Device rates are converted with a windowed-sinc resampler (no aliasing at
   44.1 ↔ 48 kHz).
 - Listening side only: an optional, faint worn-VHS tone on voices (soft top
   end, slight wow and flutter, a little tape saturation, hiss that follows
   speech). Off by default, one switch in Settings, remembered per PC.
 - Deafen also mutes the microphone; unmuting while deafened undeafens.
+  Deafen silences voices and radio only; streams have their own mute.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
   since only a few people talk at once.
 
@@ -446,8 +470,10 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
   run (kept in the profile as `net.port`), and every message refreshes
   where its sender was reached from, so members who restart, or whose
   address changes, still meet without relays or lookups.
-- **Watching**: the viewer shows the frames arriving per second and a
-  meter for the stream's sound. Measured on this PC: a shared window sends
+- **Watching**: the player sits under the members list, with mute, volume,
+  Hide, Theater (the column slides out to about 62% of the window),
+  Pop out (an always-on-top picture-in-picture window) and full screen. It
+  shows the frames arriving per second and a meter for the stream's sound. Measured on this PC: a shared window sends
   every frame its app draws; a 1440p screen at 1080p60 sends every frame
   capture delivers (capture only delivers when the screen changes).
 - **Video encoding**: the graphics card's H.264 encoder (NVENC, AMF or

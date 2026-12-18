@@ -37,7 +37,24 @@ pub enum Action {
         channel: [u8; 16],
         enabled: bool,
     },
+    RenameChannel {
+        channel: [u8; 16],
+        name: String,
+    },
+    /// Make a member an admin, or take it back.
+    SetAdmin {
+        peer: PeerId,
+        admin: bool,
+    },
+    /// Remove the group from every member's PC.
+    DeleteGroup,
 }
+
+/// An admin's ballot counts this many times.
+pub const ADMIN_WEIGHT: usize = 3;
+/// Weighted votes that decide on their own, without a head-count majority:
+/// one admin is enough.
+pub const DECISIVE_WEIGHT: usize = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalBody {
@@ -100,9 +117,26 @@ pub fn active_members(last_seen: &BTreeMap<PeerId, u64>, now: u64) -> BTreeSet<P
         .collect()
 }
 
+/// Whether an action takes power away from an admin. Those need a real
+/// majority: one admin's weight can't decide them alone.
+fn protected(action: &Action, admins: &BTreeSet<PeerId>) -> bool {
+    match action {
+        Action::SetAdmin { peer, admin: false } | Action::Kick { peer } => admins.contains(peer),
+        _ => false,
+    }
+}
+
 /// Counts valid votes from active members. The proposer's proposal counts as
-/// their yes vote. A strict majority of active members passes or rejects.
-pub fn tally(proposal: &Proposal, votes: &[Vote], active: &BTreeSet<PeerId>, now: u64) -> Outcome {
+/// their yes vote. A strict majority of active members passes or rejects;
+/// so does a side holding [`DECISIVE_WEIGHT`] with an admin on it (an
+/// admin's ballot weighs [`ADMIN_WEIGHT`]) and outweighing the other side.
+pub fn tally(
+    proposal: &Proposal,
+    votes: &[Vote],
+    active: &BTreeSet<PeerId>,
+    admins: &BTreeSet<PeerId>,
+    now: u64,
+) -> Outcome {
     if proposal.verify(PROPOSAL_DOMAIN).is_err() {
         return Outcome::Rejected;
     }
@@ -130,9 +164,34 @@ pub fn tally(proposal: &Proposal, votes: &[Vote], active: &BTreeSet<PeerId>, now
     let needed = active.len() / 2 + 1;
     let yes = ballots.values().filter(|a| **a).count();
     let no = ballots.len() - yes;
-    if yes >= needed {
+    let weight = |p: &PeerId| if admins.contains(p) { ADMIN_WEIGHT } else { 1 };
+    let side = |want: bool| -> (usize, bool) {
+        let mut w = 0;
+        let mut admin = false;
+        for (p, a) in &ballots {
+            if *a == want {
+                w += weight(p);
+                admin |= admins.contains(p);
+            }
+        }
+        (w, admin)
+    };
+    let ((yes_w, yes_admin), (no_w, no_admin)) = (side(true), side(false));
+    let weighted = !protected(&proposal.body.action, admins);
+    let decides = |w: usize, admin: bool, other: usize| {
+        weighted && admin && w >= DECISIVE_WEIGHT && w > other
+    };
+    // An active admin yet to vote could still carry it alone.
+    let admin_to_come = weighted
+        && active
+            .iter()
+            .any(|p| admins.contains(p) && !ballots.contains_key(p));
+    if yes >= needed || decides(yes_w, yes_admin, no_w) {
         Outcome::Passed
-    } else if no >= needed || active.len() - no < needed {
+    } else if no >= needed
+        || decides(no_w, no_admin, yes_w)
+        || (active.len() - no < needed && !admin_to_come && !yes_admin)
+    {
         Outcome::Rejected
     } else if now.saturating_sub(proposal.body.created_unix) > VOTE_WINDOW_SECS {
         Outcome::Expired
@@ -171,6 +230,96 @@ mod tests {
         ids.iter().map(|i| i.peer_id()).collect()
     }
 
+    fn none() -> BTreeSet<PeerId> {
+        BTreeSet::new()
+    }
+
+    fn channel(by: &Identity) -> Proposal {
+        propose(
+            by,
+            GroupId([0; 16]),
+            Action::CreateChannel { name: "x".into() },
+            NOW,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_admin_decides_alone() {
+        let m = ids(7);
+        let admins = BTreeSet::from([m[0].peer_id()]);
+        // The admin proposing is a yes worth 3: passed at once.
+        assert_eq!(
+            tally(&channel(&m[0]), &[], &active(&m), &admins, NOW),
+            Outcome::Passed
+        );
+        // Someone else proposes; the admin's yes carries it.
+        let p = channel(&m[1]);
+        assert!(matches!(
+            tally(&p, &[], &active(&m), &admins, NOW),
+            Outcome::Pending { .. }
+        ));
+        let yes = vec![vote(&m[0], &p, true).unwrap()];
+        assert_eq!(tally(&p, &yes, &active(&m), &admins, NOW), Outcome::Passed);
+        // The admin's no outweighs two plain yeses (2 < 3).
+        let no = vec![
+            vote(&m[0], &p, false).unwrap(),
+            vote(&m[2], &p, true).unwrap(),
+        ];
+        assert_eq!(tally(&p, &no, &active(&m), &admins, NOW), Outcome::Rejected);
+        // Three plain members are not an admin: still a head count.
+        let three = vec![
+            vote(&m[2], &p, true).unwrap(),
+            vote(&m[3], &p, true).unwrap(),
+        ];
+        assert!(matches!(
+            tally(&p, &three, &active(&m), &admins, NOW),
+            Outcome::Pending {
+                yes: 3,
+                needed: 4,
+                ..
+            }
+        ));
+        // A plain majority still wins against the admin.
+        let crowd: Vec<_> = m[2..6]
+            .iter()
+            .map(|i| vote(i, &p, true).unwrap())
+            .chain([vote(&m[0], &p, false).unwrap()])
+            .collect();
+        assert_eq!(
+            tally(&p, &crowd, &active(&m), &admins, NOW),
+            Outcome::Passed
+        );
+    }
+
+    #[test]
+    fn one_admin_cannot_strip_another_alone() {
+        let m = ids(5);
+        let admins = BTreeSet::from([m[0].peer_id(), m[1].peer_id()]);
+        let p = propose(
+            &m[0],
+            GroupId([0; 16]),
+            Action::SetAdmin {
+                peer: m[1].peer_id(),
+                admin: false,
+            },
+            NOW,
+        )
+        .unwrap();
+        assert!(matches!(
+            tally(&p, &[], &active(&m), &admins, NOW),
+            Outcome::Pending { .. }
+        ));
+        let votes = vec![
+            vote(&m[2], &p, true).unwrap(),
+            vote(&m[3], &p, true).unwrap(),
+        ];
+        assert_eq!(
+            tally(&p, &votes, &active(&m), &admins, NOW),
+            Outcome::Passed
+        );
+    }
+
     #[test]
     fn majority_passes() {
         let m = ids(5);
@@ -185,7 +334,7 @@ mod tests {
         .unwrap();
         let mut votes = vec![vote(&m[1], &p, true).unwrap()];
         assert!(matches!(
-            tally(&p, &votes, &active(&m), NOW),
+            tally(&p, &votes, &active(&m), &none(), NOW),
             Outcome::Pending {
                 yes: 2,
                 needed: 3,
@@ -193,7 +342,10 @@ mod tests {
             }
         ));
         votes.push(vote(&m[2], &p, true).unwrap());
-        assert_eq!(tally(&p, &votes, &active(&m), NOW), Outcome::Passed);
+        assert_eq!(
+            tally(&p, &votes, &active(&m), &none(), NOW),
+            Outcome::Passed
+        );
     }
 
     #[test]
@@ -209,7 +361,10 @@ mod tests {
         )
         .unwrap();
         let votes: Vec<_> = m[1..].iter().map(|i| vote(i, &p, false).unwrap()).collect();
-        assert_eq!(tally(&p, &votes, &active(&m), NOW), Outcome::Rejected);
+        assert_eq!(
+            tally(&p, &votes, &active(&m), &none(), NOW),
+            Outcome::Rejected
+        );
     }
 
     #[test]
@@ -222,7 +377,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert_eq!(tally(&p, &[], &active(&m), NOW), Outcome::Passed);
+        assert_eq!(tally(&p, &[], &active(&m), &none(), NOW), Outcome::Passed);
     }
 
     #[test]
@@ -247,7 +402,7 @@ mod tests {
             vote(&m[3], &p, false).unwrap(),
         ];
         assert!(matches!(
-            tally(&p, &votes, &active(&m), NOW),
+            tally(&p, &votes, &active(&m), &none(), NOW),
             Outcome::Pending { yes: 2, .. }
         ));
     }
@@ -263,7 +418,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            tally(&p, &[], &active(&m), NOW + VOTE_WINDOW_SECS + 1),
+            tally(&p, &[], &active(&m), &none(), NOW + VOTE_WINDOW_SECS + 1),
             Outcome::Expired
         );
 
@@ -272,7 +427,7 @@ mod tests {
         seen.insert(m[3].peer_id(), NOW - INACTIVE_AFTER_SECS);
         let votes = vec![vote(&m[1], &p, true).unwrap()];
         assert_eq!(
-            tally(&p, &votes, &active_members(&seen, NOW), NOW),
+            tally(&p, &votes, &active_members(&seen, NOW), &none(), NOW),
             Outcome::Passed
         );
     }

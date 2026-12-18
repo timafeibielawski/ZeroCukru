@@ -2,6 +2,7 @@
 //! and the terminal client (`zerocukru-cli`).
 
 pub mod app;
+pub mod archive;
 pub mod media;
 pub mod store;
 #[cfg(test)]

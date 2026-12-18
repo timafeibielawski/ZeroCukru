@@ -20,9 +20,13 @@ pub const VOICE_BITRATE: i32 = 32_000;
 /// Keep sending this many frames after speech stops, so word endings and
 /// short pauses inside a sentence are not cut off.
 const HANGOVER_FRAMES: u32 = 30;
-/// Frames from just before speech is detected, sent first so the start of
-/// the first word is not cut off.
-const PRE_ROLL: usize = 5;
+/// The mic runs this many frames (80 ms) behind, so when speech is
+/// detected the moments before it are still there to fade in from silence:
+/// the first syllable isn't chopped and the gate doesn't pop open.
+const LOOKAHEAD: usize = 4;
+/// Once the hangover runs out, the sound fades away over this many frames
+/// (160 ms) instead of stopping dead.
+const FADE_OUT: u32 = 8;
 const VOICE_PROBABILITY: f32 = 0.5;
 
 /// Decides, frame by frame, whether the microphone is sending. Only what
@@ -35,7 +39,8 @@ pub(crate) struct GateRule {
     /// (0: off). RNNoise removes noise, so what is left is mostly voice.
     pub level: f32,
     pub hangover: u32,
-    pub pre_roll: usize,
+    pub lookahead: usize,
+    pub fade_out: u32,
 }
 
 /// Tuned on speech (`gate_on_speech`): RNNoise's probability alone dropped
@@ -45,7 +50,8 @@ pub(crate) const GATE: GateRule = GateRule {
     voice: VOICE_PROBABILITY,
     level: 0.002,
     hangover: HANGOVER_FRAMES,
-    pre_roll: PRE_ROLL,
+    lookahead: LOOKAHEAD,
+    fade_out: FADE_OUT,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +91,91 @@ impl Gate {
 
     pub fn reset(&mut self) {
         self.hangover = 0;
+    }
+}
+
+/// A gate that fades instead of switching: the mic runs `lookahead`
+/// frames behind; when speech starts, the held frames ramp up from
+/// silence, and when it ends the sound ramps down over `fade_out` frames.
+/// Frames come out with the gain already applied; silent ones are zero.
+pub(crate) struct SoftGate {
+    gate: Gate,
+    /// Delayed frames with the gain at their start and end.
+    held: std::collections::VecDeque<(Vec<f32>, f32, f32)>,
+    fading: u32,
+    open: bool,
+}
+
+impl SoftGate {
+    pub fn new(rule: GateRule) -> Self {
+        Self {
+            gate: Gate::new(rule),
+            held: std::collections::VecDeque::with_capacity(rule.lookahead + 1),
+            fading: 0,
+            open: false,
+        }
+    }
+
+    /// Feeds the newest frame; returns the frame `lookahead` behind it,
+    /// with its gain applied, and whether any of it is audible.
+    pub fn push(&mut self, frame: Vec<f32>, voice: f32, level: f32) -> Option<(Vec<f32>, bool)> {
+        let rule = self.gate.rule;
+        let (g0, g1) = match self.gate.step(voice, level) {
+            Gated::Start => {
+                // Ramp the held frames up from silence, newest loudest.
+                // (A fade-out still running keeps the louder of the two.)
+                let n = self.held.len().max(1) as f32;
+                for (i, h) in self.held.iter_mut().enumerate() {
+                    h.1 = h.1.max(i as f32 / n);
+                    h.2 = h.2.max((i as f32 + 1.0) / n);
+                }
+                self.open = true;
+                self.fading = 0;
+                (1.0, 1.0)
+            }
+            Gated::Send => {
+                self.open = true;
+                (1.0, 1.0)
+            }
+            Gated::Hold => {
+                if self.open {
+                    self.open = false;
+                    self.fading = rule.fade_out;
+                }
+                if self.fading > 0 {
+                    let f = rule.fade_out as f32;
+                    let a = self.fading as f32 / f;
+                    self.fading -= 1;
+                    (a, self.fading as f32 / f)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+        };
+        self.held.push_back((frame, g0, g1));
+        if self.held.len() <= rule.lookahead {
+            return None;
+        }
+        let (mut f, a, b) = self.held.pop_front()?;
+        let audible = a > 0.0 || b > 0.0;
+        if a == 1.0 && b == 1.0 {
+            return Some((f, true));
+        }
+        let n = f.len().max(1) as f32;
+        for (i, s) in f.iter_mut().enumerate() {
+            // Squared ramps sound smoother than straight ones.
+            let t = i as f32 / n;
+            let g = a + (b - a) * t;
+            *s *= g * g;
+        }
+        Some((f, audible))
+    }
+
+    pub fn reset(&mut self) {
+        self.gate.reset();
+        self.held.clear();
+        self.fading = 0;
+        self.open = false;
     }
 }
 
@@ -378,11 +469,7 @@ fn encoder_loop(
     let mut denoise = nnnoiseless::DenoiseState::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut seq: u32 = 0;
-    let mut gate = Gate::new(GATE);
-    // The encoder runs on every frame, talking or not, so its state is
-    // warm when speech starts; only what we send is gated.
-    let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
-        std::collections::VecDeque::with_capacity(GATE.pre_roll + 1);
+    let mut gate = SoftGate::new(GATE);
     let half = nnnoiseless::FRAME_SIZE;
     let mut scratch_in = vec![0f32; half];
     let mut scratch_out = vec![0f32; half];
@@ -409,34 +496,18 @@ fn encoder_loop(
             let level = if muted { 0.0 } else { crate::rms(&frame) };
             settings.mic_level.store(level.to_bits(), Ordering::Relaxed);
             if muted {
-                recent.clear();
                 gate.reset();
                 continue;
             }
-            // Packets of 2 bytes or less are DTX silence; no need to send.
-            let pkt = match encoder.encode(&frame) {
-                Ok(p) if p.len() > 2 => Some(p),
-                _ => None,
+            let Some((out, audible)) = gate.push(frame, voice, level) else {
+                continue;
             };
-            match gate.step(voice, level) {
-                Gated::Hold => {
-                    if let Some(p) = pkt {
-                        if recent.len() == GATE.pre_roll {
-                            recent.pop_front();
-                        }
-                        recent.push_back((seq, p));
-                    }
-                    continue;
-                }
-                Gated::Start => {
-                    for (s, p) in recent.drain(..) {
-                        on_packet(s, p);
-                    }
-                }
-                Gated::Send => {}
-            }
-            if let Some(p) = pkt {
-                on_packet(seq, p);
+            // The encoder sees every frame, silent ones as zeros, so it
+            // stays warm and fades are encoded smoothly. Packets of 2 bytes
+            // or less are DTX silence; no need to send.
+            match encoder.encode(&out) {
+                Ok(p) if audible && p.len() > 2 => on_packet(seq, p),
+                _ => {}
             }
         }
     }
@@ -465,7 +536,8 @@ mod tests {
         let half = nnnoiseless::FRAME_SIZE;
         let (mut sin, mut sout) = (vec![0f32; half], vec![0f32; half]);
         let peak = speech.chunks(FRAME).map(crate::rms).fold(0f32, f32::max);
-        let mut gate = Gate::new(rule);
+        let mut gate = SoftGate::new(rule);
+        let mut speechy = std::collections::VecDeque::new();
         let mut rng = 12345u32;
         let (mut total, mut missed, mut cuts) = (0, 0, 0);
         let mut sent_before = false;
@@ -488,7 +560,13 @@ mod tests {
                     *d = s / 32767.0;
                 }
             }
-            let sent = gate.step(voice, crate::rms(&frame)) != Gated::Hold;
+            speechy.push_back(is_speech);
+            let Some((out, audible)) = gate.push(frame.clone(), voice, crate::rms(&frame)) else {
+                continue;
+            };
+            let is_speech = speechy.pop_front().unwrap_or(false);
+            let _ = out;
+            let sent = audible;
             if is_speech {
                 total += 1;
                 if !sent {
@@ -501,6 +579,40 @@ mod tests {
             sent_before = sent;
         }
         (total, missed, cuts)
+    }
+
+    #[test]
+    fn soft_gate_fades_in_before_speech_and_out_after() {
+        let rule = GateRule {
+            hangover: 2,
+            lookahead: 4,
+            fade_out: 4,
+            ..GATE
+        };
+        let mut g = SoftGate::new(rule);
+        // 10 quiet frames, 3 of speech, 12 quiet; all samples at 1.0.
+        let talk = |i: usize| (10..13).contains(&i);
+        let mut gains = Vec::new();
+        for i in 0..25 {
+            let v = if talk(i) { 1.0 } else { 0.0 };
+            if let Some((f, audible)) = g.push(vec![1.0; 8], v, 0.0) {
+                gains.push((f[0], f[7], audible));
+            }
+        }
+        // Output runs 4 frames behind: output k is input k.
+        assert!(gains[..6].iter().all(|g| !g.2), "{gains:?}");
+        // Frames 6..10 ramp up from silence, strictly rising.
+        let ramp: Vec<f32> = gains[6..10].iter().map(|g| g.0).collect();
+        assert!(ramp.windows(2).all(|w| w[0] < w[1]), "{ramp:?}");
+        assert!(gains[6].0 < 0.05 && gains[9].1 > 0.5, "{gains:?}");
+        // Speech and the hangover at full level, then a fade to silence.
+        assert!(gains[9].1 > 0.9, "{gains:?}");
+        assert!(
+            gains[10..15].iter().all(|g| g.0 == 1.0 && g.1 == 1.0),
+            "{gains:?}"
+        );
+        assert!(gains[15].0 > gains[18].0 && gains[18].2, "{gains:?}");
+        assert!(!gains[20].2, "{gains:?}");
     }
 
     /// Compares gate rules on real speech: ZC_SPEECH_WAV=<16-bit 48 kHz wav>.
@@ -517,7 +629,8 @@ mod tests {
                 GateRule {
                     level: 0.0,
                     hangover: 20,
-                    pre_roll: 3,
+                    lookahead: 3,
+                    fade_out: 1,
                     ..GATE
                 },
             ),

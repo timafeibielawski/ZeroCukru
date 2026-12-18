@@ -9,7 +9,7 @@ blake3 = "1.8.9"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
-zc-core = { version = "1.0.3", path = "../zc-core" }
+zc-core = { version = "1.0.4", path = "../zc-core" }
 zeroize = "1.9.2"
 
 [dev-dependencies]

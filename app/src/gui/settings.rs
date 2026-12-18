@@ -860,15 +860,8 @@ impl Gui {
         ui.add_space(16.0);
         self.updates_notes(ui);
 
-        // Signed at the end of the notes.
         ui.add_space(18.0);
-        note(
-            ui,
-            &format!(
-                "ZeroCukru v{}  ~ zero sugar, all fizz",
-                env!("CARGO_PKG_VERSION")
-            ),
-        );
+        note(ui, "~ zero sugar, all fizz (version's in the corner)");
         ui.add_space(8.0);
     }
 }

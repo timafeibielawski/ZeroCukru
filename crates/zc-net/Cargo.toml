@@ -11,4 +11,4 @@ postcard = { version = "1.2.0", features = ["alloc"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.45"
-zc-core = { version = "1.0.3", path = "../zc-core" }
+zc-core = { version = "1.0.4", path = "../zc-core" }
