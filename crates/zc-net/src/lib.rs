@@ -26,8 +26,11 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
 use tokio::sync::{mpsc, oneshot};
 use zc_core::PeerId;
 
-pub const MAIN_ALPN: &[u8] = b"zerocukru/main/1";
-pub const JOIN_ALPN: &[u8] = b"zerocukru/join/1";
+/// The number at the end is the oldest build we talk to: QUIC refuses a
+/// peer whose number differs before any data flows, both ways. `/2` came in
+/// with 1.0.1, so 1.0.0 and older can't connect. Raise it to cut off builds.
+pub const MAIN_ALPN: &[u8] = b"zerocukru/main/2";
+pub const JOIN_ALPN: &[u8] = b"zerocukru/join/2";
 /// Upper bound on one message; larger data (files) goes through blob transfer.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Upper bound on one reliable media frame (a compressed video frame).
@@ -61,6 +64,21 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 fn net(e: impl std::fmt::Display) -> Error {
     Error::Net(e.to_string())
+}
+
+/// Like [`net`], but explains the one refusal people can fix themselves.
+fn connect_err(e: impl std::fmt::Display) -> Error {
+    let text = e.to_string();
+    // TLS alert 120: they don't speak our protocol number (see MAIN_ALPN).
+    if text.contains("error 120") || text.contains("known protocol") {
+        Error::Net(
+            "they run an older or newer ZeroCukru; both of you need 1.0.1 or later, \
+             so update from the releases page"
+                .into(),
+        )
+    } else {
+        Error::Net(text)
+    }
 }
 
 pub enum Event {
@@ -269,7 +287,7 @@ impl Node {
             .endpoint()
             .connect(addr, MAIN_ALPN)
             .await
-            .map_err(net)?;
+            .map_err(connect_err)?;
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
         tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
         tokio::spawn(read_loop(
@@ -423,7 +441,7 @@ impl Node {
                 .endpoint()
                 .connect(addr, JOIN_ALPN)
                 .await
-                .map_err(net)?;
+                .map_err(connect_err)?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(net)?;
             send.write_all(data).await.map_err(net)?;
             send.finish().map_err(net)?;
@@ -579,6 +597,50 @@ mod tests {
         .await
         .unwrap();
         (id, s.node, s.events, s.media)
+    }
+
+    /// A peer still speaking the 1.0.0 protocol, ready to accept.
+    async fn old_peer() -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        #[derive(Debug, Clone)]
+        struct Old(Arc<std::sync::atomic::AtomicBool>);
+        impl ProtocolHandler for Old {
+            async fn accept(&self, _: Connection) -> std::result::Result<(), AcceptError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(ep)
+            .accept(b"zerocukru/main/1", Old(reached.clone()))
+            .accept(b"zerocukru/join/1", Old(reached.clone()))
+            .spawn();
+        (router, reached)
+    }
+
+    #[tokio::test]
+    async fn builds_before_1_0_1_cannot_connect() {
+        let (old, reached) = old_peer().await;
+        let (_, new, _) = node().await;
+        // New to old: refused, with a message that says why.
+        let old_addr = postcard::to_allocvec(&old.endpoint().addr()).unwrap();
+        let err = new.request_join(&old_addr, b"hi").await.unwrap_err();
+        assert!(err.to_string().contains("update"), "{err}");
+        // Old to new, on either old protocol: refused too.
+        for alpn in [&b"zerocukru/main/1"[..], b"zerocukru/join/1"] {
+            let res = old
+                .endpoint()
+                .connect(new.router.endpoint().addr(), alpn)
+                .await;
+            assert!(res.is_err(), "old build got through on {alpn:?}");
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+        new.shutdown().await;
+        old.shutdown().await.unwrap();
     }
 
     #[tokio::test]

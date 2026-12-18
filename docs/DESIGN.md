@@ -64,6 +64,9 @@ app (egui UI, worn old-web "zero sugar" theme)
 
 - Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
 - All links are QUIC with TLS 1.3, authenticated by peer key.
+- Protocol names (ALPN) end in a number, now `zerocukru/main/2` and
+  `zerocukru/join/2`. Peers with a different number are refused in the TLS
+  handshake, so raising it cuts off old builds. `/2` arrived in 1.0.1.
 - **Only peers whose keys you have accepted can connect** (allowlist). Strangers
   cannot open a connection at all.
 - Direct connections via hole-punching. About 10–20% of pairs (strict NAT,

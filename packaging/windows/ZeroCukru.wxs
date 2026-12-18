@@ -38,7 +38,8 @@
 
     <!-- Installing a new version removes the old one first (one entry in
          Apps, one set of files), keeping the account in %APPDATA%. -->
-    <MajorUpgrade DowngradeErrorMessage="A newer version of ZeroCukru is already installed." />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ZeroCukru is already installed."
+                  AllowSameVersionUpgrades="yes" />
 
     <!-- ZeroCukru may be running hidden in the tray; ask it to quit (its tray
          window treats WM_CLOSE as Quit) so its files can be replaced. -->
