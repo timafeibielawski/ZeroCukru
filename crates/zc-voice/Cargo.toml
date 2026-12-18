@@ -10,3 +10,16 @@ nnnoiseless = { version = "0.5", default-features = false }
 unsafe-libopus = "0.2"
 thiserror = "2.0.21"
 tracing = "0.1.45"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the build (screen capture uses it); here for system-audio
+# loopback while sharing a screen.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+# The `implement` macro for the loopback completion handler needs it by name.
+windows-core = "0.62"

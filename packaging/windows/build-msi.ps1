@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds target\wix\ZeroCukru-<version>-x64.msi, signed if a certificate is configured.
+  Builds target\wix\ZeroCukru-Setup-<version>.msi, signed if a certificate is configured.
 
 .DESCRIPTION
   Requires the WiX CLI (winget install WiXToolset.WiXCLI).
@@ -71,6 +71,14 @@ if (-not $wix) {
 }
 
 Write-Host 'Building release binary...'
+# OpenH264 needs NASM for its fast assembly; without it screen sharing
+# encodes about six times slower, so refuse to build a release without it.
+if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+    $nasmDirs = @("$env:LOCALAPPDATA\bin\NASM", "$env:ProgramFiles\NASM")
+    $found = $nasmDirs | Where-Object { Test-Path (Join-Path $_ 'nasm.exe') } | Select-Object -First 1
+    if (-not $found) { throw 'NASM not found: winget install NASM.NASM' }
+    $env:PATH = "$env:PATH;$found"
+}
 Invoke-Native 'cargo build' { cargo build --release -p zerocukru }
 
 $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
@@ -83,14 +91,23 @@ if ($signed) { Invoke-Sign $cliExe | Out-Null }
 
 $outDir = Join-Path $root 'target\wix'
 New-Item -ItemType Directory -Force $outDir | Out-Null
-$msi = Join-Path $outDir "ZeroCukru-$version-x64.msi"
+$msi = Join-Path $outDir "ZeroCukru-Setup-$version.msi"
 
 Write-Host "Packaging $msi ..."
 $wxs = Join-Path $PSScriptRoot 'ZeroCukru.wxs'
 $license = Join-Path $root 'LICENSE'
 $icon = Join-Path $root 'app\assets\icon.ico'
+$dialogBmp = Join-Path $PSScriptRoot 'setup-dialog.bmp'
+$bannerBmp = Join-Path $PSScriptRoot 'setup-banner.bmp'
+foreach ($ext in 'WixToolset.UI.wixext', 'WixToolset.Util.wixext') {
+    if (-not (& $wix extension list -g | Select-String -SimpleMatch $ext)) {
+        Invoke-Native "adding $ext" { & $wix extension add -g $ext }
+    }
+}
 Invoke-Native 'wix build' {
-    & $wix build $wxs -arch x64 -d "Version=$version" -d "ExePath=$exe" -d "CliExePath=$cliExe" -d "LicensePath=$license" -d "IconPath=$icon" -o $msi
+    & $wix build $wxs -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext `
+        -d "Version=$version" -d "ExePath=$exe" -d "CliExePath=$cliExe" -d "LicensePath=$license" `
+        -d "IconPath=$icon" -d "DialogBmp=$dialogBmp" -d "BannerBmp=$bannerBmp" -o $msi
 }
 
 if ($signed) {

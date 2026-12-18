@@ -80,6 +80,9 @@ your friends' \u{2605} best enjoyed ice cold \u{2605}";
 
 pub struct Gui {
     backend: Handle,
+    /// What the last click asked the backend to do, for tests.
+    #[cfg(test)]
+    last_command: Option<String>,
     screen: Screen,
     profile_exists: bool,
     /// Signing in to an account this PC remembers: no passphrase box.
@@ -143,6 +146,8 @@ impl Gui {
         let saved_name = zerocukru::store::saved_name(&args.data);
         let finding = (!profile_exists).then(|| find_accounts(&ctx));
         Gui {
+            #[cfg(test)]
+            last_command: None,
             backend: backend::spawn(ctx, args),
             screen: Screen::Locked,
             profile_exists,
@@ -179,7 +184,12 @@ impl Gui {
     }
 
     fn command(&mut self, line: impl Into<String>) {
-        self.backend.send(ToBackend::Command(line.into()));
+        let line = line.into();
+        #[cfg(test)]
+        {
+            self.last_command = Some(line.clone());
+        }
+        self.backend.send(ToBackend::Command(line));
     }
 
     fn note(&mut self, text: String, error: bool) {
@@ -970,6 +980,23 @@ impl Gui {
                 };
                 theme::avatar(ui, &m.name, 24.0, talking);
                 ui.add(egui::Label::new(&m.name).truncate());
+                if !m.me
+                    && let Some(link) = self.media.as_ref().and_then(|x| x.link(&m.key))
+                {
+                    let mut tip = format!(
+                        "{:.0} ms, {}",
+                        link.rtt_ms,
+                        if link.direct {
+                            "direct"
+                        } else {
+                            "through a relay server"
+                        }
+                    );
+                    if let Some(loss) = link.loss {
+                        tip.push_str(&format!(", {loss:.1}% of their voice lost"));
+                    }
+                    theme::signal_bars(ui, link.bars()).on_hover_text(tip);
+                }
                 if m.me {
                     ui.label(RichText::new("you").small().color(theme::MUTED));
                     if muted {
@@ -1408,6 +1435,25 @@ impl Gui {
                                 .clicked()
                             {
                                 self.set_fullscreen(ui.ctx(), true);
+                            }
+                            // Only where there is room, so the name stays readable.
+                            if ui.available_width() > 260.0
+                                && let Some(m) = self.media.clone()
+                            {
+                                ui.label(
+                                    RichText::new(format!("{} fps", m.fps()))
+                                        .small()
+                                        .color(theme::MUTED),
+                                )
+                                .on_hover_text(
+                                    "Frames arriving each second (a still picture sends fewer)",
+                                );
+                                theme::meter(ui, (m.screen_level() * 6.0).min(1.0), 50.0)
+                                    .on_hover_text("The stream's sound");
+                                ui.label(
+                                    RichText::new(theme::icon_or(icon::SPEAKER, "sound"))
+                                        .color(theme::MUTED),
+                                );
                             }
                         });
                     });
@@ -2586,6 +2632,80 @@ mod tests {
             right.width() < 300.0,
             "right panel grew to {}",
             right.width()
+        );
+    }
+
+    /// Clicking anywhere on a member's Watch button starts watching.
+    #[test]
+    fn watch_button_answers_clicks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.snapshot = Snapshot {
+            me: "tim".into(),
+            groups: vec![GroupView {
+                name: "cool kids".into(),
+                members: 2,
+            }],
+            current: Some(0),
+            members: vec![member("alice", false), member("tim", true)],
+            ..Default::default()
+        };
+        let _ = frame(&ctx, &mut gui);
+        let (_, right) = frame(&ctx, &mut gui);
+        let mut hits = vec![];
+        let at = |pos: egui::Pos2, pressed: bool| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let run = |gui: &mut Gui, input: egui::RawInput| {
+            let mut out = ctx.run_ui(input, |ui| {
+                gui.toolbar(ui);
+                gui.status_bar(ui);
+                gui.left_panel(ui);
+                gui.right_panel(ui);
+                gui.composer(ui);
+                gui.central(ui);
+            });
+            out.textures_delta.clear();
+        };
+        let mut y = right.top();
+        while y < right.top() + 160.0 {
+            let mut x = right.left();
+            while x < right.right() {
+                gui.last_command = None;
+                let p = egui::pos2(x, y);
+                run(&mut gui, at(p, true));
+                run(&mut gui, at(p, false));
+                if let Some(c) = gui.last_command.take() {
+                    hits.push((x as i32, y as i32, c));
+                }
+                x += 8.0;
+            }
+            y += 4.0;
+        }
+        assert!(
+            hits.iter().any(|h| h.2.starts_with("/watch")),
+            "no click reached Watch"
         );
     }
 }

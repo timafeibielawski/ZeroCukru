@@ -51,6 +51,7 @@ async fn run() -> AppResult<()> {
     let unlocked = unlock(&args)?;
     let config = zc_net::Config {
         use_relays: !args.local,
+        ..Default::default()
     };
     let (mut app, streams) = App::open(&args.data, unlocked, config).await?;
     let zerocukru::app::Streams {

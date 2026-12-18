@@ -67,6 +67,31 @@ impl Encoder {
     }
 
     /// Encodes one 20 ms frame (`FRAME * channels` interleaved samples).
+    /// In-band FEC on or off, and the loss rate (percent) it plans for:
+    /// higher spends more bits on redundancy.
+    pub fn set_fec(&mut self, on: bool, loss_percent: i32) {
+        unsafe {
+            opus_encoder_ctl!(self.st, unsafe_opus::OPUS_SET_INBAND_FEC_REQUEST, on as i32);
+            opus_encoder_ctl!(
+                self.st,
+                unsafe_opus::OPUS_SET_PACKET_LOSS_PERC_REQUEST,
+                loss_percent
+            );
+        }
+    }
+
+    pub fn set_bitrate(&mut self, bitrate: i32) {
+        unsafe {
+            opus_encoder_ctl!(self.st, unsafe_opus::OPUS_SET_BITRATE_REQUEST, bitrate);
+        }
+    }
+
+    pub fn set_dtx(&mut self, on: bool) {
+        unsafe {
+            opus_encoder_ctl!(self.st, unsafe_opus::OPUS_SET_DTX_REQUEST, on as i32);
+        }
+    }
+
     pub fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>> {
         assert_eq!(pcm.len(), FRAME * self.channels, "one 20 ms frame");
         let mut out = vec![0u8; MAX_PACKET];

@@ -24,6 +24,8 @@ use crate::media::{Internal, Media, MediaShared};
 use crate::store::{self, Unlocked};
 
 const INVITE_VALID_SECS: u64 = 7 * 24 * 3600;
+/// Where the network port is kept between runs (in the profile folder).
+pub const PORT_FILE: &str = "net.port";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 /// Messages per sync response, to stay well under the network message limit.
 const SYNC_CHUNK: usize = 100;
@@ -375,7 +377,11 @@ fn describe(action: &Action) -> String {
 }
 
 impl App {
-    pub async fn open(dir: &Path, unlocked: Unlocked, net: Config) -> AppResult<(App, Streams)> {
+    pub async fn open(
+        dir: &Path,
+        unlocked: Unlocked,
+        mut net: Config,
+    ) -> AppResult<(App, Streams)> {
         let Unlocked {
             identity,
             storage_key: key,
@@ -415,7 +421,21 @@ impl App {
             node,
             events,
             media: media_rx,
-        } = Node::spawn(&identity.secret(), net).await?;
+        } = {
+            // The same port each run, so friends' saved addresses for us
+            // keep working without relays or lookups.
+            let port_file = dir.join(PORT_FILE);
+            if net.port.is_none() {
+                net.port = std::fs::read_to_string(&port_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok());
+            }
+            let spawned = Node::spawn(&identity.secret(), net).await?;
+            if let Some(p) = spawned.node.port() {
+                let _ = std::fs::write(&port_file, p.to_string());
+            }
+            spawned
+        };
         let (internal, internal_rx) = tokio::sync::mpsc::unbounded_channel();
         let media = Media::new(
             node.clone(),
@@ -1208,21 +1228,48 @@ impl App {
                 let _ = reply.send(postcard::to_allocvec(&resp)?);
                 vec![line]
             }
-            Event::Message { from, data } => match postcard::from_bytes(&data) {
-                Ok(Wire::Mls(bytes)) => self.process_mls(from, bytes, 0),
-                Ok(Wire::MlsBatch(list)) => list
-                    .into_iter()
-                    .flat_map(|b| self.process_mls(from, b, 0))
-                    .collect(),
-                Ok(Wire::CatchUp { group, epoch }) => {
-                    self.catch_up(from, group, epoch);
-                    vec![]
-                }
-                Err(_) => vec![],
-            },
+            Event::Message { from, data } => {
+                self.refresh_addr(from);
+                self.on_wire(from, data)
+            }
         };
         self.save()?;
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn node_port(&self) -> Option<u16> {
+        self.node.port()
+    }
+
+    /// Notes where a member reached us from, so we can find them again
+    /// (saved with the rest of the state).
+    fn refresh_addr(&mut self, from: PeerId) {
+        for st in self.groups.values_mut() {
+            if !st.joined.contains_key(&from) {
+                continue;
+            }
+            let stored = st.addrs.get(&from).map(|v| v.as_slice());
+            if let Some(a) = self.node.refreshed_addr(&from, stored) {
+                self.node.remember_addr(from, &a);
+                st.addrs.insert(from, a);
+            }
+        }
+    }
+
+    fn on_wire(&mut self, from: PeerId, data: Vec<u8>) -> Vec<String> {
+        match postcard::from_bytes(&data) {
+            Ok(Wire::Mls(bytes)) => self.process_mls(from, bytes, 0),
+            Ok(Wire::MlsBatch(list)) => list
+                .into_iter()
+                .flat_map(|b| self.process_mls(from, b, 0))
+                .collect(),
+            Ok(Wire::CatchUp { group, epoch }) => {
+                self.catch_up(from, group, epoch);
+                vec![]
+            }
+            Err(_) => vec![],
+        }
     }
 
     fn accept_join(&mut self, from: PeerId, data: &[u8]) -> AppResult<JoinResponse> {
@@ -1627,7 +1674,8 @@ impl App {
                 other => q = quality_from(other),
             }
         }
-        self.media
+        let no_sound = self
+            .media
             .start_share(g, source, q)
             .map_err(|e| format!("can't share: {e}"))?;
         let me = self.peer_id();
@@ -1643,10 +1691,15 @@ impl App {
             Source::Window(_) => "a window",
             _ => "your screen",
         };
-        Ok(vec![format!(
-            "Sharing {what} at {}. Members can click Watch.",
+        let mut lines = vec![format!(
+            "Sharing {what} at {} with its sound. Members can click Watch.",
             q.label()
-        )])
+        )];
+        if let Some(e) = no_sound {
+            lines[0] = format!("Sharing {what} at {}. Members can click Watch.", q.label());
+            lines.push(format!("Sharing without sound: {e}"));
+        }
+        Ok(lines)
     }
 
     fn share_off(&mut self) -> Vec<String> {

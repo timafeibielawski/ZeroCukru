@@ -7,13 +7,17 @@
 
 mod device;
 mod jitter;
+#[cfg(windows)]
+pub mod loopback;
 mod mixer;
 pub mod opus;
 pub mod resample;
+#[doc(hidden)]
+pub mod sim;
 mod vhs;
 
 pub use device::{Audio, AudioSettings};
-pub use jitter::JitterBuffer;
+pub use jitter::{JitterBuffer, JitterConfig, JitterStats};
 pub use mixer::{Mixer, TrackKey, TrackKind};
 pub use opus::{Decoder, Encoder, FRAME, Mode, SAMPLE_RATE};
 

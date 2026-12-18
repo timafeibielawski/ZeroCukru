@@ -11,6 +11,8 @@ use crate::vhs::Vhs;
 pub enum TrackKind {
     Voice,
     Radio,
+    /// The sound of a screen share being watched.
+    Screen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +83,7 @@ impl Mixer {
                     let (gain, bus) = match key.kind {
                         TrackKind::Voice => (self.voice_volume, &mut voices),
                         TrackKind::Radio => (self.radio_volume, &mut out),
+                        TrackKind::Screen => (self.voice_volume, &mut out),
                     };
                     if !self.deafened {
                         for (o, s) in bus.iter_mut().zip(pcm) {

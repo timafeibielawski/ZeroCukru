@@ -27,8 +27,60 @@ const QUIET: f32 = 0.01;
 /// How fast the delay floor creeps up, per packet, so a route that got
 /// slower is learned (1 ms a second).
 const FLOOR_CREEP_MS: f64 = 0.02;
-/// How fast a delay spike is forgotten, per packet (half-life about 9 s).
-const PEAK_DECAY: f64 = 0.9985;
+/// How fast a delay spike is forgotten, per packet (half-life about 3 s);
+/// tuned in the voice simulator.
+const PEAK_DECAY: f64 = 0.995;
+
+/// How the buffer sizes itself; the default is what calls use, the others
+/// are for comparing approaches in the network simulator.
+#[derive(Clone, Copy, Debug)]
+pub struct JitterConfig {
+    /// Least frames held before playing.
+    pub min_frames: usize,
+    /// Most frames the target may grow to.
+    pub max_frames: usize,
+    /// Kept on top of the measured jitter, in ms.
+    pub margin_ms: f64,
+    /// Off: always `min_frames`, as before 0.2.1.
+    pub adaptive: bool,
+    /// Per packet; how slowly a delay spike is forgotten.
+    pub peak_decay: f64,
+    /// When the buffer runs dry, cover the gap and wait for the late packet
+    /// instead of skipping past it (the buffer grows; quiet frames are let
+    /// go later to shrink it again).
+    pub wait_for_late: bool,
+    /// Frames over the target before quiet frames are let go.
+    pub drain_slack: usize,
+}
+
+impl Default for JitterConfig {
+    fn default() -> Self {
+        Self {
+            min_frames: MIN_TARGET,
+            max_frames: MAX_TARGET,
+            margin_ms: 10.0,
+            adaptive: true,
+            peak_decay: PEAK_DECAY,
+            wait_for_late: true,
+            drain_slack: 0,
+        }
+    }
+}
+
+/// What happened to each 20 ms of playout.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JitterStats {
+    /// Frames played from their own packet.
+    pub played: u64,
+    /// Lost frames rebuilt from the next packet's redundancy.
+    pub fec: u64,
+    /// Lost frames guessed by concealment.
+    pub concealed: u64,
+    /// Frames dropped to cut delay.
+    pub skipped: u64,
+    /// Packets that came after their turn.
+    pub late: u64,
+}
 
 pub struct JitterBuffer {
     packets: BTreeMap<u32, (Instant, Vec<u8>)>,
@@ -43,10 +95,20 @@ pub struct JitterBuffer {
     floor: f64,
     /// How far above the floor packets have arrived lately.
     peak: f64,
+    config: JitterConfig,
+    stats: JitterStats,
+    last_played: Option<u32>,
+    slot: Option<u32>,
+    /// Set when a pull only covered a gap while waiting: it filled no slot.
+    slot_hint: Option<()>,
 }
 
 impl JitterBuffer {
     pub fn new() -> crate::Result<Self> {
+        Self::with_config(JitterConfig::default())
+    }
+
+    pub fn with_config(config: JitterConfig) -> crate::Result<Self> {
         Ok(Self {
             packets: BTreeMap::new(),
             next: None,
@@ -56,25 +118,50 @@ impl JitterBuffer {
             epoch: None,
             floor: 0.0,
             peak: 0.0,
+            config,
+            stats: JitterStats::default(),
+            last_played: None,
+            slot: None,
+            slot_hint: None,
         })
+    }
+
+    pub fn stats(&self) -> JitterStats {
+        self.stats
+    }
+
+    /// The sequence number of the frame the last pull played, if it came
+    /// from a packet (its own, or redundancy in the next one).
+    pub fn last_played(&self) -> Option<u32> {
+        self.last_played
+    }
+
+    /// The sequence number whose 20 ms the last pull filled, played,
+    /// rebuilt or guessed.
+    pub fn last_slot(&self) -> Option<u32> {
+        self.slot
     }
 
     pub fn push(&mut self, seq: u32, packet: Vec<u8>) {
         self.push_at(seq, packet, Instant::now());
     }
 
-    fn push_at(&mut self, seq: u32, packet: Vec<u8>, now: Instant) {
+    pub fn push_at(&mut self, seq: u32, packet: Vec<u8>, now: Instant) {
         if let Some(last) = self.last
             && seq <= last
         {
             if last - seq < RESTART_GAP {
-                return; // too late
+                self.stats.late += 1;
+                return;
             }
             // The sender started a new session.
             self.packets.clear();
             self.next = None;
             self.last = None;
             self.epoch = None;
+        }
+        if self.packets.contains_key(&seq) {
+            return;
         }
         self.measure(seq, now);
         self.packets.insert(seq, (now, packet));
@@ -90,45 +177,63 @@ impl JitterBuffer {
     fn measure(&mut self, seq: u32, now: Instant) {
         let (t0, s0) = *self.epoch.get_or_insert((now, seq));
         let frames = seq.wrapping_sub(s0) as i32 as f64;
-        let delay = now.duration_since(t0).as_secs_f64() * 1000.0 - frames * FRAME_MS;
+        let delay = if now >= t0 {
+            now.duration_since(t0).as_secs_f64() * 1000.0
+        } else {
+            -(t0.duration_since(now).as_secs_f64() * 1000.0)
+        } - frames * FRAME_MS;
         if self.packets.is_empty() && self.next.is_none() && self.peak == 0.0 {
             self.floor = delay;
         }
         self.floor = (self.floor + FLOOR_CREEP_MS).min(delay);
-        self.peak = (delay - self.floor).max(self.peak * PEAK_DECAY);
+        self.peak = (delay - self.floor).max(self.peak * self.config.peak_decay);
     }
 
     /// Frames to hold before playing.
     pub fn target(&self) -> usize {
-        (((self.peak + 10.0) / FRAME_MS).ceil() as usize).clamp(MIN_TARGET, MAX_TARGET)
+        let c = &self.config;
+        if !c.adaptive {
+            return c.min_frames;
+        }
+        (((self.peak + c.margin_ms) / FRAME_MS).ceil() as usize).clamp(c.min_frames, c.max_frames)
     }
 
     /// The next 20 ms of stereo audio, or `None` while the sender is silent.
     pub fn pull(&mut self) -> Option<Vec<f32>> {
-        let out = self.pull_inner();
+        self.pull_at(Instant::now())
+    }
+
+    pub fn pull_at(&mut self, now: Instant) -> Option<Vec<f32>> {
+        self.last_played = None;
+        let out = self.pull_inner(now);
+        let before = self.slot_hint.take();
+        self.slot = if out.is_some() && before.is_none() {
+            self.next.map(|n| n.wrapping_sub(1))
+        } else {
+            None
+        };
         if let Some(n) = self.next {
             self.last = Some(n.wrapping_sub(1));
         }
         out
     }
 
-    fn ready_to_start(&self) -> bool {
+    fn ready_to_start(&self, now: Instant) -> bool {
         let target = self.target();
         if self.packets.len() >= target {
             return true;
         }
         // A short "ok" may never fill the buffer: play it once it has waited
         // as long as a full buffer would.
-        self.packets
-            .values()
-            .next()
-            .is_some_and(|(at, _)| at.elapsed().as_secs_f64() * 1000.0 >= target as f64 * FRAME_MS)
+        self.packets.values().next().is_some_and(|(at, _)| {
+            now.saturating_duration_since(*at).as_secs_f64() * 1000.0 >= target as f64 * FRAME_MS
+        })
     }
 
-    fn pull_inner(&mut self) -> Option<Vec<f32>> {
+    fn pull_inner(&mut self, now: Instant) -> Option<Vec<f32>> {
         let n = match self.next {
             Some(n) => n,
-            None if self.ready_to_start() => *self.packets.keys().next()?,
+            None if self.ready_to_start(now) => *self.packets.keys().next()?,
             None => return None,
         };
         if let Some((_, p)) = self.packets.remove(&n) {
@@ -138,11 +243,18 @@ impl JitterBuffer {
             // Behind by more than the buffer needs: let a quiet moment go.
             let held = self.packets.len();
             let target = self.target();
-            let skip = held > target + 2 && crate::rms(&pcm) < QUIET || held > MAX_TARGET + 5;
+            let max = self.config.max_frames;
+            let slack = self.config.drain_slack;
+            let skip = held > target + slack && crate::rms(&pcm) < QUIET || held > max + 5;
             if skip && let Some((_, p)) = self.packets.remove(&n.wrapping_add(1)) {
                 self.next = Some(n.wrapping_add(2));
+                self.stats.skipped += 1;
+                self.stats.played += 1;
+                self.last_played = Some(n.wrapping_add(1));
                 return Some(self.decoder.decode(Some(&p), false));
             }
+            self.stats.played += 1;
+            self.last_played = Some(n);
             return Some(pcm);
         }
         if let Some((&k, _)) = self.packets.first_key_value() {
@@ -150,19 +262,33 @@ impl JitterBuffer {
                 let (_, p) = self.packets.remove(&k)?;
                 self.next = Some(k.wrapping_add(1));
                 self.concealed = 0;
+                self.stats.played += 1;
+                self.last_played = Some(k);
                 return Some(self.decoder.decode(Some(&p), false));
             }
             // Lost packet: recover it from the next one's FEC if we have it.
             let out = match self.packets.get(&n.wrapping_add(1)) {
-                Some((_, p)) => self.decoder.decode(Some(p), true),
-                None => self.decoder.decode(None, false),
+                Some((_, p)) => {
+                    self.stats.fec += 1;
+                    self.last_played = Some(n);
+                    self.decoder.decode(Some(p), true)
+                }
+                None => {
+                    self.stats.concealed += 1;
+                    self.decoder.decode(None, false)
+                }
             };
             self.next = Some(n.wrapping_add(1));
             return Some(out);
         }
         if self.concealed < MAX_CONCEAL {
             self.concealed += 1;
-            self.next = Some(n.wrapping_add(1));
+            self.stats.concealed += 1;
+            if self.config.wait_for_late {
+                self.slot_hint = Some(());
+            } else {
+                self.next = Some(n.wrapping_add(1));
+            }
             return Some(self.decoder.decode(None, false));
         }
         self.next = None;

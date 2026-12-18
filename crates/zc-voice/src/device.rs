@@ -52,6 +52,15 @@ impl Audio {
     /// Opens the default microphone and speakers. `on_packet(seq, opus)` is
     /// called for every 20 ms of speech; silence sends nothing.
     pub fn start(on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static) -> Result<Audio> {
+        Self::open(Some(Box::new(on_packet)))
+    }
+
+    /// Speakers only, no microphone: for watching a share outside a call.
+    pub fn playback() -> Result<Audio> {
+        Self::open(None)
+    }
+
+    fn open(on_packet: Option<OnPacket>) -> Result<Audio> {
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let settings = Arc::new(AudioSettings::default());
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -102,35 +111,21 @@ fn dev(e: impl std::fmt::Display) -> Error {
     Error::Device(e.to_string())
 }
 
+type OnPacket = Box<dyn FnMut(u32, Vec<u8>) + Send + 'static>;
+
 fn open_streams(
     mixer: Arc<Mutex<Mixer>>,
     settings: Arc<AudioSettings>,
-    on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
-) -> Result<(cpal::Stream, cpal::Stream)> {
+    on_packet: Option<OnPacket>,
+) -> Result<(Option<cpal::Stream>, cpal::Stream)> {
     let host = cpal::default_host();
-    let input = host
-        .default_input_device()
-        .ok_or_else(|| dev("no microphone found"))?;
     let output = host
         .default_output_device()
         .ok_or_else(|| dev("no speakers or headphones found"))?;
-
-    let in_cfg = input.default_input_config().map_err(dev)?;
-    let in_rate = in_cfg.sample_rate();
-    let in_ch = in_cfg.channels() as usize;
-    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
-    let in_stream = match in_cfg.sample_format() {
-        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), in_ch, pcm_tx),
-        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), in_ch, pcm_tx),
-        f => Err(dev(format!("unsupported microphone format {f:?}"))),
-    }?;
-    std::thread::Builder::new()
-        .name("zc-voice-encoder".into())
-        .spawn(move || encoder_loop(pcm_rx, in_rate, settings, on_packet))
-        .map_err(dev)?;
-
+    let in_stream = match on_packet {
+        Some(on_packet) => Some(open_input(&host, settings, on_packet)?),
+        None => None,
+    };
     let out_cfg = output.default_output_config().map_err(dev)?;
     let out_ch = out_cfg.channels() as usize;
     let out_rate = out_cfg.sample_rate();
@@ -149,9 +144,38 @@ fn open_streams(
         }
         f => Err(dev(format!("unsupported speaker format {f:?}"))),
     }?;
-    in_stream.play().map_err(dev)?;
+    if let Some(s) = &in_stream {
+        s.play().map_err(dev)?;
+    }
     out_stream.play().map_err(dev)?;
     Ok((in_stream, out_stream))
+}
+
+fn open_input(
+    host: &cpal::Host,
+    settings: Arc<AudioSettings>,
+    on_packet: OnPacket,
+) -> Result<cpal::Stream> {
+    let input = host
+        .default_input_device()
+        .ok_or_else(|| dev("no microphone found"))?;
+    let in_cfg = input.default_input_config().map_err(dev)?;
+    let in_rate = in_cfg.sample_rate();
+    let in_ch = in_cfg.channels() as usize;
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<f32>>();
+    let in_stream = match in_cfg.sample_format() {
+        SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), in_ch, pcm_tx),
+        SampleFormat::I16 => build_input::<i16>(&input, in_cfg.config(), in_ch, pcm_tx),
+        SampleFormat::U16 => build_input::<u16>(&input, in_cfg.config(), in_ch, pcm_tx),
+        SampleFormat::I32 => build_input::<i32>(&input, in_cfg.config(), in_ch, pcm_tx),
+        f => Err(dev(format!("unsupported microphone format {f:?}"))),
+    }?;
+    std::thread::Builder::new()
+        .name("zc-voice-encoder".into())
+        .spawn(move || encoder_loop(pcm_rx, in_rate, settings, on_packet))
+        .map_err(dev)?;
+
+    Ok(in_stream)
 }
 
 fn build_input<T>(

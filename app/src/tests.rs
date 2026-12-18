@@ -13,10 +13,14 @@ struct Peer {
     app: Arc<Mutex<App>>,
     out: mpsc::UnboundedReceiver<String>,
     dir: tempfile::TempDir,
+    driver: tokio::task::JoinHandle<()>,
 }
 
 async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
-    let config = zc_net::Config { use_relays: false };
+    let config = zc_net::Config {
+        use_relays: false,
+        ..Default::default()
+    };
     let (app, streams) = App::open(dir.path(), unlocked, config).await.unwrap();
     let crate::app::Streams {
         mut events,
@@ -26,7 +30,7 @@ async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
     let app = Arc::new(Mutex::new(app));
     let (tx, out) = mpsc::unbounded_channel();
     let driver = app.clone();
-    tokio::spawn(async move {
+    let driver_task = tokio::spawn(async move {
         loop {
             let lines = tokio::select! {
                 Some(ev) = events.recv() => driver.lock().await.handle(ev),
@@ -42,7 +46,12 @@ async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
             }
         }
     });
-    Peer { app, out, dir }
+    Peer {
+        app,
+        out,
+        dir,
+        driver: driver_task,
+    }
 }
 
 async fn peer() -> Peer {
@@ -53,7 +62,15 @@ async fn peer() -> Peer {
 
 /// Restarts a peer that was already shut down, from its saved profile.
 async fn reopen(p: Peer) -> Peer {
-    let dir = p.dir;
+    let Peer {
+        app, dir, driver, ..
+    } = p;
+    // The driver and the app keep each other alive; stop the driver so the
+    // old node (and its port) really goes away, as when a process exits.
+    driver.abort();
+    let _ = driver.await;
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let unlocked = store::unlock(dir.path(), "pw").unwrap();
     let p = start(dir, unlocked).await;
     p.app.lock().await.startup_sync().unwrap();
@@ -114,6 +131,36 @@ fn ticket(lines: &[String]) -> String {
         .find(|l| l.starts_with("zc1"))
         .expect("no ticket in output")
         .to_string()
+}
+
+/// Both members restart (new processes, no relays or lookups): they still
+/// find each other, because each keeps its port and saves where the other
+/// last reached it from.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_restart_and_still_meet() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    alice.cmd("/create pair").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"pair\"").await;
+    bob.cmd("first").await;
+    alice.expect("first").await;
+    alice.cmd("second").await;
+    bob.expect("second").await;
+
+    alice.app.lock().await.shutdown().await;
+    bob.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = std::fs::read_to_string(alice.dir.path().join(crate::app::PORT_FILE)).unwrap();
+    let mut alice = reopen(alice).await;
+    let mut bob = reopen(bob).await;
+    let after = alice.app.lock().await.node_port();
+    assert_eq!(after, before.trim().parse().ok(), "kept its port");
+    alice.cmd("after both restarted").await;
+    bob.expect("after both restarted").await;
+    bob.cmd("and back").await;
+    alice.expect("and back").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

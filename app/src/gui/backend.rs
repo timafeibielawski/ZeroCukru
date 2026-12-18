@@ -161,6 +161,7 @@ async fn run(
 fn config(args: &Args) -> zc_net::Config {
     zc_net::Config {
         use_relays: !args.local,
+        ..Default::default()
     }
 }
 

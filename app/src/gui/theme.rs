@@ -83,6 +83,7 @@ pub mod icon {
     pub const MIC_OFF: char = '\u{EC54}';
     pub const HEADPHONES: char = '\u{E7F6}';
     pub const SPEAKER_OFF: char = '\u{E74F}';
+    pub const SPEAKER: char = '\u{E767}';
     pub const HANG_UP: char = '\u{E778}';
     pub const SCREEN: char = '\u{E7F4}';
     pub const STOP: char = '\u{E71A}';
@@ -1196,6 +1197,27 @@ pub fn badge(ui: &mut Ui, left: &str, right: &str, right_fill: Color32) -> Respo
         b,
         INK,
     );
+    resp
+}
+
+/// Signal-strength bars (0-3 lit), like an old phone's, for a link.
+pub fn signal_bars(ui: &mut Ui, lit: u8) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 12.0), Sense::hover());
+    let colour = match lit {
+        3 => TALKING,
+        2 => GOLD,
+        _ => ERROR,
+    };
+    let painter = ui.painter();
+    for i in 0..3u8 {
+        let h = 4.0 + 4.0 * i as f32;
+        let x = rect.left() + i as f32 * 5.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - h),
+            Pos2::new(x + 3.0, rect.bottom()),
+        );
+        painter.rect_filled(bar, 0.0, if i < lit.max(1) { colour } else { QUIET });
+    }
     resp
 }
 

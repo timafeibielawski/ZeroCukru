@@ -148,7 +148,14 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
     unlock(dir, passphrase).map_err(|_| "That passphrase isn't right.")?;
     // The key file first: once it is gone nothing left can be opened, even
     // if a later step fails.
-    for name in [KEY_FILE, DEVICE_FILE, STATE_FILE, NAME_FILE, "audio.prefs"] {
+    for name in [
+        KEY_FILE,
+        DEVICE_FILE,
+        STATE_FILE,
+        NAME_FILE,
+        "audio.prefs",
+        crate::app::PORT_FILE,
+    ] {
         for path in [dir.join(name), dir.join(name).with_extension("tmp")] {
             match fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),

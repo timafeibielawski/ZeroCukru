@@ -91,11 +91,17 @@ pub struct Config {
     /// Use public relays and address lookup. Off for local tests, which then
     /// connect over direct addresses only.
     pub use_relays: bool,
+    /// UDP port to listen on, so friends who remember our address still
+    /// find us after a restart; a random one if taken or `None`.
+    pub port: Option<u16>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { use_relays: true }
+        Self {
+            use_relays: true,
+            port: None,
+        }
     }
 }
 
@@ -138,16 +144,34 @@ impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
     /// id equals our [`PeerId`].
     pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
-        let builder = if config.use_relays {
-            Endpoint::builder(presets::N0)
-        } else {
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        let builder = |port: Option<u16>| -> Result<_> {
+            let b = if config.use_relays {
+                Endpoint::builder(presets::N0)
+            } else {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            };
+            let b = b.secret_key(SecretKey::from_bytes(secret));
+            Ok(match port {
+                Some(p) => b
+                    .clear_ip_transports()
+                    .bind_addr(format!("0.0.0.0:{p}").as_str())
+                    .map_err(net)?
+                    .bind_addr("[::]:0")
+                    .map_err(net)?,
+                None => b,
+            })
         };
-        let endpoint = builder
-            .secret_key(SecretKey::from_bytes(secret))
-            .bind()
-            .await
-            .map_err(net)?;
+        let endpoint = match config.port {
+            Some(p) => match builder(Some(p))?.bind().await {
+                Ok(e) => e,
+                // Taken (another app, or a second copy of ours): any port.
+                Err(e) => {
+                    tracing::debug!("port {p} unavailable: {e}");
+                    builder(None)?.bind().await.map_err(net)?
+                }
+            },
+            None => builder(None)?.bind().await.map_err(net)?,
+        };
         let (tx, rx) = mpsc::channel(256);
         let (media_tx, media_rx) = mpsc::channel(MEDIA_QUEUE);
         let shared = Arc::new(Shared::default());
@@ -173,6 +197,16 @@ impl Node {
             events: rx,
             media: media_rx,
         })
+    }
+
+    /// The UDP port we listen on (IPv4).
+    pub fn port(&self) -> Option<u16> {
+        self.router
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.port())
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -252,6 +286,53 @@ impl Node {
         if let Ok(a) = decode_addr(addr) {
             self.shared.addrs.lock().unwrap().insert(peer, a);
         }
+    }
+
+    /// How we currently reach a peer, if connected.
+    pub fn link(&self, peer: &PeerId) -> Option<LinkInfo> {
+        let conn = self.open_connection(peer)?;
+        let paths = conn.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        Some(LinkInfo {
+            rtt: path.rtt(),
+            direct: path.is_ip(),
+        })
+    }
+
+    /// Where a connected peer is right now, merged into what we had saved
+    /// for them (`stored`). `Some` only when it differs, so callers save
+    /// only real changes. Keeps friends reachable after their address or
+    /// port changes, without relays or lookups.
+    pub fn refreshed_addr(&self, peer: &PeerId, stored: Option<&[u8]>) -> Option<Vec<u8>> {
+        let conn = self.open_connection(peer)?;
+        let paths = conn.paths();
+        let ips: Vec<iroh::TransportAddr> = paths
+            .iter()
+            .map(|p| p.remote_addr().clone())
+            .filter(|a| a.is_ip())
+            .collect();
+        if ips.is_empty() {
+            return None;
+        }
+        let old = stored.and_then(|b| decode_addr(b).ok());
+        // Fresh direct addresses replace the old ones; relays are kept.
+        let relays = old
+            .iter()
+            .flat_map(|a| a.addrs.iter().filter(|t| t.is_relay()).cloned())
+            .chain(
+                paths
+                    .iter()
+                    .map(|p| p.remote_addr().clone())
+                    .filter(|a| a.is_relay()),
+            );
+        let new = EndpointAddr::from_parts(
+            PublicKey::from_bytes(&peer.0).ok()?,
+            ips.into_iter().chain(relays),
+        );
+        if old.as_ref() == Some(&new) {
+            return None;
+        }
+        postcard::to_allocvec(&new).ok()
     }
 
     fn open_connection(&self, peer: &PeerId) -> Option<Connection> {
@@ -437,6 +518,14 @@ impl ProtocolHandler for MainProtocol {
     }
 }
 
+/// The path a connection uses right now.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkInfo {
+    pub rtt: Duration,
+    /// Straight to the peer (otherwise through a relay server).
+    pub direct: bool,
+}
+
 #[derive(Debug, Clone)]
 struct JoinProtocol {
     events: mpsc::Sender<Event>,
@@ -480,10 +569,32 @@ mod tests {
 
     async fn node_with_media() -> (Identity, Node, mpsc::Receiver<Event>, mpsc::Receiver<Media>) {
         let id = Identity::generate().unwrap();
-        let s = Node::spawn(&id.secret(), Config { use_relays: false })
-            .await
-            .unwrap();
+        let s = Node::spawn(
+            &id.secret(),
+            Config {
+                use_relays: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         (id, s.node, s.events, s.media)
+    }
+
+    #[tokio::test]
+    async fn keeps_its_port_after_a_restart() {
+        let id = Identity::generate().unwrap();
+        let config = |port| Config {
+            use_relays: false,
+            port,
+        };
+        let s = Node::spawn(&id.secret(), config(None)).await.unwrap();
+        let port = s.node.port().unwrap();
+        s.node.shutdown().await;
+        drop(s);
+        let s = Node::spawn(&id.secret(), config(Some(port))).await.unwrap();
+        assert_eq!(s.node.port(), Some(port));
+        s.node.shutdown().await;
     }
 
     #[tokio::test]

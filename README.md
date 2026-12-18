@@ -28,9 +28,12 @@ Known gaps are listed in [docs/DESIGN.md §16](docs/DESIGN.md#16-milestones).
 
 ## Test it with a friend (Windows)
 
-1. Both install `ZeroCukru-<version>-x64.msi` (from a release, or build it as
-   below). It is unsigned, so Windows SmartScreen warns: click **More info →
-   Run anyway**. Allow the firewall prompt on first start.
+1. Both download `ZeroCukru-Setup-<version>.msi` from the
+   [latest release](https://github.com/timafeibielawski/ZeroCukru/releases),
+   open it and click **Next**, **Install**, **Finish** (no admin needed). It
+   is unsigned, so Windows SmartScreen warns: click **More info → Run
+   anyway**. Allow the firewall prompt on first start. Installing a newer
+   version over it keeps your account.
 2. Both open ZeroCukru and **Create account** with a username and a
    passphrase. With **Keep me signed in** ticked, the PC signs you in by
    itself. To use your account on another PC, open your name in the toolbar,
@@ -72,7 +75,9 @@ The terminal client takes the same options; `/help` lists its commands.
 
 ## Build and test
 
-Rust 1.88+ and, on Windows, the Visual Studio C++ build tools (for OpenH264).
+Rust 1.88+, the Visual Studio C++ build tools and NASM (`winget install
+NASM.NASM`, on PATH) for OpenH264. Without NASM it still builds, but screen
+sharing encodes about six times slower.
 Building on Linux is unsupported; if you try, install the ALSA, PipeWire/X11
 and Wayland development packages.
 
@@ -89,9 +94,11 @@ wix eula accept wix7
 powershell -ExecutionPolicy Bypass -File .\packaging\windows\build-msi.ps1
 ```
 
-This builds `target\wix\ZeroCukru-<version>-x64.msi`: a per-user install (no
-admin needed) into `%LOCALAPPDATA%\Programs\ZeroCukru`, with a Start-menu
-shortcut and `zerocukru-cli` on PATH. Uninstalling keeps your profile in
+This builds `target\wix\ZeroCukru-Setup-<version>.msi`: a two-click,
+per-user install (no admin needed) into `%LOCALAPPDATA%\Programs\ZeroCukru`,
+with Start-menu and desktop shortcuts, `zerocukru-cli` on PATH and a
+"Launch ZeroCukru" box at the end. Its artwork comes from
+[make_setup_art.py](packaging/windows/make_setup_art.py). Uninstalling keeps your profile in
 `%APPDATA%\ZeroCukru`. To sign the exe and MSI, see the header of
 [build-msi.ps1](packaging/windows/build-msi.ps1).
 

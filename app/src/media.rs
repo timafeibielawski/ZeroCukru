@@ -25,12 +25,32 @@ use crate::AppResult;
 const KIND_VOICE: u8 = 1;
 const KIND_RADIO: u8 = 2;
 const KIND_KEYFRAME: u8 = 3;
+/// Voice with copies of the previous frames in front, for links that lose
+/// packets: `count`, then per copy a 2-byte length and the packet, oldest
+/// first, then the current packet.
+const KIND_VOICE_RED: u8 = 4;
+/// A listener's report to a speaker: lost packets per thousand (2 bytes).
+const KIND_REPORT: u8 = 5;
+/// The sound of a screen share (Opus music), to its viewers.
+const KIND_SCREEN_AUDIO: u8 = 6;
+/// Copies of earlier frames carried at most.
+const MAX_REDUNDANCY: usize = 2;
+/// How often listeners report.
+const REPORT_EVERY: Duration = Duration::from_secs(1);
+/// A gap in sequence numbers longer than this is a pause in speech (the
+/// voice gate), not loss.
+const SPEECH_GAP: u32 = 10;
 /// kind (1) + group tag (4) + sequence number (4).
 const AUDIO_HEADER: usize = 9;
 /// group tag (4) + sequence number (4) + keyframe flag (1).
 const FRAME_HEADER: usize = 9;
 /// Frames queued per viewer before we skip to the next keyframe.
-const VIEWER_QUEUE: usize = 3;
+const VIEWER_QUEUE: usize = 8;
+/// Over this many frames queued, a viewer's link is falling behind and the
+/// bitrate steps down before frames have to be dropped.
+const QUEUE_BACKOFF: usize = 3;
+/// How long all links must keep up before the bitrate steps back up.
+const RATE_RECOVER: Duration = Duration::from_millis(1500);
 const MAX_FILE_HEADER: usize = 1024;
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -46,6 +66,121 @@ fn audio_packet(kind: u8, g: GroupId, seq: u32, payload: &[u8]) -> Bytes {
     b.extend_from_slice(&seq.to_le_bytes());
     b.extend_from_slice(payload);
     Bytes::from(b)
+}
+
+/// Copies to send a listener, from the loss they report (per thousand).
+/// Measured in the voice simulator: one copy roughly halves breaks on a
+/// lossy link, two copies halve them again.
+fn redundancy_for(loss_permille: u16) -> usize {
+    match loss_permille {
+        0..=7 => 0,
+        8..=35 => 1,
+        _ => 2,
+    }
+}
+
+fn red_packet(g: GroupId, seq: u32, recent: &[Vec<u8>], current: &[u8]) -> Bytes {
+    let mut payload =
+        Vec::with_capacity(1 + current.len() + recent.iter().map(|p| p.len() + 2).sum::<usize>());
+    payload.push(recent.len() as u8);
+    for p in recent {
+        payload.extend_from_slice(&(p.len() as u16).to_le_bytes());
+        payload.extend_from_slice(p);
+    }
+    payload.extend_from_slice(current);
+    audio_packet(KIND_VOICE_RED, g, seq, &payload)
+}
+
+/// Splits a redundant voice packet into (seq, packet) pairs, oldest first.
+fn split_red(seq: u32, payload: &[u8]) -> Option<Vec<(u32, &[u8])>> {
+    let (&count, mut rest) = payload.split_first()?;
+    let count = count as usize;
+    if count > MAX_REDUNDANCY {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count + 1);
+    for k in (1..=count).rev() {
+        if rest.len() < 2 {
+            return None;
+        }
+        let len = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+        rest = &rest[2..];
+        if rest.len() < len {
+            return None;
+        }
+        out.push((seq.wrapping_sub(k as u32), &rest[..len]));
+        rest = &rest[len..];
+    }
+    out.push((seq, rest));
+    Some(out)
+}
+
+/// Counts what arrives from one speaker, to report loss back.
+#[derive(Default)]
+struct Reception {
+    last_seq: Option<u32>,
+    expected: u32,
+    lost: u32,
+    since: Option<Instant>,
+}
+
+impl Reception {
+    /// Notes packet `seq` (its own, not a copy); returns loss per thousand
+    /// when a report is due.
+    fn note(&mut self, seq: u32) -> Option<u16> {
+        match self.last_seq {
+            Some(last) if seq > last => {
+                let gap = seq - last;
+                if gap <= SPEECH_GAP {
+                    self.expected += gap;
+                    self.lost += gap - 1;
+                } else {
+                    self.expected += 1;
+                }
+                self.last_seq = Some(seq);
+            }
+            Some(_) => {
+                // Arrived after a later one: it was counted lost, it wasn't.
+                self.lost = self.lost.saturating_sub(1);
+            }
+            None => {
+                self.expected += 1;
+                self.last_seq = Some(seq);
+            }
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() < REPORT_EVERY || self.expected < 10 {
+            return None;
+        }
+        let permille = (self.lost as u64 * 1000 / self.expected.max(1) as u64).min(1000) as u16;
+        self.expected = 0;
+        self.lost = 0;
+        self.since = Some(Instant::now());
+        Some(permille)
+    }
+}
+
+/// A member's connection as the voice list shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Link {
+    pub rtt_ms: f32,
+    /// Direct, or through a relay server.
+    pub direct: bool,
+    /// Percent of their voice packets lost on the way, once they've spoken.
+    pub loss: Option<f32>,
+}
+
+impl Link {
+    /// 0 (poor) to 3 (great), as signal bars.
+    pub fn bars(&self) -> u8 {
+        let loss = self.loss.unwrap_or(0.0);
+        match (self.rtt_ms, loss) {
+            (r, l) if r < 80.0 && l < 1.0 => 3,
+            (r, l) if r < 160.0 && l < 4.0 => 2,
+            (r, l) if r < 300.0 && l < 10.0 => 1,
+            _ => 0,
+        }
+    }
 }
 
 /// Work that finishes in the background and needs the app's attention.
@@ -87,11 +222,14 @@ struct Expected {
 /// What the window reads many times a second, without going through the
 /// app: talk levels, the latest video frame, and the call controls.
 pub struct MediaShared {
+    node: Node,
     mixer: Mutex<Option<Arc<Mutex<Mixer>>>>,
     audio: Mutex<Option<Arc<AudioSettings>>>,
     call_group: Mutex<Option<GroupId>>,
     video: Mutex<Option<(u64, Arc<zc_video::Image>)>>,
     video_gen: AtomicU64,
+    /// When the last second's frames of the watched screen arrived.
+    frame_times: Mutex<std::collections::VecDeque<Instant>>,
     muted: AtomicBool,
     deafened: AtomicBool,
     vhs: AtomicBool,
@@ -102,16 +240,20 @@ pub struct MediaShared {
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Our own outgoing stream, while sharing.
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
+    /// How much of each speaker's voice we lose, per thousand.
+    loss: Mutex<HashMap<[u8; 32], u16>>,
 }
 
 impl MediaShared {
-    fn new() -> Arc<Self> {
+    fn new(node: Node) -> Arc<Self> {
         Arc::new(Self {
+            node,
             mixer: Mutex::new(None),
             audio: Mutex::new(None),
             call_group: Mutex::new(None),
             video: Mutex::new(None),
             video_gen: AtomicU64::new(0),
+            frame_times: Mutex::new(std::collections::VecDeque::new()),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             vhs: AtomicBool::new(true),
@@ -120,6 +262,22 @@ impl MediaShared {
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
+            loss: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn set_loss(&self, peer: PeerId, permille: u16) {
+        self.loss.lock().unwrap().insert(peer.0, permille);
+    }
+
+    /// How a member is reached and how their voice arrives.
+    pub fn link(&self, key: &[u8; 32]) -> Option<Link> {
+        let peer = PeerId(*key);
+        let info = self.node.link(&peer)?;
+        Some(Link {
+            rtt_ms: info.rtt.as_secs_f32() * 1000.0,
+            direct: info.direct,
+            loss: self.loss.lock().unwrap().get(key).map(|v| *v as f32 / 10.0),
         })
     }
 
@@ -145,6 +303,19 @@ impl MediaShared {
             .filter(|(k, _)| k.kind == TrackKind::Voice)
             .map(|(k, l)| (k.peer, l))
             .collect()
+    }
+
+    /// Loudness of the watched share's sound (0 when silent or none).
+    pub fn screen_level(&self) -> f32 {
+        let Some(mixer) = self.mixer.lock().unwrap().clone() else {
+            return 0.0;
+        };
+        let levels = mixer.lock().unwrap().levels();
+        levels
+            .into_iter()
+            .filter(|(k, _)| k.kind == TrackKind::Screen)
+            .map(|(_, l)| l)
+            .fold(0.0, f32::max)
     }
 
     pub fn mic_level(&self) -> f32 {
@@ -246,7 +417,29 @@ impl MediaShared {
         self.video.lock().unwrap().clone()
     }
 
+    /// Frames of the watched screen shown in the last second.
+    pub fn fps(&self) -> usize {
+        let mut t = self.frame_times.lock().unwrap();
+        while t
+            .front()
+            .is_some_and(|f| f.elapsed() > Duration::from_secs(1))
+        {
+            t.pop_front();
+        }
+        t.len()
+    }
+
     fn set_video(&self, image: zc_video::Image) {
+        {
+            let mut t = self.frame_times.lock().unwrap();
+            t.push_back(Instant::now());
+            while t
+                .front()
+                .is_some_and(|f| f.elapsed() > Duration::from_secs(1))
+            {
+                t.pop_front();
+            }
+        }
         let n = self.video_gen.fetch_add(1, Ordering::Relaxed) + 1;
         *self.video.lock().unwrap() = Some((n, Arc::new(image)));
         self.repaint();
@@ -309,12 +502,21 @@ struct Outgoing {
     quality: Quality,
     share: zc_video::Share,
     viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    /// Stopped before the picture (declared first, dropped first).
+    _sound: Option<SystemSound>,
 }
+
+#[cfg(windows)]
+type SystemSound = zc_voice::loopback::SystemAudio;
+#[cfg(not(windows))]
+type SystemSound = ();
 
 struct Watching {
     group: GroupId,
     peer: PeerId,
     tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    /// Speakers for the share's sound when we are not in the call.
+    speaker: Option<Audio>,
 }
 
 struct RadioPlayer {
@@ -340,6 +542,10 @@ pub struct Media {
     radio_seq: Arc<AtomicU32>,
     shares: u64,
     expected: Arc<Mutex<HashMap<FileId, Expected>>>,
+    /// What each listener says they lose of our voice, per thousand.
+    their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
+    /// What we receive of each speaker.
+    reception: HashMap<PeerId, Reception>,
 }
 
 impl Media {
@@ -350,9 +556,9 @@ impl Media {
         internal: mpsc::UnboundedSender<Internal>,
     ) -> Self {
         Self {
+            shared: MediaShared::new(node.clone()),
             node,
             me,
-            shared: MediaShared::new(),
             vault,
             internal,
             targets: HashMap::new(),
@@ -364,6 +570,8 @@ impl Media {
             radio_seq: Arc::new(AtomicU32::new(0)),
             shares: 0,
             expected: Arc::new(Mutex::new(HashMap::new())),
+            their_loss: Arc::default(),
+            reception: HashMap::new(),
         }
     }
 
@@ -397,13 +605,44 @@ impl Media {
 
     pub fn join_call(&mut self, g: GroupId) -> AppResult<()> {
         self.leave_call();
+        // The call's own speakers take over the share's sound.
+        if let Some(w) = &mut self.watch
+            && w.speaker.take().is_some()
+        {
+            self.shared.detach();
+        }
         let targets = self.targets(g);
         let node = self.node.clone();
+        let their_loss = self.their_loss.clone();
+        // The last frames sent, for listeners whose link loses packets.
+        let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
+            std::collections::VecDeque::with_capacity(MAX_REDUNDANCY);
         let audio = Audio::start(move |seq, pkt| {
-            let b = audio_packet(KIND_VOICE, g, seq, &pkt);
+            // Only copies of the frames right before this one help; after a
+            // pause they would be stale.
+            recent.retain(|(s, _)| seq.wrapping_sub(*s) as usize <= MAX_REDUNDANCY);
+            let mut built: [Option<Bytes>; MAX_REDUNDANCY + 1] = Default::default();
+            let loss = their_loss.lock().unwrap().clone();
             for p in targets.lock().unwrap().iter() {
+                let want = redundancy_for(loss.get(p).copied().unwrap_or(0)).min(recent.len());
+                let b = built[want].get_or_insert_with(|| {
+                    if want == 0 {
+                        audio_packet(KIND_VOICE, g, seq, &pkt)
+                    } else {
+                        let copies: Vec<Vec<u8>> = recent
+                            .iter()
+                            .skip(recent.len() - want)
+                            .map(|(_, p)| p.clone())
+                            .collect();
+                        red_packet(g, seq, &copies, &pkt)
+                    }
+                });
                 node.send_datagram(*p, b.clone());
             }
+            if recent.len() == MAX_REDUNDANCY {
+                recent.pop_front();
+            }
+            recent.push_back((seq, pkt));
         })?;
         self.shared.attach(g, &audio);
         for p in self.targets(g).lock().unwrap().iter() {
@@ -419,6 +658,7 @@ impl Media {
     pub fn leave_call(&mut self) {
         if self.call.take().is_some() {
             self.shared.detach();
+            self.ensure_watch_speaker();
         }
     }
 
@@ -430,6 +670,42 @@ impl Media {
         let seq = u32::from_le_bytes(data[5..9].try_into().expect("4 bytes"));
         let payload = &data[AUDIO_HEADER..];
         match data[0] {
+            KIND_VOICE_RED => {
+                let Some(g) = self.call_group().filter(|g| gtag(*g) == tag) else {
+                    return;
+                };
+                if !self.targets(g).lock().unwrap().contains(&from) {
+                    return;
+                }
+                let Some(parts) = split_red(seq, payload) else {
+                    return;
+                };
+                self.note_reception(g, from, seq);
+                let key = TrackKey {
+                    peer: from.0,
+                    kind: TrackKind::Voice,
+                };
+                for (s, p) in parts {
+                    self.shared.push_audio(g, key, s, p);
+                }
+            }
+            KIND_SCREEN_AUDIO => {
+                let Some(w) = &self.watch else { return };
+                if w.peer != from || gtag(w.group) != tag {
+                    return;
+                }
+                let key = TrackKey {
+                    peer: from.0,
+                    kind: TrackKind::Screen,
+                };
+                self.shared.push_audio(w.group, key, seq, payload);
+            }
+            KIND_REPORT => {
+                if self.call_group().is_some_and(|g| gtag(g) == tag) && payload.len() >= 2 {
+                    let permille = u16::from_le_bytes([payload[0], payload[1]]);
+                    self.their_loss.lock().unwrap().insert(from, permille);
+                }
+            }
             KIND_VOICE | KIND_RADIO => {
                 let Some(g) = self.call_group().filter(|g| gtag(*g) == tag) else {
                     return;
@@ -446,6 +722,9 @@ impl Media {
                     }
                     TrackKind::Radio
                 };
+                if kind == TrackKind::Voice {
+                    self.note_reception(g, from, seq);
+                }
                 let key = TrackKey { peer: from.0, kind };
                 self.shared.push_audio(g, key, seq, payload);
             }
@@ -458,6 +737,16 @@ impl Media {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Counts a speaker's packet and, once a second, tells them how much
+    /// of their voice we lose, so they can add copies if needed.
+    fn note_reception(&mut self, g: GroupId, from: PeerId, seq: u32) {
+        if let Some(permille) = self.reception.entry(from).or_default().note(seq) {
+            let b = audio_packet(KIND_REPORT, g, 0, &permille.to_le_bytes());
+            self.node.send_datagram(from, b);
+            self.shared.set_loss(from, permille);
         }
     }
 
@@ -479,7 +768,7 @@ impl Media {
         g: GroupId,
         source: zc_video::Source,
         quality: Quality,
-    ) -> AppResult<()> {
+    ) -> AppResult<Option<String>> {
         self.stop_share();
         self.shares += 1;
         let id = self.shares;
@@ -489,6 +778,9 @@ impl Media {
         let tag = gtag(g);
         let mut seq: u32 = 0;
         let mut last_key = Instant::now() - KEYFRAME_INTERVAL;
+        // Bitrate for the slowest viewer, in thousandths of the quality's.
+        let mut rate: u32 = 1000;
+        let mut steady_since = Instant::now();
         let on_frame = move |f: zc_video::EncodedFrame| {
             seq = seq.wrapping_add(1);
             let mut b = Vec::with_capacity(FRAME_HEADER + f.data.len());
@@ -498,7 +790,10 @@ impl Media {
             b.extend_from_slice(&f.data);
             let b = Bytes::from(b);
             let mut want_key = false;
+            let mut backed_up = false;
             for viewer in v.lock().unwrap().values_mut() {
+                let queued = VIEWER_QUEUE - viewer.tx.capacity();
+                backed_up |= queued > QUEUE_BACKOFF;
                 if viewer.need_key && !f.keyframe {
                     want_key = true;
                     continue;
@@ -509,29 +804,84 @@ impl Media {
                     Err(_) => {
                         viewer.need_key = true;
                         want_key = true;
+                        backed_up = true;
                     }
                 }
             }
-            // Keyframes are big; asking too often would make a slow link worse.
-            if want_key && last_key.elapsed() >= KEYFRAME_INTERVAL {
-                last_key = Instant::now();
-                return true;
+            // A queue filling up means the link can't carry this bitrate:
+            // smaller frames keep the picture moving instead of freezing it.
+            // Step down fast, climb back slowly (like TCP).
+            if backed_up {
+                if steady_since.elapsed() >= Duration::from_millis(200) {
+                    rate = (rate * 7 / 10).max(zc_video::MIN_RATE);
+                }
+                steady_since = Instant::now();
+            } else if rate < 1000 && steady_since.elapsed() >= RATE_RECOVER {
+                rate = (rate * 11 / 10).min(1000);
+                steady_since = Instant::now();
             }
-            false
+            // Keyframes are big; asking too often would make a slow link worse.
+            let keyframe = want_key && last_key.elapsed() >= KEYFRAME_INTERVAL;
+            if keyframe {
+                last_key = Instant::now();
+            }
+            zc_video::FrameReply { keyframe, rate }
         };
         let on_end = move |reason| {
             let _ = internal.send(Internal::ShareEnded { id, reason });
         };
         let share = zc_video::Share::start(source, quality, on_frame, on_end)?;
         *self.shared.preview.lock().unwrap() = Some(share.preview());
+        let (sound, no_sound) = match self.start_share_sound(g, source, viewers.clone()) {
+            Ok(s) => (s, None),
+            Err(e) => (None, Some(e)),
+        };
         self.share = Some(Outgoing {
             id,
             group: g,
             quality,
             share,
             viewers,
+            _sound: sound,
         });
-        Ok(())
+        Ok(no_sound)
+    }
+
+    /// What the shared app (or, for a screen, everything but us) plays,
+    /// to every viewer. Sharing goes on silently if it can't start; the
+    /// error says why.
+    #[cfg(windows)]
+    fn start_share_sound(
+        &self,
+        g: GroupId,
+        source: zc_video::Source,
+        viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    ) -> Result<Option<SystemSound>, String> {
+        use zc_voice::loopback::{SystemAudio, Target};
+        let target = match source {
+            zc_video::Source::Window(id) => Target::App(
+                zc_video::window_process(id).ok_or("can't tell which app owns that window")?,
+            ),
+            _ => Target::AllButUs,
+        };
+        let node = self.node.clone();
+        let started = SystemAudio::start(target, move |seq, pkt| {
+            let b = audio_packet(KIND_SCREEN_AUDIO, g, seq, &pkt);
+            for p in viewers.lock().unwrap().keys() {
+                node.send_datagram(*p, b.clone());
+            }
+        });
+        started.map(Some).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(windows))]
+    fn start_share_sound(
+        &self,
+        _: GroupId,
+        _: zc_video::Source,
+        _: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    ) -> Result<Option<SystemSound>, String> {
+        Ok(None)
     }
 
     pub fn stop_share(&mut self) {
@@ -581,12 +931,38 @@ impl Media {
         let _ = std::thread::Builder::new()
             .name("zc-video-decoder".into())
             .spawn(move || decode_loop(rx, shared, node, peer, tag));
-        self.watch = Some(Watching { group: g, peer, tx });
+        self.watch = Some(Watching {
+            group: g,
+            peer,
+            tx,
+            speaker: None,
+        });
+        self.ensure_watch_speaker();
+    }
+
+    /// Outside a call there are no speakers open: open some for the share's
+    /// sound.
+    fn ensure_watch_speaker(&mut self) {
+        if self.call.is_some() {
+            return;
+        }
+        let Some(w) = &mut self.watch else { return };
+        if w.speaker.is_some() {
+            return;
+        }
+        // Without speakers the picture plays silently; nothing else to do.
+        if let Ok(a) = Audio::playback() {
+            self.shared.attach(w.group, &a);
+            w.speaker = Some(a);
+        }
     }
 
     pub fn stop_watch(&mut self) {
-        if self.watch.take().is_some() {
+        if let Some(w) = self.watch.take() {
             self.shared.clear_video();
+            if w.speaker.is_some() {
+                self.shared.detach();
+            }
         }
     }
 
@@ -813,5 +1189,47 @@ fn decode_loop(
             }
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod voice_packet_tests {
+    use super::*;
+
+    #[test]
+    fn redundant_packets_round_trip() {
+        let g = GroupId([7; 16]);
+        let b = red_packet(g, 100, &[vec![1, 2], vec![3]], &[9, 9, 9]);
+        assert_eq!(b[0], KIND_VOICE_RED);
+        let parts = split_red(100, &b[AUDIO_HEADER..]).unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                (98, &[1u8, 2][..]),
+                (99, &[3u8][..]),
+                (100, &[9u8, 9, 9][..])
+            ]
+        );
+        assert!(split_red(1, &[5]).is_none(), "too many copies");
+        assert!(split_red(1, &[1, 9, 0]).is_none(), "cut short");
+    }
+
+    #[test]
+    fn loss_is_counted_but_pauses_are_not() {
+        let mut r = Reception::default();
+        let mut report = None;
+        // 100 frames with every tenth lost, a long pause, then 20 more.
+        for s in (0..100u32).filter(|s| s % 10 != 5) {
+            report = report.or(r.note(s));
+        }
+        for s in 500..520u32 {
+            report = report.or(r.note(s));
+        }
+        r.since = Some(Instant::now() - REPORT_EVERY);
+        let permille = r.note(520).or(report).unwrap();
+        assert!((80..=100).contains(&permille), "{permille}");
+        assert_eq!(redundancy_for(0), 0);
+        assert_eq!(redundancy_for(20), 1);
+        assert_eq!(redundancy_for(100), 2);
     }
 }

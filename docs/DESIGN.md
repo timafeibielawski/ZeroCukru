@@ -402,14 +402,50 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
 - **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
   40 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
   activity detection gate the mic, with 60 ms pre-roll; adaptive jitter
-  buffer with FEC recovery and concealment; sinc resampling; optional VHS
-  tone; full mesh over unreliable QUIC datagrams.
+  buffer with FEC recovery and concealment that waits for late packets
+  rather than skipping them and lets quiet frames go to shrink again; sinc
+  resampling; optional VHS tone; full mesh over unreliable QUIC datagrams.
+  Each listener reports its loss once a second; for a lossy listener the
+  speaker adds copies of the last one or two frames to each packet
+  (redundancy, ~1% loss → 1 copy, ~4% → 2). Tuned with the loss simulator
+  in `zc-voice` (`cargo run --release -p zc-voice --example netsim`), which
+  replays Opus through LAN, Wi-Fi, 4G, relay and bad links: on busy Wi-Fi
+  and 4G it cuts audible breaks by about 2-3× against 0.2.1.
 - **Screen sharing** (`zc-video`): a chosen screen or a single window (its
   own Windows Graphics Capture session, so covering windows stay private;
   other systems poll the window), OpenH264
   in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
-  QUIC stream, sent directly to each viewer. A viewer that falls behind skips
-  to the next keyframe; viewers ask for one after a loss.
+  QUIC stream, sent directly to each viewer. When a viewer's queue starts
+  filling, the encoder's bitrate steps down (to 15% at worst) and climbs back
+  once every link keeps up, so a slow link gets a softer picture rather than
+  a frozen one; a viewer that still falls behind skips to the next keyframe.
+  OpenH264 is built with NASM assembly (about 6× faster encoding); window
+  capture waits only for what is left of each frame interval.
+  Sound goes along (Windows 10 2004+ process loopback, Opus music at
+  96 kbit/s as datagrams): a shared window sends only its app's sound, a
+  shared screen everything except ZeroCukru, so viewers never hear the
+  call back. Viewers outside the call get speakers just for the share.
+- **Link quality**: each member in voice shows signal bars; hovering gives
+  the round trip, whether the link is direct or relayed, and how much of
+  their voice is lost.
+- **Finding friends again**: each node listens on the same UDP port every
+  run (kept in the profile as `net.port`), and every message refreshes
+  where its sender was reached from, so members who restart, or whose
+  address changes, still meet without relays or lookups.
+- **Watching**: the viewer shows the frames arriving per second and a
+  meter for the stream's sound. Measured on this PC: a shared window sends
+  every frame its app draws; a 1440p screen at 1080p60 sends every frame
+  capture delivers (capture only delivers when the screen changes).
+- **Video encoding**: the graphics card's H.264 encoder (NVENC, AMF or
+  Quick Sync through Media Foundation, low-delay variable bitrate,
+  Constrained Baseline so every decoder copes), trying each one Windows
+  lists; openh264 on the CPU otherwise, or if the card's encoder fails
+  mid-share. On an RTX 5070 laptop, sharing the 1440p screen at 1080p60
+  takes about 1.1 CPU cores instead of 2.4. The CPU path splits each frame
+  into one slice per thread (openh264 only encodes slices in parallel):
+  15 ms instead of 21 ms for a busy 1080p frame. Both paths scale and
+  convert to YUV in one pass, and send nothing when a redraw is
+  identical to the last picture. `ZC_SOFTWARE_VIDEO=1` forces the CPU.
 - **Radio** (`zc-radio`): the member who adds the first link becomes the DJ,
   fetches it (direct audio links, or anything `yt-dlp` can open if installed),
   decodes it with Symphonia and streams it as 96 kbit/s Opus to everyone in
