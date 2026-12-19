@@ -31,6 +31,8 @@ const TRACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Mixer {
     tracks: HashMap<TrackKey, Track>,
+    /// Per-listener volume for each voice sender (1.0 = unchanged).
+    pub peer_voice_volume: HashMap<[u8; 32], f32>,
     pub voice_volume: f32,
     pub radio_volume: f32,
     /// The sound of a watched screen share, apart from voices.
@@ -123,6 +125,7 @@ impl Default for Mixer {
     fn default() -> Self {
         Self {
             tracks: HashMap::new(),
+            peer_voice_volume: HashMap::new(),
             voice_volume: 1.0,
             radio_volume: 0.6,
             screen_volume: 1.0,
@@ -131,6 +134,10 @@ impl Default for Mixer {
             limiter: Limiter::default(),
         }
     }
+}
+
+fn voice_gain(base: f32, per_peer: &HashMap<[u8; 32], f32>, peer: &[u8; 32]) -> f32 {
+    base * per_peer.get(peer).copied().unwrap_or(1.0)
 }
 
 impl Mixer {
@@ -154,6 +161,12 @@ impl Mixer {
     pub fn mix(&mut self) -> Vec<f32> {
         let mut out = vec![0f32; FRAME * Decoder::CHANNELS];
         let mut voices = vec![0f32; FRAME * Decoder::CHANNELS];
+        let voice_volume = self.voice_volume;
+        let peer_voice_volume = &self.peer_voice_volume;
+        let deafened = self.deafened;
+        let radio_volume = self.radio_volume;
+        let screen_volume = self.screen_volume;
+        let screen_muted = self.screen_muted;
         self.tracks
             .retain(|_, t| t.last_packet.elapsed() < TRACK_TIMEOUT);
         for (key, t) in self.tracks.iter_mut() {
@@ -161,9 +174,13 @@ impl Mixer {
                 Some(pcm) => {
                     t.level = crate::rms(&pcm).max(t.level * 0.8);
                     let (gain, bus, silent) = match key.kind {
-                        TrackKind::Voice => (self.voice_volume, &mut voices, self.deafened),
-                        TrackKind::Radio => (self.radio_volume, &mut out, self.deafened),
-                        TrackKind::Screen => (self.screen_volume, &mut out, self.screen_muted),
+                        TrackKind::Voice => (
+                            voice_gain(voice_volume, peer_voice_volume, &key.peer),
+                            &mut voices,
+                            deafened,
+                        ),
+                        TrackKind::Radio => (radio_volume, &mut out, deafened),
+                        TrackKind::Screen => (screen_volume, &mut out, screen_muted),
                     };
                     if !silent {
                         for (o, s) in bus.iter_mut().zip(pcm) {
@@ -224,6 +241,19 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_volume_can_be_changed_per_sender() {
+        let peer = [7; 32];
+        let mut m = Mixer::default();
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 1.0);
+        m.peer_voice_volume.insert(peer, 0.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 0.0);
+        m.voice_volume = 0.5;
+        m.peer_voice_volume.insert(peer, 2.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 1.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &[8; 32]), 0.5);
+    }
 
     #[test]
     fn limiter_keeps_loud_voices_under_full_scale_without_bending_them() {

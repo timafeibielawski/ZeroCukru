@@ -794,6 +794,7 @@ impl Gui {
                         .clicked()
                     {
                         self.devices = None;
+                        self.command("/voice restart");
                     }
                 });
                 if let Some(v) = super::volume_slider(

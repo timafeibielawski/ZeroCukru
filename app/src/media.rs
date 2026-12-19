@@ -65,6 +65,21 @@ const LOUDNESS_CURVE: f32 = 2.85;
 pub fn loudness(position: f32) -> f32 {
     position.clamp(0.0, MAX_GAIN).powf(LOUDNESS_CURVE)
 }
+
+fn encode_peer(peer: &[u8; 32]) -> String {
+    peer.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_peer(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let mut peer = [0; 32];
+    for (i, byte) in peer.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(peer)
+}
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Four bytes of the group id, so packets for another group are dropped.
@@ -272,6 +287,8 @@ pub struct MediaShared {
     voice_volume: AtomicU32,
     radio_volume: AtomicU32,
     screen_volume: AtomicU32,
+    /// Per-person voice volume, saved by peer id.
+    peer_voice_volumes: Mutex<HashMap<[u8; 32], f32>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Our own outgoing stream, while sharing.
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
@@ -362,6 +379,7 @@ impl MediaShared {
             voice_volume: AtomicU32::new(1.0f32.to_bits()),
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             screen_volume: AtomicU32::new(1.0f32.to_bits()),
+            peer_voice_volumes: Mutex::new(HashMap::new()),
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
             loss: Mutex::new(HashMap::new()),
@@ -652,6 +670,9 @@ impl MediaShared {
             "noise={}\necho={}\nauto_volume={}\nfocus={}\n",
             e.noise, e.echo, e.auto_volume, e.focus
         );
+        for (peer, volume) in self.peer_voice_volumes.lock().unwrap().iter() {
+            text += &format!("peer_{}={volume}\n", encode_peer(peer));
+        }
         let _ = std::fs::write(path, text);
     }
 
@@ -699,6 +720,16 @@ impl MediaShared {
                         self.speed.lock().unwrap().slow_when_busy = v == "true";
                     }
                     Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
+                    Some((k, v)) if k.starts_with("peer_") => {
+                        if let (Some(peer), Ok(volume)) =
+                            (decode_peer(&k[5..]), v.parse::<f32>())
+                        {
+                            self.peer_voice_volumes
+                                .lock()
+                                .unwrap()
+                                .insert(peer, volume.clamp(0.0, MAX_GAIN));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -791,6 +822,25 @@ impl MediaShared {
         self.save_prefs();
     }
 
+    /// Individual incoming voice volume (0 = mute, 1 = normal, 2 = 200%).
+    pub fn peer_voice_volume(&self, peer: &[u8; 32]) -> f32 {
+        self.peer_voice_volumes
+            .lock()
+            .unwrap()
+            .get(peer)
+            .copied()
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_peer_voice_volume(&self, peer: [u8; 32], v: f32) {
+        let v = v.clamp(0.0, MAX_GAIN);
+        self.peer_voice_volumes.lock().unwrap().insert(peer, v);
+        self.with_mixer(|m| {
+            m.peer_voice_volume.insert(peer, loudness(v));
+        });
+        self.save_prefs();
+    }
+
     pub fn set_radio_volume(&self, v: f32) {
         self.radio_volume.store(v.to_bits(), Ordering::Relaxed);
         self.with_mixer(|m| m.radio_volume = v);
@@ -857,6 +907,13 @@ impl MediaShared {
             m.radio_volume = self.radio_volume();
             m.screen_volume = loudness(self.screen_volume());
             m.screen_muted = self.stream_muted();
+            m.peer_voice_volume = self
+                .peer_voice_volumes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(peer, volume)| (*peer, loudness(*volume)))
+                .collect();
         }
         *self.mixer.lock().unwrap() = Some(audio.mixer.clone());
         *self.audio.lock().unwrap() = Some(audio.settings.clone());

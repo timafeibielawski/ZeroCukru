@@ -1482,6 +1482,18 @@ impl Gui {
                     }
                 }
             });
+            if self.snapshot.in_call && !m.me
+                && let Some(media) = &self.media
+                && let Some(v) = volume_slider(
+                    ui,
+                    RichText::new(theme::icon_or(icon::HEADPHONES, "volume"))
+                        .small()
+                        .color(theme::MUTED),
+                    media.peer_voice_volume(&m.key),
+                )
+            {
+                media.set_peer_voice_volume(m.key, v);
+            }
         }
         ui.add_space(8.0);
         if !self.snapshot.in_call {
@@ -2148,7 +2160,7 @@ impl Gui {
     /// Files dropped on the window are shared in the current group; while
     /// they hover, the window says so.
     fn file_drop(&mut self, ui: &egui::Ui) {
-        if self.snapshot.current.is_none() || self.tab == Tab::Admin {
+        if self.snapshot.current.is_none() {
             return;
         }
         let (hovering, dropped) = ui.input(|i| {
