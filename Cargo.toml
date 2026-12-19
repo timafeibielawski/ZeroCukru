@@ -14,11 +14,18 @@ members = [
     "crates/zc-style",
     "crates/zc-platform",
 ]
+# Vendored dependencies are built, not linted, tested or versioned with us.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "1.0.9"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+
+# unsafe-libopus 0.2.0 turns every lost voice packet into a burst of
+# full-scale audio; vendor/unsafe-libopus/PATCHES.md has the fix.
+[patch.crates-io]
+unsafe-libopus = { path = "vendor/unsafe-libopus" }
 
 [profile.release]
 lto = "thin"

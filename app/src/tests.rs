@@ -17,8 +17,17 @@ struct Peer {
 }
 
 async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
+    start_on(dir, unlocked, None).await
+}
+
+async fn start_on(
+    dir: tempfile::TempDir,
+    unlocked: store::Unlocked,
+    bind_only: Option<std::net::SocketAddr>,
+) -> Peer {
     let config = zc_net::Config {
         use_relays: false,
+        bind_only,
         ..Default::default()
     };
     let (app, streams) = App::open(dir.path(), unlocked, config).await.unwrap();
@@ -55,9 +64,13 @@ async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
 }
 
 async fn peer() -> Peer {
+    peer_on(None).await
+}
+
+async fn peer_on(bind_only: Option<std::net::SocketAddr>) -> Peer {
     let dir = tempfile::tempdir().unwrap();
     let unlocked = store::create(dir.path(), "pw", Identity::generate().unwrap()).unwrap();
-    start(dir, unlocked).await
+    start_on(dir, unlocked, bind_only).await
 }
 
 /// Restarts a peer that was already shut down, from its saved profile.
@@ -426,7 +439,8 @@ async fn frames_skip_the_event_loop() {
     // Hold Bob's event loop the whole time: frames must arrive anyway.
     let held = bob.app.lock().await;
     for seq in 1..=5 {
-        node.send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
+        let _ = node
+            .send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
             .await
             .unwrap();
     }
@@ -436,4 +450,191 @@ async fn frames_skip_the_event_loop() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(held);
+}
+
+/// Three members; Carol is away while the group is deleted. When she comes
+/// back she hears it is gone, with the vote, even though the deleter has
+/// restarted since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_group_goes_for_members_who_were_away() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+    carol
+        .until("carol sees three", |s| s.members.len() == 3)
+        .await;
+
+    carol.app.lock().await.shutdown().await;
+    let out = alice.cmd("/deletegroup").await;
+    assert!(out.iter().any(|l| l.contains("deleted by vote")), "{out:?}");
+    bob.expect("deleted by vote").await;
+
+    alice.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _alice = reopen(alice).await;
+    let mut carol = reopen(carol).await;
+    carol.expect("deleted by vote").await;
+    carol
+        .until("carol's group gone", |s| s.groups.is_empty())
+        .await;
+}
+
+/// Everyone else leaves while Carol is away: she drops the group when she
+/// hears it from all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_everyone_left_goes_too() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    carol
+        .until("carol sees three", |s| s.members.len() == 3)
+        .await;
+
+    carol.app.lock().await.shutdown().await;
+    bob.cmd("/leavegroup").await;
+    alice.until("bob gone", |s| s.members.len() == 2).await;
+    alice.cmd("/leavegroup").await;
+
+    let mut carol = reopen(carol).await;
+    carol.expect("Everyone else has left").await;
+    carol
+        .until("carol's group gone", |s| s.groups.is_empty())
+        .await;
+}
+
+/// What a viewer really sees, end to end: real capture, the encoder, local
+/// QUIC, the decoder and the pacer. Needs a moving picture on screen;
+/// ZC_FPS_WINDOW names a window to share (the main screen otherwise).
+/// `cargo test --release -p zerocukru viewer_fps -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn viewer_fps() {
+    // `ZC_LINK=kbps,delay_ms,loss_percent,queue_ms` puts a link like that
+    // from Alice to Bob (`ZC_LINK_BACK` the other way; open by default).
+    // Alice then listens on IPv6 loopback only and Bob on IPv4 only, so the
+    // link is the one way between them.
+    let spec = std::env::var("ZC_LINK").ok();
+    let (mut alice, bob) = match spec {
+        Some(_) => (
+            peer_on(Some("[::1]:0".parse().unwrap())).await,
+            peer_on(Some("127.0.0.1:0".parse().unwrap())).await,
+        ),
+        None => (peer().await, peer().await),
+    };
+    let link = match spec {
+        Some(spec) => {
+            let (an, bn) = (
+                alice.app.lock().await.test_parts().1,
+                bob.app.lock().await.test_parts().1,
+            );
+            let back = std::env::var("ZC_LINK_BACK").map_or_else(
+                |_| crate::netem::Shape::open(crate::netem::Shape::parse(&spec).delay),
+                |b| crate::netem::Shape::parse(&b),
+            );
+            let l = crate::netem::Link::start(
+                an.bound()[0],
+                bn.bound()[0],
+                crate::netem::Shape::parse(&spec),
+                back,
+            );
+            an.advertise_instead(Some(zc_net::direct_addr(an.peer_id(), l.to_a)));
+            bn.advertise_instead(Some(zc_net::direct_addr(bn.peer_id(), l.to_b)));
+            println!("link: {spec} (back: {back:?})");
+            Some(l)
+        }
+        None => None,
+    };
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let source = match std::env::var("ZC_FPS_WINDOW") {
+        Ok(title) => {
+            let s = zc_video::sources()
+                .into_iter()
+                .find(|s| s.title == title)
+                .expect("open that window first");
+            match s.source {
+                zc_video::Source::Window(id) => format!("window {id}"),
+                _ => String::new(),
+            }
+        }
+        Err(_) => String::new(),
+    };
+    let out = alice.cmd(&format!("/share {source}")).await;
+    println!("{out:?}");
+    bob.until("bob sees the share", |s| {
+        s.members.iter().any(|m| m.sharing.is_some())
+    })
+    .await;
+    bob.cmd(&format!("/watch {alice_id}")).await;
+    let (shared, a_shared) = {
+        let b = bob.app.lock().await.test_parts().2.shared.clone();
+        let a = alice.app.lock().await.test_parts().2.shared.clone();
+        (b, a)
+    };
+    let secs: u64 = std::env::var("ZC_FPS_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25);
+    let mut samples = vec![];
+    let started = std::time::Instant::now();
+    let mut next_report = 1;
+    while started.elapsed().as_secs() < secs {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = started.elapsed().as_secs();
+        if s >= 6 {
+            samples.push(shared.fps());
+        }
+        if s >= next_report {
+            next_report = s + 1;
+            if s >= 6 && s % 3 == 0 {
+                for (k, v) in a_shared.diagnostics().into_iter().chain(shared.diagnostics()) {
+                    println!("  t={s:>2}s [{k}] {v}");
+                }
+            }
+        }
+    }
+    if let Some(l) = &link {
+        let c = |c: &crate::netem::Counters| {
+            use std::sync::atomic::Ordering::Relaxed;
+            format!(
+                "{} packets, {:.1} MB, {} lost, {} overflowed",
+                c.packets.load(Relaxed),
+                c.bytes.load(Relaxed) as f64 / 1e6,
+                c.lost.load(Relaxed),
+                c.overflowed.load(Relaxed)
+            )
+        };
+        println!("link forward: {}", c(&l.a_to_b));
+        println!("link back:    {}", c(&l.b_to_a));
+    }
+    samples.sort_unstable();
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<usize>() as f64 / n;
+    let below = |x: usize| samples.iter().filter(|v| **v < x).count() as f64 / n * 100.0;
+    println!(
+        "viewer fps: min {} p5 {} median {} max {}, mean {mean:.1}; under 30: {:.0}% of the time, under 29: {:.0}%, under 25: {:.0}%",
+        samples[0],
+        samples[samples.len() / 20],
+        samples[samples.len() / 2],
+        samples[samples.len() - 1],
+        below(30),
+        below(29),
+        below(25),
+    );
 }

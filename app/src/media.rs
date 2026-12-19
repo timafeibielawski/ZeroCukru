@@ -20,6 +20,7 @@ use zc_video::Quality;
 use zc_voice::{Audio, AudioSettings, Mixer, TrackKey, TrackKind};
 
 use crate::AppResult;
+use crate::flight::{Flight, LATE_FRAMES, RateControl};
 
 const KIND_VOICE: u8 = 1;
 const KIND_RADIO: u8 = 2;
@@ -50,10 +51,6 @@ const VIEWER_QUEUE: usize = 30;
 /// Over this many frames queued (0.2 s), a viewer's link is behind and the
 /// bitrate steps down, keeping the frame rate instead of dropping frames.
 const QUEUE_BACKOFF: usize = 6;
-/// How long a backlog must last before the bitrate steps down.
-const RATE_PATIENCE: Duration = Duration::from_millis(500);
-/// How long all links must keep up before the bitrate steps back up.
-const RATE_RECOVER: Duration = Duration::from_millis(1000);
 /// Loudest a volume slider goes: 200% (the slider's 4, where 2 is 100%).
 /// Volumes are kept as slider positions (1.0 = 100%); [`loudness`] turns
 /// one into the gain applied.
@@ -284,8 +281,30 @@ pub struct MediaShared {
     pub stats: VideoStats,
     /// What happens to the stream we share.
     share_stats: Mutex<Option<Arc<zc_video::ShareStats>>>,
+    /// How the links to the people watching it hold up.
+    send_link: Arc<SendLink>,
     /// The counters a second ago, to turn them into rates.
     diag_prev: Mutex<Option<(Instant, Counters)>>,
+}
+
+/// How the slowest viewer's link stands, for the diagnostics.
+#[derive(Default)]
+struct SendLink {
+    /// The quality's own bitrate, in bits a second.
+    nominal: AtomicU32,
+    /// Bitrate now, in thousandths of that.
+    rate: AtomicU32,
+    /// What the link was seen to carry, in the same unit (0: not known).
+    limit: AtomicU32,
+    /// Frames sent and not acknowledged yet, and the overdue ones.
+    in_flight: AtomicU32,
+    late: AtomicU32,
+    /// The quickest acknowledgement lately, in milliseconds.
+    ack_ms: AtomicU32,
+    /// How long the oldest frame still on its way has been out.
+    oldest_ms: AtomicU32,
+    /// Viewers' queues that overflowed (the picture jumped to a keyframe).
+    resets: AtomicU64,
 }
 
 /// Counters for the screen we watch.
@@ -348,6 +367,7 @@ impl MediaShared {
             loss: Mutex::new(HashMap::new()),
             stats: VideoStats::default(),
             share_stats: Mutex::new(None),
+            send_link: Arc::default(),
             diag_prev: Mutex::new(None),
         })
     }
@@ -425,6 +445,27 @@ impl MediaShared {
             out.push((
                 "Your stream",
                 format!("Encoder: {}", s.encoder.lock().unwrap()),
+            ));
+            let l = &self.send_link;
+            let nominal = l.nominal.load(Ordering::Relaxed) as f64;
+            let rate = l.rate.load(Ordering::Relaxed);
+            let limit = l.limit.load(Ordering::Relaxed);
+            out.push((
+                "Your stream",
+                format!(
+                    "sending {:.1} Mbit/s{}, {} on their way ({} late, oldest {} ms), quickest answer {} ms, {} restarts from a keyframe",
+                    nominal * rate as f64 / 1000.0 / 1e6,
+                    if limit > 0 {
+                        format!(" (the link carried about {:.1})", nominal * limit as f64 / 1000.0 / 1e6)
+                    } else {
+                        String::new()
+                    },
+                    l.in_flight.load(Ordering::Relaxed),
+                    l.late.load(Ordering::Relaxed),
+                    l.oldest_ms.load(Ordering::Relaxed),
+                    l.ack_ms.load(Ordering::Relaxed),
+                    l.resets.load(Ordering::Relaxed),
+                ),
             ));
         }
         if self.video.lock().unwrap().is_some() {
@@ -845,6 +886,8 @@ struct Call {
 struct Viewer {
     tx: mpsc::Sender<Bytes>,
     need_key: bool,
+    /// Frames on their way to this viewer, and how fast they get there.
+    flight: Arc<Flight>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -860,8 +903,67 @@ struct Outgoing {
     quality: Quality,
     share: zc_video::Share,
     viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    /// Watches the links to the viewers and sets the bitrate.
+    pacing: tokio::task::JoinHandle<()>,
     /// Stopped before the picture (declared first, dropped first).
     _sound: Option<SystemSound>,
+}
+
+impl Drop for Outgoing {
+    fn drop(&mut self) {
+        self.pacing.abort();
+    }
+}
+
+/// Sets the bitrate of a share from how its viewers' links are doing, and
+/// leaves pictures out while they clear a backlog, until the share ends.
+async fn pace_share(
+    viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    link: Arc<SendLink>,
+    hold: Arc<AtomicBool>,
+    nominal: u32,
+) {
+    let mut ctl = RateControl::new(Instant::now(), zc_video::MIN_RATE);
+    let mut holding = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(40));
+    loop {
+        tick.tick().await;
+        let now = Instant::now();
+        // The viewer furthest behind sets the pace for all.
+        let mut worst: Option<(crate::flight::Standing, Arc<Flight>)> = None;
+        let mut backed_up = false;
+        for viewer in viewers.lock().unwrap().values() {
+            backed_up |= VIEWER_QUEUE - viewer.tx.capacity() > QUEUE_BACKOFF;
+            let standing = viewer.flight.standing(now);
+            if worst.as_ref().is_none_or(|(w, _)| standing.oldest > w.oldest) {
+                worst = Some((standing, viewer.flight.clone()));
+            }
+        }
+        let Some((w, flight)) = worst else {
+            holding = false;
+            hold.store(false, Ordering::Relaxed);
+            continue;
+        };
+        // Frames the viewer hasn't acknowledged long after they should have
+        // been (or a queue filling up) mean the link can't carry this
+        // bitrate: smaller frames keep the picture moving instead of
+        // freezing it. Step down at once to what the link carried, climb
+        // back slowly.
+        let behind = backed_up || w.late >= LATE_FRAMES;
+        let carried = |span| flight.carried(now, span);
+        let rate = ctl.update(now, nominal, behind, &carried);
+        holding = crate::flight::hold(holding, w.oldest, w.base);
+        hold.store(holding, Ordering::Relaxed);
+        link.rate.store(rate, Ordering::Relaxed);
+        link.limit
+            .store(ctl.limit(now).unwrap_or(0), Ordering::Relaxed);
+        link.in_flight.store(w.in_flight as u32, Ordering::Relaxed);
+        link.late.store(w.late as u32, Ordering::Relaxed);
+        link.ack_ms
+            .store(w.base.as_millis() as u32, Ordering::Relaxed);
+        link.oldest_ms
+            .store(w.oldest.as_millis() as u32, Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -1235,9 +1337,14 @@ impl Media {
         let tag = gtag(g);
         let mut seq: u32 = 0;
         let mut last_key = Instant::now() - KEYFRAME_INTERVAL;
-        // Bitrate for the slowest viewer, in thousandths of the quality's.
-        let mut rate: u32 = 1000;
-        let mut steady_since = Instant::now();
+        // Bitrate for the slowest viewer, in thousandths of the quality's;
+        // [`pace_share`] keeps it up to date.
+        let link = self.shared.send_link.clone();
+        let nominal = quality.bitrate;
+        link.nominal.store(nominal, Ordering::Relaxed);
+        link.rate.store(1000, Ordering::Relaxed);
+        link.resets.store(0, Ordering::Relaxed);
+        let link_for_frames = link.clone();
         let on_frame = move |f: zc_video::EncodedFrame| {
             seq = seq.wrapping_add(1);
             let mut b = Vec::with_capacity(FRAME_HEADER + f.data.len());
@@ -1247,47 +1354,42 @@ impl Media {
             b.extend_from_slice(&f.data);
             let b = Bytes::from(b);
             let mut want_key = false;
-            let mut backed_up = false;
             for viewer in v.lock().unwrap().values_mut() {
-                let queued = VIEWER_QUEUE - viewer.tx.capacity();
-                backed_up |= queued > QUEUE_BACKOFF;
                 if viewer.need_key && !f.keyframe {
                     want_key = true;
                     continue;
                 }
                 match viewer.tx.try_send(b.clone()) {
                     Ok(()) => viewer.need_key = false,
-                    // The viewer's link is behind: skip to the next keyframe.
+                    // The viewer's link is far behind: skip to the next
+                    // keyframe.
                     Err(_) => {
                         viewer.need_key = true;
                         want_key = true;
-                        backed_up = true;
+                        link_for_frames.resets.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            }
-            // A queue filling up means the link can't carry this bitrate:
-            // smaller frames keep the picture moving instead of freezing it.
-            // Step down fast, climb back slowly (like TCP).
-            if backed_up {
-                if steady_since.elapsed() >= RATE_PATIENCE {
-                    rate = (rate * 85 / 100).max(zc_video::MIN_RATE);
-                    steady_since = Instant::now();
-                }
-            } else if rate < 1000 && steady_since.elapsed() >= RATE_RECOVER {
-                rate = (rate * 11 / 10).min(1000);
-                steady_since = Instant::now();
             }
             // Keyframes are big; asking too often would make a slow link worse.
             let keyframe = want_key && last_key.elapsed() >= KEYFRAME_INTERVAL;
             if keyframe {
                 last_key = Instant::now();
             }
-            zc_video::FrameReply { keyframe, rate }
+            zc_video::FrameReply {
+                keyframe,
+                rate: link_for_frames.rate.load(Ordering::Relaxed),
+            }
         };
         let on_end = move |reason| {
             let _ = internal.send(Internal::ShareEnded { id, reason });
         };
         let share = zc_video::Share::start(source, quality, on_frame, on_end)?;
+        let pacing = tokio::spawn(pace_share(
+            viewers.clone(),
+            link,
+            share.hold_handle(),
+            nominal,
+        ));
         *self.shared.preview.lock().unwrap() = Some(share.preview());
         *self.shared.share_stats.lock().unwrap() = Some(share.stats());
         let (sound, no_sound) = match self.start_share_sound(g, source, viewers.clone()) {
@@ -1305,6 +1407,7 @@ impl Media {
             quality,
             share,
             viewers,
+            pacing,
             _sound: sound,
         });
         Ok(no_sound)
@@ -1361,9 +1464,24 @@ impl Media {
         }
         let (tx, mut rx) = mpsc::channel::<Bytes>(VIEWER_QUEUE);
         let node = self.node.clone();
+        let flight = Arc::new(Flight::default());
+        let tracker = flight.clone();
         let task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
-                let _ = node.send_frame(peer, &frame).await;
+                let id = tracker.begin(Instant::now());
+                let bytes = frame.len();
+                match node.send_frame(peer, &frame).await {
+                    // The connection took the frame; follow it until the
+                    // viewer has it.
+                    Ok(delivery) => {
+                        let tracker = tracker.clone();
+                        tokio::spawn(async move {
+                            let took = delivery.await;
+                            tracker.end(Instant::now(), id, bytes, took);
+                        });
+                    }
+                    Err(_) => tracker.end(Instant::now(), id, bytes, None),
+                }
             }
         });
         s.viewers.lock().unwrap().insert(
@@ -1371,6 +1489,7 @@ impl Media {
             Viewer {
                 tx,
                 need_key: true,
+                flight,
                 task,
             },
         );

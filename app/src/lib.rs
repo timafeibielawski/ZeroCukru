@@ -3,8 +3,11 @@
 
 pub mod app;
 pub mod archive;
+mod flight;
 pub mod media;
 pub mod store;
+#[cfg(test)]
+mod netem;
 #[cfg(test)]
 mod tests;
 pub mod transfer;

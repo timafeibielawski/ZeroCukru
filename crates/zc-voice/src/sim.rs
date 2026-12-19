@@ -332,6 +332,168 @@ pub fn average(link: &Link, approach: &Approach, packets: &[Vec<u8>], seeds: u64
     }
 }
 
+/// What a listener hears of the packets a sender really sent (sequence
+/// number, bytes), after bursty loss and jitter on `link`: mono at 48 kHz,
+/// 20 ms to a tick, silence where nothing plays. Unlike [`run`], the
+/// packets may have gaps (pauses the sender did not transmit), so talk
+/// spurts, concealment and resyncs all happen.
+pub fn play_out(
+    sent: &[(u32, Vec<u8>)],
+    link: &Link,
+    jitter: JitterConfig,
+    redundancy: usize,
+    seed: u64,
+) -> Vec<f32> {
+    play_out_traced(sent, link, jitter, redundancy, seed).0
+}
+
+/// What the jitter buffer did for each 20 ms tick of [`play_out`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Silence,
+    Played,
+    Recovered,
+    Guessed,
+    Skipped,
+}
+
+/// [`play_out`], and what the buffer did at every tick.
+pub fn play_out_traced(
+    sent: &[(u32, Vec<u8>)],
+    link: &Link,
+    jitter: JitterConfig,
+    redundancy: usize,
+    seed: u64,
+) -> (Vec<f32>, Vec<Tick>) {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let start = Instant::now();
+    let at = |ms: f64| start + Duration::from_micros((ms.max(0.0) * 1000.0) as u64);
+    let to_good = 1.0 / link.burst.max(1.0);
+    let to_bad = if link.loss > 0.0 {
+        link.loss * to_good / (1.0 - link.loss)
+    } else {
+        0.0
+    };
+    let (mut bad, mut spike_left) = (false, 0u32);
+    let by_seq: std::collections::HashMap<u32, usize> =
+        sent.iter().enumerate().map(|(i, (s, _))| (*s, i)).collect();
+    let mut arrivals: Vec<(f64, usize)> = Vec::with_capacity(sent.len());
+    for (i, (seq, _)) in sent.iter().enumerate() {
+        bad = if bad {
+            rng.next() >= to_good
+        } else {
+            rng.next() < to_bad
+        };
+        if spike_left == 0 && rng.next() < link.spike_chance {
+            spike_left = link.spike_len;
+        }
+        let spike = if spike_left > 0 {
+            spike_left -= 1;
+            link.spike_ms * spike_left as f64 / link.spike_len.max(1) as f64
+        } else {
+            0.0
+        };
+        if bad {
+            continue;
+        }
+        let jitter_ms = -link.jitter_ms * (1.0 - rng.next()).ln();
+        arrivals.push((
+            *seq as f64 * FRAME_MS + link.base_ms + jitter_ms + spike,
+            i,
+        ));
+    }
+    arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut jb = JitterBuffer::with_config(jitter).expect("decoder");
+    let last = sent.last().map_or(0, |s| s.0);
+    let end = (last as f64 + 1.0) * FRAME_MS + 2000.0;
+    let mut now_ms = arrivals.first().map_or(0.0, |a| a.0);
+    let mut next = 0;
+    let mut out = Vec::new();
+    let mut ticks = Vec::new();
+    while now_ms < end {
+        while next < arrivals.len() && arrivals[next].0 <= now_ms {
+            let (t, i) = arrivals[next];
+            let (seq, pkt) = &sent[i];
+            jb.push_at(*seq, pkt.clone(), at(t));
+            for k in 1..=redundancy as u32 {
+                if let Some(&j) = by_seq.get(&seq.wrapping_sub(k)) {
+                    jb.push_at(sent[j].0, sent[j].1.clone(), at(t));
+                }
+            }
+            next += 1;
+        }
+        let before = jb.stats();
+        match jb.pull_at(at(now_ms)) {
+            Some(pcm) => {
+                out.extend(pcm.iter().step_by(2));
+                let after = jb.stats();
+                ticks.push(if after.skipped > before.skipped {
+                    Tick::Skipped
+                } else if after.fec > before.fec {
+                    Tick::Recovered
+                } else if after.concealed > before.concealed {
+                    Tick::Guessed
+                } else {
+                    Tick::Played
+                });
+            }
+            None => {
+                out.extend(std::iter::repeat_n(0.0, FRAME));
+                ticks.push(Tick::Silence);
+            }
+        }
+        now_ms += FRAME_MS;
+    }
+    (out, ticks)
+}
+
+/// A click or pop in audio: where (sample index) and how big (the jump in
+/// the signal's slope, as a share of full scale).
+#[derive(Clone, Copy, Debug)]
+pub struct Click {
+    pub at: usize,
+    pub size: f32,
+}
+
+/// Finds clicks and pops in mono audio. A click is a sample where the
+/// second difference (how sharply the waveform bends) is far above how
+/// sharp the sound is around it: sibilants and plosives raise their own
+/// surroundings, so they don't count; a step or a spike in quiet or
+/// smooth sound does. A step of height `h` shows as `h`.
+pub fn clicks(x: &[f32], min_size: f32) -> Vec<Click> {
+    const REACH: usize = 240; // 5 ms either side
+    const SPARE: usize = 3; // samples around the candidate left out
+    const TIMES: f32 = 10.0;
+    if x.len() < 2 * REACH + 8 {
+        return vec![];
+    }
+    let d2: Vec<f32> = (2..x.len()).map(|i| x[i] - 2.0 * x[i - 1] + x[i - 2]).collect();
+    let mut pre = Vec::with_capacity(d2.len() + 1);
+    pre.push(0f64);
+    for v in &d2 {
+        pre.push(pre.last().unwrap() + (*v as f64) * (*v as f64));
+    }
+    let mut found: Vec<Click> = Vec::new();
+    for (j, v) in d2.iter().enumerate() {
+        let size = v.abs();
+        if size < min_size {
+            continue;
+        }
+        let (lo, hi) = (j.saturating_sub(REACH), (j + REACH + 1).min(d2.len()));
+        let (xlo, xhi) = (j.saturating_sub(SPARE), (j + SPARE + 1).min(d2.len()));
+        let n = (hi - lo) - (xhi - xlo);
+        let around = ((pre[hi] - pre[lo]) - (pre[xhi] - pre[xlo])) / n.max(1) as f64;
+        if size > TIMES * (around.sqrt() as f32) {
+            match found.last_mut() {
+                // One event: a step shows on two neighbouring samples.
+                Some(c) if j + 2 - c.at <= 8 => c.size = c.size.max(size),
+                _ => found.push(Click { at: j + 1, size }),
+            }
+        }
+    }
+    found
+}
+
 /// Per-frame SNR of what was heard against a clean decode of every packet.
 fn score(packets: &[Vec<u8>], heard: &[Option<Vec<f32>>], let_go: &[bool]) -> f64 {
     let mut dec = Decoder::new().expect("decoder");

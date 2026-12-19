@@ -39,8 +39,13 @@ const MAX_RADIO_QUEUE: usize = 50;
 /// Shared files expire after this: their copies are deleted and they can no
 /// longer be downloaded, so old chats don't keep the vault growing.
 pub const FILE_TTL_SECS: u64 = 30 * 24 * 3600;
-/// Marks the state format with channels and admins.
-const FORMAT: [u8; 4] = *b"ZC04";
+/// Marks the state format with remembered gone groups.
+const FORMAT: [u8; 4] = *b"ZC05";
+/// Channels and admins, no gone groups (1.0.4 to 1.0.9).
+const FORMAT_V4: [u8; 4] = *b"ZC04";
+/// How long a group we deleted or left is remembered, to tell members who
+/// were away (offline, or on another version) that it is gone.
+const GONE_TTL_SECS: u64 = 180 * 24 * 3600;
 
 /// Messages between peers on the main protocol.
 #[derive(Serialize, Deserialize)]
@@ -53,6 +58,22 @@ enum Wire {
         group: GroupId,
         epoch: u64,
     },
+    /// "That group is gone for me": deleted by a vote (the signed
+    /// proposal and votes, so it can be checked), or I left it.
+    Gone {
+        group: GroupId,
+        deleted: Option<(Proposal, Vec<Vote>)>,
+    },
+}
+
+/// A group we no longer have, remembered for members who were away.
+#[derive(Serialize, Deserialize, Clone)]
+struct GoneGroup {
+    at: u64,
+    /// The vote that deleted it; `None` when we left (or it went before
+    /// 1.0.10, which didn't keep the vote).
+    deleted: Option<(Proposal, Vec<Vote>)>,
+    addrs: BTreeMap<PeerId, Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,6 +173,16 @@ struct SavedV2 {
     my_name: String,
 }
 
+/// 1.0.4 to 1.0.9.
+#[derive(Serialize, Deserialize)]
+struct SavedV4 {
+    format: [u8; 4],
+    mls: Vec<u8>,
+    groups: BTreeMap<GroupId, GroupState>,
+    names: BTreeMap<PeerId, String>,
+    my_name: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     /// [`FORMAT`]: tells this format from the older ones.
@@ -161,6 +192,7 @@ struct Saved {
     /// Display names members chose for themselves.
     names: BTreeMap<PeerId, String>,
     my_name: String,
+    gone: BTreeMap<GroupId, GoneGroup>,
 }
 
 /// Group messages that coordinate the front end. Sent inside MLS, so they
@@ -272,6 +304,8 @@ pub struct App {
     show_archive: bool,
     /// Members who said they left, until the commit removing them lands.
     leaving: BTreeSet<(GroupId, PeerId)>,
+    /// Groups we deleted or left, for telling members who were away.
+    gone: BTreeMap<GroupId, GoneGroup>,
     /// Messages that arrived before the commit they depend on.
     pending: Vec<(PeerId, Vec<u8>, u8)>,
     names: BTreeMap<PeerId, String>,
@@ -511,46 +545,32 @@ impl App {
             identity,
             storage_key: key,
         } = unlocked;
-        let (mls, groups, names, my_name) = match std::fs::read(dir.join(store::STATE_FILE)) {
+        let (mls, groups, names, my_name, gone) = match std::fs::read(dir.join(store::STATE_FILE)) {
             Ok(sealed) => {
                 let plain = crypto::open(&key, b"zc-app-state", &sealed)?;
-                let up = |g: BTreeMap<GroupId, GroupStateV2>| {
-                    g.into_iter().map(|(k, v)| (k, v.into())).collect()
-                };
-                let saved = match postcard::from_bytes::<Saved>(&plain) {
-                    Ok(s) if s.format == FORMAT => s,
-                    _ => match postcard::from_bytes::<SavedV2>(&plain) {
-                        Ok(v2) => Saved {
-                            format: FORMAT,
-                            mls: v2.mls,
-                            groups: up(v2.groups),
-                            names: v2.names,
-                            my_name: v2.my_name,
-                        },
-                        Err(_) => {
-                            let v1: SavedV1 = postcard::from_bytes(&plain)?;
-                            Saved {
-                                format: FORMAT,
-                                mls: v1.mls,
-                                groups: up(v1.groups),
-                                names: BTreeMap::new(),
-                                my_name: String::new(),
-                            }
-                        }
-                    },
-                };
-                (
-                    MlsClient::load(&identity, &key, &saved.mls)?,
-                    saved.groups,
-                    saved.names,
-                    saved.my_name,
-                )
+                let saved = decode_saved(&plain)?;
+                let mls = MlsClient::load(&identity, &key, &saved.mls)?;
+                let mut gone = saved.gone;
+                // Groups deleted or left before 1.0.10 kept their keys but
+                // nothing else: remember them as gone too.
+                for g in mls.groups() {
+                    if !saved.groups.contains_key(&g) {
+                        gone.entry(g).or_insert(GoneGroup {
+                            at: now(),
+                            deleted: None,
+                            addrs: BTreeMap::new(),
+                        });
+                    }
+                }
+                gone.retain(|_, x| now().saturating_sub(x.at) < GONE_TTL_SECS);
+                (mls, saved.groups, saved.names, saved.my_name, gone)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 MlsClient::new(&identity)?,
                 BTreeMap::new(),
                 BTreeMap::new(),
                 String::new(),
+                BTreeMap::new(),
             ),
             Err(e) => return Err(e.into()),
         };
@@ -613,6 +633,7 @@ impl App {
             channel: HashMap::new(),
             show_archive: false,
             leaving: BTreeSet::new(),
+            gone,
             pending: Vec::new(),
             names,
             my_name,
@@ -842,6 +863,7 @@ impl App {
             groups: std::mem::take(&mut self.groups),
             names: self.names.clone(),
             my_name: self.my_name.clone(),
+            gone: self.gone.clone(),
         };
         let bytes = postcard::to_allocvec(&saved);
         self.groups = saved.groups;
@@ -857,7 +879,9 @@ impl App {
     fn refresh_allowlist(&mut self) {
         let me = self.peer_id();
         let mut everyone = BTreeSet::new();
-        for g in self.groups.keys() {
+        // Members of gone groups too, so the ones who were away can still
+        // ask, and hear that the group is gone.
+        for g in self.groups.keys().chain(self.gone.keys()) {
             if let Ok(members) = self.mls.members(*g) {
                 everyone.extend(members.into_iter().filter(|p| *p != me));
             }
@@ -892,7 +916,9 @@ impl App {
         let addr = self
             .groups
             .get(&g)
-            .and_then(|st| st.addrs.get(&to).cloned());
+            .and_then(|st| st.addrs.get(&to))
+            .or_else(|| self.gone.get(&g).and_then(|x| x.addrs.get(&to)))
+            .cloned();
         let node = self.node.clone();
         tokio::spawn(async move {
             let _ = node.send_via(to, addr.as_deref(), &bytes).await;
@@ -1414,7 +1440,7 @@ impl App {
         if !alone {
             self.send_signal(g, &Signal::Leave, None)?;
         }
-        let name = self.drop_group(g);
+        let name = self.drop_group(g, None);
         self.save()?;
         Ok(vec![format!("You left \"{name}\".")])
     }
@@ -1455,10 +1481,24 @@ impl App {
         Ok(vec![format!("{name} left the group.")])
     }
 
-    /// Leaves a group's state behind on this PC: calls, shares, logs, the
-    /// archive.
-    fn drop_group(&mut self, g: GroupId) -> String {
+    /// Leaves a group's state behind on this PC (calls, shares, logs, the
+    /// archive) and remembers it as gone, with the vote that deleted it if
+    /// there was one.
+    fn drop_group(&mut self, g: GroupId, deleted: Option<(Proposal, Vec<Vote>)>) -> String {
         let name = self.group_label(g);
+        let addrs = self
+            .groups
+            .get(&g)
+            .map(|st| st.addrs.clone())
+            .unwrap_or_default();
+        self.gone.insert(
+            g,
+            GoneGroup {
+                at: now(),
+                deleted,
+                addrs,
+            },
+        );
         if self.media.call_group() == Some(g) {
             self.media.leave_call();
         }
@@ -1658,7 +1698,7 @@ impl App {
         let active = self.active_members(g);
         let addr = self.node.addr_bytes();
         let mut out = vec![];
-        let mut delete_group = false;
+        let mut delete_group = None;
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         let open: Vec<Proposal> = st
             .proposals
@@ -1726,15 +1766,23 @@ impl App {
                         out.push(format!("{} is no longer an admin.", short(&peer)));
                     }
                 }
-                Action::DeleteGroup => delete_group = true,
+                Action::DeleteGroup => {
+                    let votes = st
+                        .votes
+                        .iter()
+                        .filter(|v| v.body.proposal == p.body.id)
+                        .cloned()
+                        .collect();
+                    delete_group = Some((p.clone(), votes));
+                }
                 ref other => out.push(format!(
                     "Vote passed: {} (takes effect in a later milestone)",
                     describe(other)
                 )),
             }
         }
-        if delete_group {
-            let name = self.drop_group(g);
+        if let Some(evidence) = delete_group {
+            let name = self.drop_group(g, Some(evidence));
             out.push(format!("The group \"{name}\" was deleted by vote."));
         }
         Ok(out)
@@ -1860,9 +1908,16 @@ impl App {
                 .flat_map(|b| self.process_mls(from, b, 0))
                 .collect(),
             Ok(Wire::CatchUp { group, epoch }) => {
-                self.catch_up(from, group, epoch);
+                if self.groups.contains_key(&group) {
+                    self.catch_up(from, group, epoch);
+                } else {
+                    self.tell_gone(from, group);
+                }
                 vec![]
             }
+            Ok(Wire::Gone { group, deleted }) => self
+                .heard_gone(from, group, deleted)
+                .unwrap_or_else(|e| vec![format!("ignored: {e}")]),
             Err(_) => vec![],
         }
     }
@@ -1904,6 +1959,70 @@ impl App {
         Ok(resp)
     }
 
+    /// Tells a member of a group we no longer have that it is gone.
+    fn tell_gone(&self, to: PeerId, g: GroupId) {
+        let Some(x) = self.gone.get(&g) else {
+            return;
+        };
+        if !self.mls.members(g).unwrap_or_default().contains(&to) {
+            return;
+        }
+        let wire = Wire::Gone {
+            group: g,
+            deleted: x.deleted.clone(),
+        };
+        self.send_wire(g, to, &wire);
+    }
+
+    /// A member says a group is gone for them. With the vote that deleted
+    /// it, and the vote holds up here, the group goes; otherwise only they
+    /// leave it, and once everyone else has, it goes too.
+    fn heard_gone(
+        &mut self,
+        from: PeerId,
+        g: GroupId,
+        deleted: Option<(Proposal, Vec<Vote>)>,
+    ) -> AppResult<Vec<String>> {
+        if !self.groups.contains_key(&g) || !self.mls.members(g)?.contains(&from) {
+            return Ok(vec![]);
+        }
+        if let Some((p, votes)) = deleted
+            && p.body.group == g
+            && matches!(p.body.action, Action::DeleteGroup)
+        {
+            // Counted as when it was proposed, by everyone in the group:
+            // stricter than the vote itself, which only counted the
+            // members active then.
+            let mut everyone: BTreeSet<PeerId> = self.roster(g).into_iter().collect();
+            everyone.insert(self.peer_id());
+            let admins = self.groups[&g].admins.clone();
+            if governance::tally(&p, &votes, &everyone, &admins, p.body.created_unix)
+                == Outcome::Passed
+            {
+                let name = self.drop_group(g, Some((p, votes)));
+                self.save()?;
+                return Ok(vec![format!("The group \"{name}\" was deleted by vote.")]);
+            }
+        }
+        // Hiding them is what matters; removing them from the keys can fail
+        // while our own keys lag behind.
+        let mut out = self.member_left(g, from).unwrap_or_default();
+        let me = self.peer_id();
+        let anyone = self
+            .mls
+            .members(g)?
+            .iter()
+            .any(|p| *p != me && !self.leaving.contains(&(g, *p)));
+        if !anyone {
+            let name = self.drop_group(g, None);
+            out.push(format!(
+                "Everyone else has left \"{name}\", so it was removed."
+            ));
+        }
+        self.save()?;
+        Ok(out)
+    }
+
     fn catch_up(&self, from: PeerId, g: GroupId, epoch: u64) {
         let Some(st) = self.groups.get(&g) else {
             return;
@@ -1933,6 +2052,11 @@ impl App {
                 return vec![];
             }
         };
+        if !self.groups.contains_key(&g) {
+            // A member who was away still writes to a group we don't have.
+            self.tell_gone(from, g);
+            return vec![];
+        }
         if let Some(st) = self.groups.get_mut(&g) {
             st.last_seen.insert(from, now());
         }
@@ -1946,7 +2070,7 @@ impl App {
             },
             Incoming::MembershipChanged => self.membership_changed(g, bytes),
             Incoming::Removed => {
-                let name = self.drop_group(g);
+                let name = self.drop_group(g, None);
                 vec![format!("You were removed from \"{name}\".")]
             }
         };
@@ -2766,3 +2890,76 @@ Commands:
   /export <path>      save your account to open on another PC (terminal client)
   /whoami             show your peer id
   /quit               exit";
+
+/// Reads the saved account state in any format so far.
+fn decode_saved(plain: &[u8]) -> AppResult<Saved> {
+    let up =
+        |g: BTreeMap<GroupId, GroupStateV2>| g.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let v4 = |v4: SavedV4| Saved {
+        format: FORMAT,
+        mls: v4.mls,
+        groups: v4.groups,
+        names: v4.names,
+        my_name: v4.my_name,
+        gone: BTreeMap::new(),
+    };
+    let saved = match postcard::from_bytes::<Saved>(plain) {
+        Ok(s) if s.format == FORMAT => s,
+        _ => match postcard::from_bytes::<SavedV4>(plain) {
+            Ok(s) if s.format == FORMAT_V4 => v4(s),
+            _ => match postcard::from_bytes::<SavedV2>(plain) {
+                Ok(v2) => Saved {
+                    format: FORMAT,
+                    mls: v2.mls,
+                    groups: up(v2.groups),
+                    names: v2.names,
+                    my_name: v2.my_name,
+                    gone: BTreeMap::new(),
+                },
+                Err(_) => {
+                    let v1: SavedV1 = postcard::from_bytes(plain)?;
+                    Saved {
+                        format: FORMAT,
+                        mls: v1.mls,
+                        groups: up(v1.groups),
+                        names: BTreeMap::new(),
+                        my_name: String::new(),
+                        gone: BTreeMap::new(),
+                    }
+                }
+            },
+        },
+    };
+    Ok(saved)
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// A 1.0.9 save (ZC04) still opens, with no gone groups.
+    #[test]
+    fn older_saves_still_open() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            GroupId([7; 16]),
+            GroupState {
+                name: "club".into(),
+                ..Default::default()
+            },
+        );
+        let old = SavedV4 {
+            format: FORMAT_V4,
+            mls: vec![1, 2, 3],
+            groups,
+            names: BTreeMap::new(),
+            my_name: "me".into(),
+        };
+        let s = decode_saved(&postcard::to_allocvec(&old).unwrap()).unwrap();
+        assert_eq!(s.groups[&GroupId([7; 16])].name, "club");
+        assert_eq!(s.my_name, "me");
+        assert!(s.gone.is_empty());
+        let new = postcard::to_allocvec(&s).unwrap();
+        assert_eq!(decode_saved(&new).unwrap().format, FORMAT);
+    }
+}

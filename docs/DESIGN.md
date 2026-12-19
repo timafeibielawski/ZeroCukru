@@ -135,6 +135,15 @@ app (egui UI, worn old-web "zero sugar" theme)
   before 1.0.4 start with no admin.
 - Channel actions: create, rename, delete (the last channel stays), and
   delete the whole group (`DeleteGroup`).
+- **Gone groups reach members who were away** (1.0.10): a device that
+  deleted or left a group remembers it for 180 days, with the signed
+  proposal and votes when it was deleted, and keeps its members allowed to
+  connect. A member who still has the group asks for catch-up as usual and
+  is told it is gone. With the vote (checked again against all members, as
+  when it was proposed) the group is removed. Without it, the sender counts
+  as having left, and once every other member has, the group is removed.
+  Groups deleted or left before 1.0.10 kept their keys, so they are
+  remembered (without a vote) from the first start of 1.0.10.
 - **Inactive members** (not seen for 30 days) stop counting toward the majority
   until they return, so idle members cannot block the group.
 - **Instant self-protection:** anyone can mute/block a person for themselves
@@ -180,7 +189,7 @@ app (egui UI, worn old-web "zero sugar" theme)
 - **DRED + in-band FEC** recover lost packets without retransmission.
 - **DTX**: near-zero traffic while silent.
 - Pipeline: `cpal` capture → `nnnoiseless` → WebRTC AEC → Opus → unreliable QUIC
-  datagrams → adaptive jitter buffer (40–300 ms, sized to each sender's
+  datagrams → adaptive jitter buffer (60–240 ms, sized to each sender's
   measured jitter; extra delay is trimmed by skipping quiet frames).
 - The encoder runs on every frame; the voice gate only decides what is sent.
   It opens on RNNoise's voice probability or on sound that survives noise

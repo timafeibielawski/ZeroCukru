@@ -9,6 +9,7 @@ pub mod aec;
 mod device;
 pub mod dsp;
 mod jitter;
+mod join;
 #[cfg(windows)]
 pub mod loopback;
 mod mixer;

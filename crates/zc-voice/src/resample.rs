@@ -133,6 +133,45 @@ mod tests {
         );
     }
 
+    /// Whatever size the device hands over, the seams between callbacks must
+    /// be inaudible: a smooth tone in, a smooth tone out (no clicks).
+    #[test]
+    fn chunk_seams_leave_no_clicks() {
+        let tone = |n: usize, rate: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / rate;
+                    0.4 * (t * 440.0 * std::f32::consts::TAU).sin()
+                        + 0.2 * (t * 2_210.0 * std::f32::consts::TAU).sin()
+                })
+                .collect()
+        };
+        for (from, to) in [
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (32_000, 48_000),
+            (96_000, 48_000),
+            (16_000, 48_000),
+            (48_000, 16_000),
+        ] {
+            for chunk in [97, 160, 441, 480, 512, 1_000, 1_024, 1_764] {
+                let input = tone(from as usize * 2, from as f32);
+                let mut r = Resampler::new(from, to, 1);
+                let mut out = vec![];
+                for c in input.chunks(chunk) {
+                    out.extend(r.process(c));
+                }
+                let found = crate::sim::clicks(&out[200..], 0.001);
+                assert!(
+                    found.is_empty(),
+                    "{from}->{to} in chunks of {chunk}: {} clicks, first {:?}",
+                    found.len(),
+                    found.first()
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_tone_passes_and_too_high_a_tone_is_filtered() {
         let tone = |freq: f32, rate: f32, n: usize| -> Vec<f32> {

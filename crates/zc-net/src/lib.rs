@@ -107,6 +107,11 @@ pub enum Media {
     File { from: PeerId, stream: RecvStream },
 }
 
+/// Resolves with how long the peer took to acknowledge a media frame, or
+/// `None` if the stream was cut off first.
+pub type Delivery =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Duration>> + Send + 'static>>;
+
 pub struct Config {
     /// Use public relays and address lookup. Off for local tests, which then
     /// connect over direct addresses only.
@@ -114,6 +119,11 @@ pub struct Config {
     /// UDP port to listen on, so friends who remember our address still
     /// find us after a restart; a random one if taken or `None`.
     pub port: Option<u16>,
+    /// For tests: listen on this one address only, so two nodes bound to
+    /// different address families can reach each other only through a link
+    /// emulator in between.
+    #[doc(hidden)]
+    pub bind_only: Option<std::net::SocketAddr>,
 }
 
 impl Default for Config {
@@ -121,6 +131,7 @@ impl Default for Config {
         Self {
             use_relays: true,
             port: None,
+            bind_only: None,
         }
     }
 }
@@ -135,6 +146,8 @@ struct Shared {
     dialing: Mutex<HashSet<PeerId>>,
     /// Takes voice and video as they arrive, instead of the media queue.
     sink: RwLock<Option<Arc<dyn MediaSink>>>,
+    /// Handed out instead of our real address (see [`Node::advertise_instead`]).
+    advertised: Mutex<Option<Vec<u8>>>,
 }
 
 /// Real-time media handed over on the network task itself, so it never
@@ -180,6 +193,12 @@ impl Node {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             };
             let b = b.secret_key(SecretKey::from_bytes(secret));
+            if let Some(only) = config.bind_only {
+                return Ok(b
+                    .clear_ip_transports()
+                    .bind_addr(only.to_string().as_str())
+                    .map_err(net)?);
+            }
             Ok(match port {
                 Some(p) => b
                     .clear_ip_transports()
@@ -238,6 +257,12 @@ impl Node {
             .map(|a| a.port())
     }
 
+    /// The addresses the endpoint listens on.
+    #[doc(hidden)]
+    pub fn bound(&self) -> Vec<std::net::SocketAddr> {
+        self.router.endpoint().bound_sockets()
+    }
+
     pub fn peer_id(&self) -> PeerId {
         peer_of(self.router.endpoint().id())
     }
@@ -249,7 +274,17 @@ impl Node {
 
     /// Our current address, serialized for invites.
     pub fn addr_bytes(&self) -> Vec<u8> {
+        if let Some(a) = self.shared.advertised.lock().unwrap().clone() {
+            return a;
+        }
         postcard::to_allocvec(&self.router.endpoint().addr()).expect("address always serializes")
+    }
+
+    /// For tests: invites and join requests carry `addr` (see [`direct_addr`])
+    /// instead of our own, so a link emulator can sit between two nodes.
+    #[doc(hidden)]
+    pub fn advertise_instead(&self, addr: Option<Vec<u8>>) {
+        *self.shared.advertised.lock().unwrap() = addr;
     }
 
     /// Voice and video go to `sink` from now on, not to the media queue.
@@ -412,12 +447,31 @@ impl Node {
         }
     }
 
-    /// Sends one reliable media frame on its own stream.
-    pub async fn send_frame(&self, peer: PeerId, data: &[u8]) -> Result<()> {
+    /// Sends one reliable media frame on its own stream. Returning only
+    /// means the connection took the bytes: its send buffer is large, so a
+    /// slow link hides there for seconds. The [`Delivery`] resolves when the
+    /// peer has acknowledged the frame, and says how long that took.
+    pub async fn send_frame(&self, peer: PeerId, data: &[u8]) -> Result<Delivery> {
         if data.len() > MAX_FRAME {
             return Err(Error::Net("frame too large".into()));
         }
-        self.send_stream(peer, StreamKind::Frame, data).await
+        let started = std::time::Instant::now();
+        let conn = self.connection(peer, None).await?;
+        let mut send = conn.open_uni().await.map_err(net)?;
+        send.write_all(&[StreamKind::Frame as u8])
+            .await
+            .map_err(net)?;
+        send.write_all(data).await.map_err(net)?;
+        send.finish().map_err(net)?;
+        let stopped = send.stopped();
+        Ok(Box::pin(async move {
+            // Keep the stream until the peer has it.
+            let _send = send;
+            match stopped.await {
+                Ok(None) => Some(started.elapsed()),
+                _ => None,
+            }
+        }))
     }
 
     /// Opens a stream for sending a file; the caller writes and finishes it.
@@ -485,6 +539,13 @@ impl Node {
         self.shared.sink.write().unwrap().take();
         let _ = self.router.shutdown().await;
     }
+}
+
+/// For tests: the address of `peer` reached at `ip` only.
+#[doc(hidden)]
+pub fn direct_addr(peer: PeerId, ip: std::net::SocketAddr) -> Vec<u8> {
+    let addr = EndpointAddr::new(key_of(peer).expect("valid peer key")).with_ip_addr(ip);
+    postcard::to_allocvec(&addr).expect("address always serializes")
 }
 
 fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr> {
@@ -722,6 +783,7 @@ mod tests {
         let config = |port| Config {
             use_relays: false,
             port,
+            ..Default::default()
         };
         let s = Node::spawn(&id.secret(), config(None)).await.unwrap();
         let port = s.node.port().unwrap();
@@ -744,7 +806,7 @@ mod tests {
             .unwrap();
         assert!(matches!(brx.recv().await, Some(Event::Message { .. })));
 
-        a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
+        let _ = a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
         let Some(Media::Frame { from, data }) = bmx.recv().await else {
             panic!()
         };

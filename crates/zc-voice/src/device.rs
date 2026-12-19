@@ -537,6 +537,7 @@ where
 {
     let mut resampler = Resampler::new(SAMPLE_RATE, rate, 2);
     let mut buf = std::collections::VecDeque::<f32>::new();
+    let mut playback_gain = 1.0f32;
     device
         .build_output_stream::<T, _, _>(
             config,
@@ -553,9 +554,15 @@ where
                 if buf.len() < frames * 2 {
                     settings.underruns.fetch_add(1, Ordering::Relaxed);
                 }
+                // Device callbacks can run short even when the network
+                // buffer is healthy. Ramp around underruns instead of
+                // jumping directly between audio and digital zero.
+                let ramp = (rate as f32 * 0.005).max(1.0);
                 for f in out.chunks_mut(channels) {
-                    let l = buf.pop_front().unwrap_or(0.0);
-                    let r = buf.pop_front().unwrap_or(0.0);
+                    let target = if buf.len() >= 2 { 1.0 } else { 0.0 };
+                    playback_gain += (target - playback_gain).clamp(-1.0 / ramp, 1.0 / ramp);
+                    let l = buf.pop_front().unwrap_or(0.0) * playback_gain;
+                    let r = buf.pop_front().unwrap_or(0.0) * playback_gain;
                     if channels == 1 {
                         f[0] = T::from_sample((l + r) * 0.5);
                     } else {
@@ -707,6 +714,266 @@ mod tests {
             .iter()
             .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
             .collect()
+    }
+
+    /// What the sender transmits for `speech` (mono 48 kHz) with a fan of
+    /// `fan` behind it, through the real microphone path.
+    fn send_speech(speech: &[f32], fx: VoiceEffects, fan: f32, gain: f32) -> Vec<(u32, Vec<u8>)> {
+        let settings = Arc::new(AudioSettings::default());
+        settings.apply(fx);
+        let (tx, rx) = mpsc::sync_channel(speech.len() / 480 + 1);
+        let mut rng = 7u32;
+        for c in speech.chunks(480) {
+            let c: Vec<f32> = c
+                .iter()
+                .map(|s| {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    s * gain + fan * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
+                })
+                .collect();
+            tx.send(c).unwrap();
+        }
+        drop(tx);
+        let mut sent = vec![];
+        encoder_loop(rx, SAMPLE_RATE, settings, |seq, p| sent.push((seq, p)));
+        sent
+    }
+
+    /// How the decoder conceals a talk spurt that ends in `floor` of noise
+    /// (0 = digital silence): level of each concealed frame, then of the
+    /// first frames of the next spurt. ZC_SPEECH_WAV=<wav>.
+    #[test]
+    #[ignore]
+    fn plc_after_silence() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        for floor in [0.0f32, 1e-5, 1e-4, 1e-3] {
+            let mut rng = 5u32;
+            let mut noise = move || {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                floor * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
+            };
+            let mut enc = Encoder::new(Mode::Voice, 1, VOICE_BITRATE).unwrap();
+            let mut dec = crate::opus::Decoder::new().unwrap();
+            let rms_of = |x: &[f32]| crate::rms(&x.iter().step_by(2).copied().collect::<Vec<_>>());
+            // Speech up to the first long digital silence, then 40 silent frames.
+            let frames: Vec<&[f32]> = speech.chunks_exact(FRAME).collect();
+            let first_quiet = frames.iter().position(|f| crate::rms(f) == 0.0).unwrap();
+            let talk_end = frames[..first_quiet]
+                .iter()
+                .rposition(|f| crate::rms(f) > 0.01)
+                .unwrap_or(0);
+            let mut last_real = vec![];
+            let mut level_in = 0.0;
+            for (i, f) in frames[..talk_end + 25].iter().enumerate() {
+                let scaled: Vec<f32> = f.iter().map(|s| s * 0.3 + noise()).collect();
+                let p = enc.encode(&scaled).unwrap();
+                if p.len() > 2 {
+                    let out = dec.decode(Some(&p), false);
+                    last_real = vec![i, p.len()];
+                    level_in = rms_of(&out);
+                }
+            }
+            let plc: Vec<String> = (0..7)
+                .map(|_| format!("{:.3}", rms_of(&dec.decode(None, false))))
+                .collect();
+            println!(
+                "noise floor {floor:e}: last packet at frame {} ({} bytes, out rms {level_in:.4}); concealed frames rms: {}",
+                last_real[0], last_real[1], plc.join(" ")
+            );
+        }
+    }
+
+    /// Does the decoder's own concealment of a lost packet stay as quiet as
+    /// the speech around it? Loses every 7th real packet of speech and
+    /// compares the concealed frame to what the packet would have given.
+    #[test]
+    #[ignore]
+    fn plc_level() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        let mut enc = Encoder::new(Mode::Voice, 1, VOICE_BITRATE).unwrap();
+        let mut whole = crate::opus::Decoder::new().unwrap();
+        let mut lossy = crate::opus::Decoder::new().unwrap();
+        let left = |x: &[f32]| x.iter().step_by(2).copied().collect::<Vec<f32>>();
+        let (mut n, mut loud, mut worst) = (0, 0, 0f32);
+        let mut shown = 0;
+        let mut k = 0;
+        for f in speech.chunks_exact(FRAME) {
+            let scaled: Vec<f32> = f.iter().map(|s| s * 0.3).collect();
+            let p = enc.encode(&scaled).unwrap();
+            if p.len() <= 2 {
+                continue;
+            }
+            k += 1;
+            let good = left(&whole.decode(Some(&p), false));
+            if k % 7 == 3 {
+                let guess = left(&lossy.decode(None, false));
+                let (g, c) = (crate::rms(&guess), crate::rms(&good));
+                n += 1;
+                let ratio = g / c.max(0.003);
+                worst = worst.max(ratio);
+                if ratio > 3.0 {
+                    loud += 1;
+                    if shown < 12 {
+                        shown += 1;
+                        println!("packet {k}: concealed rms {g:.3} vs real {c:.3} (x{ratio:.1})");
+                    }
+                }
+            } else {
+                lossy.decode(Some(&p), false);
+            }
+        }
+        println!("{n} packets concealed, {loud} came out more than 3x louder than the real thing, worst x{worst:.1}");
+    }
+
+    /// Clicks and pops in what a listener hears, from real speech through
+    /// the real microphone path, Opus, simulated links and the jitter
+    /// buffer: ZC_SPEECH_WAV=<16-bit 48 kHz mono wav>.
+    #[test]
+    #[ignore]
+    fn whole_chain_clicks() {
+        use crate::sim::{self, Link};
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        // What Opus alone does to the same speech: the baseline.
+        let mut enc = Encoder::new(Mode::Voice, 1, VOICE_BITRATE).unwrap();
+        let mut dec = crate::opus::Decoder::new().unwrap();
+        let mut plain: Vec<f32> = vec![];
+        let mut trace = vec![];
+        for (i, f) in speech.chunks_exact(FRAME).enumerate() {
+            let scaled: Vec<f32> = f.iter().map(|s| s * 0.3).collect();
+            let p = enc.encode(&scaled).unwrap();
+            let out: Vec<f32> = dec.decode(Some(&p), false).iter().step_by(2).copied().collect();
+            if (146..=158).contains(&i) || (168..=173).contains(&i) {
+                trace.push(format!(
+                    "frame {i}: in rms {:.4}, packet {} bytes (toc {:#04x}), out rms {:.4}",
+                    crate::rms(&scaled),
+                    p.len(),
+                    p.first().copied().unwrap_or(0),
+                    crate::rms(&out)
+                ));
+            }
+            plain.extend(out);
+        }
+        for t in &trace {
+            println!("{t}");
+        }
+        let bc = sim::clicks(&plain, 0.005);
+        let base = bc.len();
+        let big: Vec<String> = bc
+            .iter()
+            .filter(|c| c.size >= 0.02)
+            .take(8)
+            .map(|c| format!("{:.3}s:{:.3}", c.at as f64 / 48_000.0, c.size))
+            .collect();
+        println!("baseline clicks >= 0.02: {big:?}");
+        if let Some(c) = bc.iter().find(|c| c.size >= 0.02) {
+            let from = c.at.saturating_sub(16);
+            let src: Vec<f32> = speech[from..from + 32].iter().map(|s| s * 0.3).collect();
+            println!("source  around {}: {:.3?}", c.at, src);
+            println!("decoded around {}: {:.3?}", c.at, &plain[from..from + 32]);
+            let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+            let w = c.at - c.at % FRAME;
+            println!(
+                "frame rms: source {:.3}, decoded {:.3}",
+                rms(&speech[w..w + FRAME]) * 0.3,
+                rms(&plain[w..w + FRAME])
+            );
+        }
+        println!("Opus alone, no gate, no network: {base} clicks over {:.0} s", plain.len() as f64 / 48_000.0);
+        let links = Link::presets();
+        let variants: [(&str, VoiceEffects); 5] = [
+            ("noise only", VoiceEffects { noise: true, echo: false, auto_volume: false, focus: false }),
+            ("+ echo", VoiceEffects { noise: true, echo: true, auto_volume: false, focus: false }),
+            ("+ auto volume", VoiceEffects { noise: true, echo: false, auto_volume: true, focus: false }),
+            ("+ focus", VoiceEffects { noise: true, echo: false, auto_volume: false, focus: true }),
+            ("all on", VoiceEffects::default()),
+        ];
+        for (name, fx) in variants {
+            let sent = send_speech(&speech, fx, 0.004, 0.3);
+            for link in links.iter().filter(|l| ["LAN", "good Wi-Fi", "busy Wi-Fi", "far relay"].contains(&l.name)) {
+                let (heard, ticks) = sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 1);
+                if std::env::var("ZC_DUMP").is_ok() && link.name == "LAN" {
+                    for c in sim::clicks(&heard, 0.02).iter().take(3) {
+                        let from = c.at.saturating_sub(10);
+                        println!("[{name}] click at {} ({:.3}s) size {:.3}: {:.3?}", c.at, c.at as f64 / 48000.0, c.size, &heard[from..from + 20]);
+                        let f = c.at / FRAME;
+                        println!("   ticks around frame {f}: {:?}", &ticks[f.saturating_sub(6)..f + 3]);
+                    }
+                }
+                if false {
+                    for c in sim::clicks(&heard, 0.02).iter().take(3) {
+                        let f0 = (c.at / FRAME).saturating_sub(8);
+                        let rmss: Vec<String> = (f0..f0 + 24)
+                            .map(|f| format!("{:.3}", crate::rms(&heard[f * FRAME..(f + 1) * FRAME])))
+                            .collect();
+                        println!("click at frame {} ({:.2}s), frame rms from {f0}: {}", c.at / FRAME, c.at as f64 / 48000.0, rmss.join(" "));
+                    }
+                }
+                let c = sim::clicks(&heard, 0.005);
+                let big = c.iter().filter(|c| c.size >= 0.02).count();
+                let worst = c.iter().map(|c| c.size).fold(0f32, f32::max);
+                let first: Vec<String> = c
+                    .iter()
+                    .filter(|c| c.size >= 0.02)
+                    .take(6)
+                    .map(|c| format!("{:.2}s:{:.3}", c.at as f64 / 48_000.0, c.size))
+                    .collect();
+                println!(
+                    "{name:<14} {:<11} {:>4} packets, clicks >=0.005: {:>3}, >=0.02: {:>3}, worst {worst:.3} {first:?}",
+                    link.name,
+                    sent.len(),
+                    c.len(),
+                    big,
+                );
+            }
+        }
+    }
+
+    /// The same measurement over a wider range of rooms and voices, with
+    /// every effect on: clicks heard, per link, for each fan level and
+    /// speaking volume. ZC_SPEECH_WAV=<wav>.
+    #[test]
+    #[ignore]
+    fn whole_chain_clicks_matrix() {
+        use crate::sim::{self, Link};
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        let links = Link::presets();
+        let mut total = 0;
+        let mut worst = 0f32;
+        for fan in [0.0f32, 0.004, 0.02, 0.06] {
+            for gain in [0.1f32, 0.3, 0.9] {
+                let sent = send_speech(&speech, VoiceEffects::default(), fan, gain);
+                let mut row = vec![];
+                for link in &links {
+                    let heard = sim::play_out(&sent, link, crate::JitterConfig::default(), 1, 2);
+                    let c = sim::clicks(&heard, 0.005);
+                    if std::env::var("ZC_DUMP").is_ok() && link.name == "LAN" {
+                        let (heard, ticks) = sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 2);
+                        for k in c.iter().take(3) {
+                            let f = k.at / FRAME;
+                            let from = k.at.saturating_sub(8);
+                            println!("   fan {fan} x{gain} click at {} ({:.3}s) size {:.4}: {:.4?}\n      ticks {:?}", k.at, k.at as f64 / 48000.0, k.size, &heard[from..from + 16], &ticks[f.saturating_sub(5)..(f + 3).min(ticks.len())]);
+                        }
+                    }
+                    total += c.len();
+                    worst = c.iter().map(|c| c.size).fold(worst, f32::max);
+                    row.push(format!("{}:{}", link.name, c.len()));
+                }
+                println!("fan {fan:<5} voice x{gain:<3} {:>4} packets  clicks {}", sent.len(), row.join("  "));
+            }
+        }
+        println!("total clicks {total}, worst {worst:.3}");
     }
 
     /// The whole microphone path on real speech with a fan behind it,
@@ -908,6 +1175,47 @@ mod tests {
             worst < 1.2,
             "a talk-spurt edge jumps {worst:.2}x harder than speech"
         );
+    }
+
+    /// However talking starts and stops (single frames, rapid toggling,
+    /// speech returning in the middle of a fade-out), the gate's gain never
+    /// moves faster than a full swing in 2 ms: no edge is hard enough to
+    /// click. Constant input makes the output the gain itself.
+    #[test]
+    fn gate_gain_never_moves_faster_than_two_ms() {
+        let mut rng = 11u32;
+        let mut rand = move || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as f32 / (1 << 24) as f32
+        };
+        for (hold, talk) in [(3.0, 3.0), (10.0, 6.0), (1.5, 1.5), (30.0, 15.0), (6.0, 40.0)] {
+            let mut g = SoftGate::new(GATE);
+            let mut out: Vec<f32> = vec![];
+            let (mut on, mut left) = (false, 5);
+            for _ in 0..6_000 {
+                if left == 0 {
+                    on = !on;
+                    let mean = if on { talk } else { hold };
+                    left = 1 + (-(1.0 - rand()).ln() * mean) as usize;
+                }
+                left -= 1;
+                let (v, l) = if on { (0.95, 0.2) } else { (0.0, 0.0) };
+                if let Some((f, _)) = g.push(vec![1.0; FRAME], v, l) {
+                    out.extend(f);
+                }
+            }
+            let step = out
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0f32, f32::max);
+            // A full-scale swing in 96 samples (2 ms) would be 1/96 a sample.
+            assert!(
+                step <= 1.0 / 96.0,
+                "hold {hold} talk {talk}: gain moved {step} in one sample ({:.1} ms for a full swing)",
+                1.0 / step / 48.0
+            );
+            assert!(out.iter().any(|s| *s > 0.99), "the gate never opened");
+        }
     }
 
     #[test]

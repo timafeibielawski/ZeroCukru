@@ -182,6 +182,124 @@ mod tests {
             .collect()
     }
 
+    /// Speech-like test signal: harmonics of a gliding pitch under a
+    /// syllable-rate envelope.
+    fn voiced(n: usize) -> Vec<f32> {
+        let mut phase = 0f32;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let f0 = 120.0 + 25.0 * (t * 3.0).sin();
+                phase += f0 * std::f32::consts::TAU / SAMPLE_RATE as f32;
+                let env = (0.5 + 0.5 * (t * 7.0).sin()).powi(2);
+                let h: f32 = (1..=12).map(|k| (phase * k as f32).sin() / k as f32).sum();
+                0.15 * env * h
+            })
+            .collect()
+    }
+
+    /// Encoder settings for the concealment experiment.
+    #[derive(Clone, Copy)]
+    struct Setup {
+        app: i32,
+        bitrate: i32,
+        fec: i32,
+        dtx: i32,
+        bandwidth: Option<i32>,
+        complexity: i32,
+        /// Every n-th packet is lost; 0 loses none.
+        lose: usize,
+    }
+
+    /// The loudest concealed frame (a lost packet in the middle of speech)
+    /// against the loudest real one, for a decoder of `channels`.
+    fn conceal_ratio(channels: i32, su: Setup) -> (f32, f32) {
+        let mut err = 0;
+        let enc = unsafe { unsafe_opus::opus_encoder_create(SAMPLE_RATE as i32, 1, su.app, &mut err) };
+        assert!(!enc.is_null() && err == unsafe_opus::OPUS_OK);
+        unsafe {
+            opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_BITRATE_REQUEST, su.bitrate);
+            opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_COMPLEXITY_REQUEST, su.complexity);
+            opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_INBAND_FEC_REQUEST, su.fec);
+            opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_DTX_REQUEST, su.dtx);
+            if let Some(b) = su.bandwidth {
+                opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_BANDWIDTH_REQUEST, b);
+            }
+        }
+        let st = unsafe { unsafe_opus::opus_decoder_create(SAMPLE_RATE as i32, channels, &mut err) };
+        assert!(!st.is_null() && err == unsafe_opus::OPUS_OK);
+        let signal = voiced(FRAME * 60);
+        let (mut real, mut guess) = (0f32, 0f32);
+        for (i, f) in signal.chunks(FRAME).enumerate() {
+            let mut pkt = vec![0u8; MAX_PACKET];
+            let n = unsafe {
+                unsafe_opus::opus_encode_float(enc, f.as_ptr(), FRAME as i32, pkt.as_mut_ptr(), pkt.len() as i32)
+            };
+            assert!(n > 0);
+            pkt.truncate(n as usize);
+            let mut out = vec![0f32; FRAME * channels as usize];
+            let lost = su.lose > 0 && i % su.lose == su.lose / 2;
+            let (ptr, len) = if lost {
+                (std::ptr::null(), 0)
+            } else {
+                (pkt.as_ptr(), pkt.len() as i32)
+            };
+            let n = unsafe {
+                unsafe_opus::opus_decode_float(st, ptr, len, out.as_mut_ptr(), FRAME as i32, 0)
+            };
+            assert_eq!(n, FRAME as i32);
+            let left: Vec<f32> = out.iter().step_by(channels as usize).copied().collect();
+            let level = crate::rms(&left);
+            if lost {
+                guess = guess.max(level);
+            } else if i > 10 {
+                real = real.max(level);
+            }
+        }
+        unsafe {
+            unsafe_opus::opus_decoder_destroy(st);
+            unsafe_opus::opus_encoder_destroy(enc);
+        }
+        (real, guess)
+    }
+
+    /// A lost packet has to be made up at about the level of the speech
+    /// around it, and the frames after it must not be thrown off. The
+    /// published unsafe-libopus 0.2.0 clamped SILK's concealment to a
+    /// constant +32767 instead (see vendor/unsafe-libopus/PATCHES.md).
+    #[test]
+    fn lost_packets_are_concealed_at_speech_level() {
+        let base = Setup {
+            app: unsafe_opus::OPUS_APPLICATION_VOIP,
+            bitrate: 32_000,
+            fec: 1,
+            dtx: 1,
+            bandwidth: None,
+            complexity: 10,
+            lose: 0,
+        };
+        let (clean, _) = conceal_ratio(2, base);
+        assert!(clean > 0.05, "test signal decoded silent: {clean}");
+        let audio = unsafe_opus::OPUS_APPLICATION_AUDIO;
+        let variants = [
+            Setup { lose: 9, ..base },
+            Setup { lose: 40, ..base },
+            Setup { lose: 9, fec: 0, dtx: 0, ..base },
+            Setup { lose: 9, bandwidth: Some(1103), ..base },
+            Setup { lose: 9, bandwidth: Some(1101), ..base },
+            Setup { lose: 9, bitrate: 16_000, ..base },
+            Setup { lose: 9, bitrate: 64_000, ..base },
+            Setup { lose: 9, app: audio, ..base },
+        ];
+        for (i, v) in variants.into_iter().enumerate() {
+            let (real, guess) = conceal_ratio(2, v);
+            // Frames after a loss come out of the same decoder: both the made-up
+            // ones and the real ones stay near what the same packets give intact.
+            assert!(guess < clean * 2.0, "variant {i}: concealed {guess} vs {clean}");
+            assert!(real < clean * 2.0, "variant {i}: after a loss {real} vs {clean}");
+        }
+    }
+
     #[test]
     fn voice_round_trip_keeps_the_signal_at_low_bitrate() {
         let mut enc = Encoder::new(Mode::Voice, 1, 24_000).unwrap();

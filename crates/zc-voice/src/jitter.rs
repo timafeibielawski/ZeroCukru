@@ -10,10 +10,10 @@ use std::time::Instant;
 use crate::opus::Decoder;
 
 const FRAME_MS: f64 = 20.0;
-/// Least audio held before playing (40 ms).
-const MIN_TARGET: usize = 2;
-/// Most (300 ms): beyond that, waiting costs more than a lost word.
-const MAX_TARGET: usize = 15;
+/// Least audio held before playing (60 ms).
+const MIN_TARGET: usize = 3;
+/// Most (240 ms): beyond that, waiting costs more than a lost word.
+const MAX_TARGET: usize = 12;
 /// More than this and we are far behind; drop the oldest.
 const MAX_HELD: usize = 30;
 /// A gap this large is a new talk spurt after silence, not loss.
@@ -58,7 +58,7 @@ impl Default for JitterConfig {
         Self {
             min_frames: MIN_TARGET,
             max_frames: MAX_TARGET,
-            margin_ms: 10.0,
+            margin_ms: 20.0,
             adaptive: true,
             peak_decay: PEAK_DECAY,
             wait_for_late: true,
@@ -101,6 +101,8 @@ pub struct JitterBuffer {
     slot: Option<u32>,
     /// Set when a pull only covered a gap while waiting: it filled no slot.
     slot_hint: Option<()>,
+    /// Blends a step between frames that don't follow each other.
+    join: crate::join::Join,
 }
 
 impl JitterBuffer {
@@ -123,6 +125,7 @@ impl JitterBuffer {
             last_played: None,
             slot: None,
             slot_hint: None,
+            join: crate::join::Join::new(),
         })
     }
 
@@ -205,7 +208,11 @@ impl JitterBuffer {
 
     pub fn pull_at(&mut self, now: Instant) -> Option<Vec<f32>> {
         self.last_played = None;
-        let out = self.pull_inner(now);
+        let mut out = self.pull_inner(now);
+        match &mut out {
+            Some(pcm) => self.join.frame(pcm),
+            None => self.join.silence(),
+        }
         let before = self.slot_hint.take();
         self.slot = if out.is_some() && before.is_none() {
             self.next.map(|n| n.wrapping_sub(1))

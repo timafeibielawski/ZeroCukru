@@ -181,6 +181,7 @@ pub struct EncodedFrame {
 pub struct Share {
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
     preview: Arc<Preview>,
     stats: Arc<ShareStats>,
     thread: Option<JoinHandle<()>>,
@@ -196,6 +197,8 @@ pub struct ShareStats {
     pub unchanged: AtomicU64,
     /// Pictures replaced by a newer one before the encoder got to them.
     pub dropped: AtomicU64,
+    /// Pictures left out because the links were still clearing a backlog.
+    pub held: AtomicU64,
     /// Frames out of the encoder.
     pub encoded: AtomicU64,
     pub convert_us: AtomicU64,
@@ -219,6 +222,7 @@ impl Share {
     ) -> Result<Share> {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(true));
+        let hold = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(Preview::default());
         let stats = Arc::new(ShareStats::default());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -228,6 +232,7 @@ impl Share {
                 quality,
                 stop: stop.clone(),
                 keyframe: keyframe.clone(),
+                hold: hold.clone(),
                 preview: preview.clone(),
                 stats: stats.clone(),
             };
@@ -242,6 +247,7 @@ impl Share {
         Ok(Share {
             stop,
             keyframe,
+            hold,
             preview,
             stats,
             thread: Some(thread),
@@ -255,6 +261,14 @@ impl Share {
     /// Set it to make the next frame a keyframe, from any thread.
     pub fn keyframe_handle(&self) -> Arc<AtomicBool> {
         self.keyframe.clone()
+    }
+
+    /// While it is set, new pictures are left out instead of encoded: the
+    /// links are still clearing a backlog, and more frames would only join
+    /// the queue. Nothing is lost to the viewer's decoder (the next frame
+    /// follows the last one sent), the picture just waits.
+    pub fn hold_handle(&self) -> Arc<AtomicBool> {
+        self.hold.clone()
     }
 
     /// What the sharer sees of their own stream.
@@ -840,6 +854,7 @@ struct Job {
     quality: Quality,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
     preview: Arc<Preview>,
     stats: Arc<ShareStats>,
 }
@@ -919,6 +934,7 @@ fn capture_loop(
         quality: q,
         stop,
         keyframe,
+        hold,
         preview,
         stats,
     } = job;
@@ -933,10 +949,15 @@ fn capture_loop(
     let _ = ready.send(Ok(()));
     let mailbox = Arc::new(Mailbox::default());
     let encoding = {
-        let (mailbox, keyframe, stats) = (mailbox.clone(), keyframe.clone(), stats.clone());
+        let (mailbox, keyframe, hold, stats) = (
+            mailbox.clone(),
+            keyframe.clone(),
+            hold.clone(),
+            stats.clone(),
+        );
         std::thread::Builder::new()
             .name("zc-screen-encode".into())
-            .spawn(move || encode_loop(q, encoder, &mailbox, &keyframe, &stats, on_frame))
+            .spawn(move || encode_loop(q, encoder, &mailbox, &keyframe, &hold, &stats, on_frame))
     };
     let mut clock = Clock::new(q.fps);
     let heights = steps(q.max_height);
@@ -1047,6 +1068,7 @@ fn encode_loop(
     mut encoder: Encoder,
     mailbox: &Mailbox,
     keyframe: &AtomicBool,
+    hold: &AtomicBool,
     stats: &ShareStats,
     mut on_frame: impl FnMut(EncodedFrame) -> FrameReply,
 ) {
@@ -1062,6 +1084,12 @@ fn encode_loop(
     let mut gpu_ok = std::env::var("ZC_SOFTWARE_VIDEO").as_deref() != Ok("1");
     *stats.encoder.lock().unwrap() = "CPU (openh264)".into();
     while let Some(planes) = mailbox.take() {
+        // Links still busy with what is already on its way: leave this
+        // picture out (a keyframe somebody is waiting for goes anyway).
+        if hold.load(Ordering::Relaxed) && !keyframe.load(Ordering::Relaxed) {
+            stats.held.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let (w, h) = (planes.width, planes.height);
         let bps = (q.bitrate as u64 * rate as u64 / 1000) as u32;
         if (w, h) != size {
@@ -1407,6 +1435,81 @@ mod tests {
                 times[90],
                 times[171],
                 times[179]
+            );
+        }
+    }
+
+    /// How closely each encoder follows a bitrate change on busy 1080p
+    /// pictures: what it actually produces after being told 6, 3, 1.5, 0.9
+    /// and 6 Mbit/s. Run with
+    /// `cargo test --release -p zc-video rate_response -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn rate_response() {
+        let (w, h) = (1920u32, 1080u32);
+        let picture = |f: u32| {
+            let mut seed = 0x2545_F491u32.wrapping_add(f.wrapping_mul(0x9E37_79B1));
+            let mut raw = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    let grain = (seed & 0x0f) as i32 - 8;
+                    let base = if (x / 96 + y / 96 + f / 3) % 5 == 0 {
+                        210
+                    } else {
+                        40 + ((x + f * 2) ^ y) as i32 % 90
+                    };
+                    let v = (base + grain).clamp(0, 255) as u8;
+                    raw.extend_from_slice(&[v, v / 2, 255 - v, 255]);
+                }
+            }
+            to_planes(&raw, w, h, w, h, true)
+        };
+        let steps = [6_000_000u32, 3_000_000, 1_500_000, 900_000, 6_000_000];
+        let start = std::env::var("ZC_START_BPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(steps[0]);
+        let mut hw_enc = hw::HwEncoder::new(w, h, 30, start).ok();
+        let mut sw_enc = new_encoder(Quality::FULL_HD_30).unwrap();
+        let mut f = 0u32;
+        for bps in steps {
+            if let Some(e) = hw_enc.as_mut() {
+                println!("{}", e.probe_bitrate(bps));
+            }
+            set_encoder_bitrate(&mut sw_enc, bps);
+            let (mut hw_bytes, mut hw_n, mut sw_bytes, mut sw_n) = (0usize, 0u32, 0usize, 0u32);
+            let (mut hw_max, mut sw_max) = (0usize, 0usize);
+            for k in 0..90 {
+                let planes = picture(f);
+                if let Some(e) = hw_enc.as_mut() {
+                    for fr in e.encode(&planes.yuv, f == 0).unwrap() {
+                        // The first second after a change is the encoder settling.
+                        if k >= 30 {
+                            hw_bytes += fr.data.len();
+                            hw_n += 1;
+                            hw_max = hw_max.max(fr.data.len());
+                        }
+                    }
+                }
+                let data = sw_enc.encode(&planes.yuv).unwrap().to_vec();
+                if k >= 30 {
+                    sw_bytes += data.len();
+                    sw_n += 1;
+                    sw_max = sw_max.max(data.len());
+                }
+                f += 1;
+            }
+            let mbit = |bytes: usize, n: u32| bytes as f64 * 8.0 * 30.0 / n.max(1) as f64 / 1e6;
+            println!(
+                "told {:>4.1} Mbit/s: card makes {:>4.1} (largest frame {:>3} KB, {hw_n} frames), openh264 makes {:>4.1} (largest {:>3} KB, {sw_n} frames)",
+                bps as f64 / 1e6,
+                mbit(hw_bytes, hw_n),
+                hw_max / 1000,
+                mbit(sw_bytes, sw_n),
+                sw_max / 1000,
             );
         }
     }

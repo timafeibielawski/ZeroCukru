@@ -108,11 +108,27 @@ impl HwEncoder {
             if let Some(c) = &codec {
                 // Best effort: drivers differ in what they accept.
                 let _ = c.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
-                let _ = c.SetValue(
-                    &CODECAPI_AVEncCommonRateControlMode,
-                    &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
-                );
+                let mode = std::env::var("ZC_RC_MODE")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32);
+                let _ = c.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(mode));
                 let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate));
+                if let Ok(v) = std::env::var("ZC_RC_MAX").map(|v| v.parse::<f64>().unwrap_or(1.0)) {
+                    let _ = c.SetValue(
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        &VARIANT::from((bitrate as f64 * v) as u32),
+                    );
+                }
+                if let Ok(v) = std::env::var("ZC_RC_BUF").map(|v| v.parse::<f64>().unwrap_or(1.0)) {
+                    let _ = c.SetValue(
+                        &CODECAPI_AVEncCommonBufferSize,
+                        &VARIANT::from((bitrate as f64 * v) as u32),
+                    );
+                }
+                if let Ok(v) = std::env::var("ZC_RC_MAXQP").map(|v| v.parse::<u32>().unwrap_or(51)) {
+                    let _ = c.SetValue(&CODECAPI_AVEncVideoMaxQP, &VARIANT::from(v));
+                }
                 let _ = c.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(fps * 10));
                 let _ = c.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
             }
@@ -169,6 +185,41 @@ impl HwEncoder {
     /// The encoder's own name, such as "NVIDIA H.264 Encoder MFT".
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Temporary: what the encoder says to a bitrate change.
+    pub fn probe_bitrate(&mut self, bps: u32) -> String {
+        let Some(c) = &self.codec else {
+            return "no codec api".into();
+        };
+        let mut out = String::new();
+        // SAFETY: COM calls on a live interface.
+        unsafe {
+            let r = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
+            out += &format!("set mean {bps}: {r:?}; ");
+            if std::env::var("ZC_RC_MAX").is_ok() {
+                let m = std::env::var("ZC_RC_MAX").unwrap().parse::<f64>().unwrap_or(1.0);
+                let r = c.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from((bps as f64 * m) as u32));
+                out += &format!("set max: {r:?}; ");
+            }
+            match c.GetValue(&CODECAPI_AVEncCommonMeanBitRate) {
+                Ok(v) => out += &format!("mean now {:?}; ", u32::try_from(&v)),
+                Err(e) => out += &format!("get mean: {e}; "),
+            }
+            match c.GetValue(&CODECAPI_AVEncCommonRateControlMode) {
+                Ok(v) => out += &format!("mode {:?}; ", u32::try_from(&v)),
+                Err(e) => out += &format!("get mode: {e}; "),
+            }
+            match c.GetValue(&CODECAPI_AVEncCommonMaxBitRate) {
+                Ok(v) => out += &format!("max {:?}; ", u32::try_from(&v)),
+                Err(e) => out += &format!("get max: {e}; "),
+            }
+            match c.GetValue(&CODECAPI_AVEncCommonBufferSize) {
+                Ok(v) => out += &format!("buffer {:?}; ", u32::try_from(&v)),
+                Err(e) => out += &format!("get buffer: {e}; "),
+            }
+        }
+        out
     }
 
     pub fn set_bitrate(&mut self, bps: u32) {

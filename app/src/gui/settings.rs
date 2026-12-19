@@ -815,9 +815,24 @@ impl Gui {
                 let mut fx = media.effects();
                 let before = fx;
                 tick(ui, &mut fx.noise, "Remove background noise", 32);
-                tick(ui, &mut fx.echo, "Remove echo (for speakers instead of headphones)", 33);
-                tick(ui, &mut fx.auto_volume, "Even out my mic volume automatically", 34);
-                tick(ui, &mut fx.focus, "Voice focus (clearer, more even voice)", 35);
+                tick(
+                    ui,
+                    &mut fx.echo,
+                    "Remove echo (for speakers instead of headphones)",
+                    33,
+                );
+                tick(
+                    ui,
+                    &mut fx.auto_volume,
+                    "Even out my mic volume automatically",
+                    34,
+                );
+                tick(
+                    ui,
+                    &mut fx.focus,
+                    "Voice focus (clearer, more even voice)",
+                    35,
+                );
                 note(
                     ui,
                     "like discord and teams. echo removal learns your room in the first few seconds",
