@@ -1,9 +1,7 @@
 # ZeroCukru
 
-Lightweight, fully peer-to-peer chat, voice, 1080p60 screen sharing, radio and
-file sharing for groups of friends. Written in Rust, for Windows and Linux.
-
-See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+Lightweight, fully peer-to-peer chat, voice, screen sharing and
+file sharing for groups of friends.
 
 ## Status
 
@@ -13,83 +11,11 @@ terminal client (`zerocukru-cli`):
 - End-to-end encrypted group chat, invites approved by vote, offline catch-up.
 - Voice: Opus at 24 kbit/s with noise suppression. **Use headphones**: there
   is no echo cancellation yet.
-- Screen sharing at 720p30, 1080p30 or 1080p60: a whole screen, or one
+- Screen sharing at 1080p30: a whole screen, or one
   window or app (windows covering it stay private), with a preview of your
   own stream while ZeroCukru has focus.
 - Votes: open votes, their results and history are in each group's
   **admin** tab.
-- Radio and file sharing exist in the terminal client only; the window keeps
-  to talking and streaming.
-
-Known gaps are listed in [docs/DESIGN.md §16](docs/DESIGN.md#16-milestones).
-
-## Test it with a friend (Windows)
-
-1. Both install `ZeroCukru-<version>-x64.msi` (from a release, or build it as
-   below). It is unsigned, so Windows SmartScreen warns: click **More info →
-   Run anyway**. Allow the firewall prompt on first start.
-2. Both open ZeroCukru and **Create account** with a username and a
-   passphrase. With **Keep me signed in** ticked, the PC signs you in by
-   itself. To use your account on another PC, open your name in the toolbar,
-   choose **Move account to another PC**, and there pick **Sign in with your
-   account file**.
-3. You: **New group**, then **Invite**, then **Copy**. Send your friend the
-   ticket over any chat; it works once and expires in 7 days.
-4. Your friend: **Join**, paste, **Join**.
-5. Both click **Join voice** on the left. Click **Share screen** and pick a
-   screen or a window; the other clicks **Watch** next to your name.
-
-You connect directly when your networks allow it, and through encrypted
-public relays otherwise; relays can't read anything.
-
-In the terminal client, the radio plays direct `.mp3`, `.ogg`, `.flac`,
-`.m4a` and `.wav` links. For YouTube, SoundCloud and similar, install
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) on the DJ's PC (the member who
-started the radio), e.g. `winget install yt-dlp`.
-
-## Try it
-
-```
-cargo run -p zerocukru --bin zerocukru
-```
-
-The first start creates an account, protected by a passphrase you choose.
-Run a second profile with `--data <folder>` to chat with yourself:
-
-```
-cargo run -p zerocukru --bin zerocukru -- --data ./alice
-cargo run -p zerocukru --bin zerocukru -- --data ./bob
-```
-
-In the first window click **New group**, then **Invite** and copy the ticket.
-In the second, click **Join** and paste it. Then just type.
-The terminal client takes the same options; `/help` lists its commands.
-
-`--local` skips public relays and only connects directly (same machine or LAN).
-
-## Build and test
-
-Rust 1.88+ and, on Windows, the Visual Studio C++ build tools (for OpenH264).
-On Linux also install the ALSA, PipeWire/X11 and Wayland development packages.
-
-```
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-## Windows installer
-
-```
-winget install WiXToolset.WiXCLI
-wix eula accept wix7
-powershell -ExecutionPolicy Bypass -File .\packaging\windows\build-msi.ps1
-```
-
-This builds `target\wix\ZeroCukru-<version>-x64.msi`: a per-user install (no
-admin needed) into `%LOCALAPPDATA%\Programs\ZeroCukru`, with a Start-menu
-shortcut and `zerocukru-cli` on PATH. Uninstalling keeps your profile in
-`%APPDATA%\ZeroCukru`. To sign the exe and MSI, see the header of
-[build-msi.ps1](packaging/windows/build-msi.ps1).
 
 ## License
 
