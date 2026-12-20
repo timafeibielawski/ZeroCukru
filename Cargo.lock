@@ -3053,6 +3053,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -8776,6 +8778,7 @@ name = "zerocukru"
 version = "1.0.11"
 dependencies = [
  "eframe",
+ "image",
  "miniz_oxide 0.8.9",
  "postcard",
  "rpassword",

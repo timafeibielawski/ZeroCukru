@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::mpsc;
+use tokio::time::{Duration, MissedTickBehavior};
 use zc_core::Identity;
 use zerocukru::app::{App, Snapshot, Streams, is_chat_line};
 use zerocukru::media::MediaShared;
@@ -34,6 +35,12 @@ pub enum ToBackend {
     Command(String),
     /// A chat message, sent as typed.
     Say(String),
+    /// Preview an encrypted file directly from the local vault.
+    PreviewAudioFile(String),
+    PreviewImageFile(String),
+    PreviewVideoFile(String),
+    PausePreview(bool),
+    StopVideoPreview,
     ExportAccount {
         path: String,
         passphrase: String,
@@ -56,6 +63,8 @@ pub enum ToUi {
     /// Delete stopped partway; the text says what is left.
     DeleteFailed(String),
     Snapshot(Box<Snapshot>),
+    ImagePreview { title: String, data: Vec<u8> },
+    VideoPreview { title: String, data: Vec<u8> },
     Notice(String),
     Error(String),
     /// An approved invite ticket to show with a Copy button.
@@ -290,13 +299,32 @@ async fn run_session(
         ui.send(ToUi::Snapshot(Box::new(snap)));
     };
     publish(&app);
+    let mut presence_tick = tokio::time::interval(Duration::from_secs(5));
+    presence_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    presence_tick.tick().await;
 
     loop {
         tokio::select! {
+            _ = presence_tick.tick() => {},
             msg = rx.recv() => match msg {
                 None => break,
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),
                 Some(ToBackend::Say(text)) => ui.deliver(app.send_text(&text)),
+                Some(ToBackend::PreviewAudioFile(id)) => {
+                    ui.deliver(app.preview_audio_from_vault(&id));
+                }
+                Some(ToBackend::PreviewImageFile(id)) => match app.preview_image_from_vault(&id) {
+                    Ok((title, data)) => ui.send(ToUi::ImagePreview { title, data }),
+                    Err(e) => ui.send(ToUi::Error(e.to_string())),
+                },
+                Some(ToBackend::PreviewVideoFile(id)) => match app.video_from_vault(&id) {
+                    Ok((title, data)) => ui.send(ToUi::VideoPreview { title, data }),
+                    Err(e) => ui.send(ToUi::Error(e.to_string())),
+                },
+                Some(ToBackend::StopVideoPreview) => {
+                    ui.deliver(app.command("/preview stop").await);
+                }
+                Some(ToBackend::PausePreview(paused)) => app.pause_local_preview(paused),
                 Some(ToBackend::ExportAccount { path, passphrase }) => {
                     app.flush_saves();
                     let dir = args.data.clone();

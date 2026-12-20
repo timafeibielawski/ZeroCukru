@@ -230,6 +230,7 @@ impl Link {
 
 /// Work that finishes in the background and needs the app's attention.
 pub enum Internal {
+    LocalPreviewEnded(Option<String>),
     RadioFetched {
         group: GroupId,
         url: String,
@@ -276,6 +277,7 @@ pub struct MediaShared {
     deafened: AtomicBool,
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
+    local_previewing: AtomicBool,
     /// The microphone and speakers picked in settings.
     devices: Mutex<zc_voice::DeviceChoice>,
     /// Where the audio choices are kept between runs.
@@ -372,6 +374,7 @@ impl MediaShared {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
+            local_previewing: AtomicBool::new(false),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             speed: Mutex::new(Default::default()),
@@ -785,6 +788,10 @@ impl MediaShared {
 
     pub fn stream_muted(&self) -> bool {
         self.stream_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn local_previewing(&self) -> bool {
+        self.local_previewing.load(Ordering::Relaxed)
     }
 
     pub fn set_stream_muted(&self, v: bool) {
@@ -1208,6 +1215,8 @@ pub struct Media {
     share: Option<Outgoing>,
     watch: Option<Watching>,
     radio: Option<RadioPlayer>,
+    local_preview: Option<zc_radio::Player>,
+    preview_audio: Option<Audio>,
     radio_seq: Arc<AtomicU32>,
     shares: u64,
     pub transfers: Arc<crate::transfer::Transfers>,
@@ -1247,6 +1256,8 @@ impl Media {
             share: None,
             watch: None,
             radio: None,
+            local_preview: None,
+            preview_audio: None,
             radio_seq: Arc::new(AtomicU32::new(0)),
             shares: 0,
             transfers,
@@ -1284,6 +1295,7 @@ impl Media {
     }
 
     pub fn join_call(&mut self, g: GroupId) -> AppResult<()> {
+        self.stop_local_preview();
         self.leave_call();
         // The call's own speakers take over the share's sound.
         if let Some(w) = &mut self.watch
@@ -1565,6 +1577,7 @@ impl Media {
     }
 
     pub fn watch(&mut self, g: GroupId, peer: PeerId) {
+        self.stop_local_preview();
         self.stop_watch();
         // Room for a burst: a frame dropped here costs a freeze until the
         // next keyframe.
@@ -1646,6 +1659,65 @@ impl Media {
             group: g,
             _player: player,
         });
+    }
+
+    /// Plays an audio attachment on this PC only. The existing call/watch
+    /// mixer is reused; otherwise a playback-only device is opened.
+    pub fn play_local_preview(&mut self, track: zc_radio::Fetched) -> AppResult<()> {
+        self.stop_local_preview();
+        let mixer = if let Some(mixer) = self.shared.mixer.lock().unwrap().clone() {
+            mixer
+        } else {
+            let audio = Audio::playback(&self.shared.devices())?;
+            let mixer = audio.mixer.clone();
+            {
+                let mut m = mixer.lock().unwrap();
+                m.radio_volume = self.shared.radio_volume();
+                m.voice_volume = crate::media::loudness(self.shared.voice_volume());
+                m.screen_volume = crate::media::loudness(self.shared.screen_volume());
+                m.deafened = self.shared.deafened();
+            }
+            *self.shared.mixer.lock().unwrap() = Some(mixer.clone());
+            self.preview_audio = Some(audio);
+            mixer
+        };
+        self.shared.local_previewing.store(true, Ordering::Relaxed);
+        let key = TrackKey {
+            peer: self.me.0,
+            kind: TrackKind::Preview,
+        };
+        let for_packets = mixer.clone();
+        let internal = self.internal.clone();
+        self.local_preview = Some(zc_radio::Player::start(
+            track,
+            self.radio_seq.clone(),
+            move |seq, packet| for_packets.lock().unwrap().push(key, seq, &packet),
+            move |error| {
+                let _ = internal.send(Internal::LocalPreviewEnded(error));
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn stop_local_preview(&mut self) {
+        self.local_preview.take();
+        self.shared.local_previewing.store(false, Ordering::Relaxed);
+        let key = TrackKey {
+            peer: self.me.0,
+            kind: TrackKind::Preview,
+        };
+        if let Some(mixer) = self.shared.mixer.lock().unwrap().clone() {
+            mixer.lock().unwrap().remove(&key);
+        }
+        if self.preview_audio.take().is_some() {
+            self.shared.detach();
+        }
+    }
+
+    pub fn set_local_preview_paused(&mut self, paused: bool) {
+        if let Some(player) = &self.local_preview {
+            player.set_paused(paused);
+        }
     }
 
     pub fn radio_stop(&mut self) {

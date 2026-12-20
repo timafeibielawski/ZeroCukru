@@ -372,6 +372,8 @@ pub struct MemberView {
     pub key: [u8; 32],
     pub name: String,
     pub me: bool,
+    /// There is a live authenticated network connection to this peer.
+    pub online: bool,
     pub in_voice: bool,
     /// Sharing their screen, at this quality.
     pub sharing: Option<String>,
@@ -393,6 +395,8 @@ pub struct RadioView {
 pub struct FileView {
     /// Hex id, as `/download` and `/save` take it.
     pub id: String,
+    /// Original filename, used to offer in-app previews before export.
+    pub name: String,
     pub state: FileState,
 }
 
@@ -728,6 +732,7 @@ impl App {
                     format!("{name} ({})", human_size(*size)),
                     Some(FileView {
                         id: hex(&id.0),
+                        name: name.clone(),
                         state: if Self::file_expired(m.body.sent_unix) {
                             FileState::Expired
                         } else {
@@ -778,6 +783,7 @@ impl App {
                 key: p.0,
                 name: self.name_of(p),
                 me: *p == me,
+                online: *p == me || self.node.link(p).is_some(),
                 in_voice: voice.is_some_and(|v| v.contains(p)),
                 sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
                 sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
@@ -836,6 +842,7 @@ impl App {
 
     pub async fn shutdown(&mut self) {
         self.voice_off();
+        self.media.stop_local_preview();
         self.share_off();
         self.media.stop_watch();
         self.media.radio_stop();
@@ -1166,6 +1173,10 @@ impl App {
             "file" => self.share_file(rest)?,
             "download" => self.download(rest)?,
             "save" => self.save_file(rest)?,
+            "preview" if rest == "stop" => {
+                self.media.stop_local_preview();
+                vec![]
+            }
             "name" => self.set_name(rest)?,
             "voice" => match rest {
                 "off" => self.voice_off(),
@@ -2233,6 +2244,13 @@ impl App {
 
     pub fn internal_event(&mut self, ev: Internal) -> AppResult<Vec<String>> {
         let out = match ev {
+            Internal::LocalPreviewEnded(error) => {
+                self.media.stop_local_preview();
+                if let Some(error) = error {
+                    return Err(format!("Audio preview failed: {error}").into());
+                }
+                vec![]
+            }
             Internal::RadioFetched { group, url, result } => {
                 let Some(h) = self.radio_host.as_mut().filter(|h| h.group == group) else {
                     return Ok(vec![]);
@@ -2556,6 +2574,84 @@ impl App {
             );
         }
         Ok(out)
+    }
+
+    pub fn preview_image_from_vault(&self, id: &str) -> AppResult<(String, Vec<u8>)> {
+        const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+        let id = parse_file_id(id)?;
+        if self.vault.manifest(id)?.size > MAX_IMAGE_BYTES as u64 {
+            return Err("Image preview is limited to 64 MiB.".into());
+        }
+        let (name, data) = self.vault.get(id)?;
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff") {
+            return Err("I can preview BMP, JPEG, PNG and TIFF images.".into());
+        }
+        Ok((name, data))
+    }
+
+    pub fn preview_audio_from_vault(&mut self, id: &str) -> AppResult<Vec<String>> {
+        const MAX_AUDIO_BYTES: usize = 128 * 1024 * 1024;
+        let id = parse_file_id(id)?;
+        if self.vault.manifest(id)?.size > MAX_AUDIO_BYTES as u64 {
+            return Err("Audio preview is limited to 128 MiB.".into());
+        }
+        let (title, data) = self.vault.get(id)?;
+        let ext = Path::new(&title)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "mp3" | "ogg" | "oga" | "flac" | "wav" | "m4a" | "aac" | "mp4" | "mov" | "m4v"
+        ) {
+            return Err("I can preview MP3, OGG, FLAC, WAV, M4A and AAC audio files.".into());
+        }
+        self.play_audio_preview(title.clone(), ext, data)?;
+        Ok(vec![format!("Playing {title} on this PC only.")])
+    }
+
+    pub fn pause_local_preview(&mut self, paused: bool) {
+        self.media.set_local_preview_paused(paused);
+    }
+
+    pub fn video_from_vault(&mut self, id: &str) -> AppResult<(String, Vec<u8>)> {
+        const MAX_VIDEO_PREVIEW_BYTES: usize = 128 * 1024 * 1024;
+        let id = parse_file_id(id)?;
+        if self.vault.manifest(id)?.size > MAX_VIDEO_PREVIEW_BYTES as u64 {
+            return Err("Video preview is limited to 128 MiB.".into());
+        }
+        let (name, data) = self.vault.get(id)?;
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "mpeg" | "mpg" | "wmv" | "flv"
+        ) {
+            return Err("I can preview MP4, MOV, M4V, MKV, WebM, AVI and MPEG video files.".into());
+        }
+        // MP4-family audio uses the same local speaker mixer while the video
+        // is shown. Other video containers remain silent.
+        if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+            self.play_audio_preview(name.clone(), ext, data.clone())?;
+        }
+        Ok((name, data))
+    }
+
+    fn play_audio_preview(&mut self, title: String, ext: String, data: Vec<u8>) -> AppResult<()> {
+        self.media.play_local_preview(zc_radio::Fetched {
+            title,
+            data,
+            ext: Some(ext),
+        })
     }
 
     // ---- radio ------------------------------------------------------------

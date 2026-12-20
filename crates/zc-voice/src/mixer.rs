@@ -10,6 +10,8 @@ use crate::opus::{Decoder, FRAME};
 pub enum TrackKind {
     Voice,
     Radio,
+    /// Audio preview played only on this device.
+    Preview,
     /// The sound of a screen share being watched.
     Screen,
 }
@@ -179,7 +181,9 @@ impl Mixer {
                             &mut voices,
                             deafened,
                         ),
-                        TrackKind::Radio => (radio_volume, &mut out, deafened),
+                        TrackKind::Radio | TrackKind::Preview => {
+                            (radio_volume, &mut out, deafened)
+                        }
                         TrackKind::Screen => (screen_volume, &mut out, screen_muted),
                     };
                     if !silent {
@@ -235,6 +239,10 @@ impl Mixer {
 
     pub fn clear(&mut self) {
         self.tracks.clear();
+    }
+
+    pub fn remove(&mut self, key: &TrackKey) {
+        self.tracks.remove(key);
     }
 }
 

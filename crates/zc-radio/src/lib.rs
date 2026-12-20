@@ -30,7 +30,9 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(90);
 /// Packets sent ahead of real time, to fill listeners' jitter buffers.
 const LEAD_PACKETS: u64 = 3;
-const AUDIO_EXTS: [&str; 8] = ["mp3", "ogg", "oga", "flac", "wav", "m4a", "aac", "mp4"];
+const AUDIO_EXTS: [&str; 10] = [
+    "mp3", "ogg", "oga", "flac", "wav", "m4a", "aac", "mp4", "mov", "m4v",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -219,6 +221,7 @@ fn yt_dlp_blocking(url: &str) -> Result<Fetched> {
 pub struct Player {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -233,13 +236,15 @@ impl Player {
     ) -> Player {
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let thread = {
             let stop = stop.clone();
             let done = done.clone();
+            let paused = paused.clone();
             std::thread::Builder::new()
                 .name("zc-radio".into())
                 .spawn(move || {
-                    let r = stream(track, &stop, &seq, &mut on_packet);
+                    let r = stream(track, &stop, &paused, &seq, &mut on_packet);
                     done.store(true, Ordering::Relaxed);
                     if !stop.load(Ordering::Relaxed) {
                         on_end(r.err().map(|e| e.to_string()));
@@ -247,7 +252,16 @@ impl Player {
                 })
                 .ok()
         };
-        Player { stop, done, thread }
+        Player {
+            stop,
+            done,
+            paused,
+            thread,
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     pub fn is_finished(&self) -> bool {
@@ -271,6 +285,7 @@ fn dec_err(e: impl std::fmt::Display) -> Error {
 fn stream(
     track: Fetched,
     stop: &AtomicBool,
+    paused: &AtomicBool,
     seq: &AtomicU32,
     on_packet: &mut impl FnMut(u32, Vec<u8>),
 ) -> Result<()> {
@@ -304,9 +319,18 @@ fn stream(
     let mut resampler: Option<(u32, Resampler)> = None;
     let mut samples: Vec<f32> = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
-    let start = Instant::now();
+    let mut start = Instant::now();
+    let mut paused_since = None;
     let mut sent: u64 = 0;
     while !stop.load(Ordering::Relaxed) {
+        if paused.load(Ordering::Relaxed) {
+            paused_since.get_or_insert_with(Instant::now);
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if let Some(since) = paused_since.take() {
+            start += Instant::now().saturating_duration_since(since);
+        }
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
             Ok(None) => break,
@@ -341,8 +365,18 @@ fn stream(
             let frame: Vec<f32> = pending.drain(..FRAME * 2).collect();
             let pkt = encoder.encode(&frame).map_err(dec_err)?;
             let due = start + Duration::from_millis(20 * sent.saturating_sub(LEAD_PACKETS));
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
+            while let Some(wait) = due.checked_duration_since(Instant::now()) {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if paused.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(wait.min(Duration::from_millis(10)));
+            }
+            if paused.load(Ordering::Relaxed) {
+                paused_since.get_or_insert_with(Instant::now);
+                continue;
             }
             on_packet(seq.fetch_add(1, Ordering::Relaxed), pkt);
             sent += 1;

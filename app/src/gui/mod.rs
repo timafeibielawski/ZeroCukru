@@ -85,6 +85,14 @@ enum Dialog {
         button: &'static str,
     },
 }
+
+enum MessageAction {
+    Command(String),
+    PreviewImageFile(String),
+    PreviewAudioFile(String),
+    PreviewVideoFile(String),
+    StopAudio,
+}
 const TALK_LEVEL: f32 = 0.02;
 /// Below these toolbar widths the buttons lose their words, then the
 /// masthead its title, then your name its text (measured with 1.0.6's
@@ -163,6 +171,18 @@ pub struct Gui {
     video: Option<(u64, TextureHandle)>,
     /// Our own stream, as the preview shows it.
     preview_tex: Option<(u64, TextureHandle)>,
+    file_preview: Option<String>,
+    file_preview_rx: Option<std::sync::mpsc::Receiver<Result<(usize, usize, Vec<u8>), String>>>,
+    file_preview_data: Option<(String, Vec<u8>)>,
+    file_preview_tex: Option<TextureHandle>,
+    file_preview_error: Option<String>,
+    file_video: Option<String>,
+    file_video_rx: Option<std::sync::mpsc::Receiver<Result<zc_video::Image, String>>>,
+    file_video_data: Option<(String, Vec<u8>)>,
+    file_video_tex: Option<TextureHandle>,
+    file_video_error: Option<String>,
+    file_video_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    file_video_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     fullscreen: bool,
     asked_name: bool,
     /// Account files found on this PC, for the sign-in screen.
@@ -297,6 +317,18 @@ impl Gui {
             dialog: None,
             video: None,
             preview_tex: None,
+            file_preview: None,
+            file_preview_rx: None,
+            file_preview_data: None,
+            file_preview_tex: None,
+            file_preview_error: None,
+            file_video: None,
+            file_video_rx: None,
+            file_video_data: None,
+            file_video_tex: None,
+            file_video_error: None,
+            file_video_stop: None,
+            file_video_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fullscreen: false,
             asked_name: false,
             found: Vec::new(),
@@ -563,6 +595,12 @@ impl Gui {
                             });
                         }
                     }
+                }
+                ToUi::ImagePreview { title, data } => {
+                    self.file_preview_data = Some((title, data));
+                }
+                ToUi::VideoPreview { title, data } => {
+                    self.file_video_data = Some((title, data));
                 }
                 ToUi::Notice(n) if !n.is_empty() => self.note(n, false),
                 ToUi::Notice(_) => {}
@@ -1850,30 +1888,52 @@ impl Gui {
         let mut open = true;
         egui::Window::new("Call and stream details")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
-            .default_width(460.0)
+            .default_width(520.0)
             .show(ctx, |ui| {
-                if lines.is_empty() {
-                    ui.label("Nothing running: join a call, share or watch a screen.");
-                }
-                let mut section = "";
-                for (s, line) in &lines {
-                    if *s != section {
-                        section = s;
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(*s).strong());
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    if lines.is_empty() {
+                        ui.label("Nothing running: join a call, share or watch a screen.");
                     }
-                    ui.label(RichText::new(line).small());
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Hover a member's signal bars for their ping and whether the link is direct.",
-                    )
-                    .small()
-                    .color(theme::MUTED),
-                );
+                    let mut section = "";
+                    for (s, line) in &lines {
+                        if *s != section {
+                            section = s;
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(*s).strong());
+                        }
+                        ui.label(RichText::new(line).small());
+                    }
+                    if self.snapshot.members.len() > 1 {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("People in this group").strong());
+                        for member in self.snapshot.members.iter().filter(|m| !m.me) {
+                            let status = if member.online { "online" } else { "offline" };
+                            if let Some(link) = media.link(&member.key) {
+                                let route = if link.direct { "direct" } else { "relay" };
+                                let loss = link.loss.map_or_else(
+                                    || "loss unknown".to_string(),
+                                    |loss| format!("{loss:.1}% voice loss"),
+                                );
+                                ui.label(RichText::new(format!(
+                                    "{} — {status}, {:.0} ms, {route}, {loss}",
+                                    member.name, link.rtt_ms
+                                )).small());
+                            } else {
+                                ui.label(RichText::new(format!("{} — {status}", member.name)).small());
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Voice buffer, packet recovery, mic load, stream encoder and viewer stats are live.",
+                        )
+                        .small()
+                        .color(theme::MUTED),
+                    );
+                });
             });
         if !open {
             self.diagnostics = false;
@@ -2043,6 +2103,7 @@ impl Gui {
                         if m.admin {
                             state.push("\u{2605} admin".to_string());
                         }
+                        state.push(if m.online { "online" } else { "offline" }.to_string());
                         if m.in_voice {
                             state.push(theme::with_icon(icon::MIC, "in voice"));
                         }
@@ -2216,6 +2277,202 @@ impl Gui {
                     });
                 });
             }
+        }
+    }
+
+    fn file_preview_window(&mut self, ctx: &egui::Context) {
+        if let Some((title, data)) = self.file_preview_data.take() {
+            self.open_image_preview_data(ctx, title, data);
+        }
+        if let Some(result) = self.file_preview_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Could not load this image.".into()))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }) {
+            self.file_preview_rx = None;
+            match result {
+                Ok((width, height, rgba)) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    self.file_preview_tex = Some(ctx.load_texture(
+                        "file-preview",
+                        image,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                Err(error) => self.file_preview_error = Some(error),
+            }
+        }
+        let Some(title) = self.file_preview.clone() else {
+            return;
+        };
+        if self.file_preview_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let mut open = true;
+        egui::Window::new(format!("Preview · {title}"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([760.0, 560.0])
+            .show(ctx, |ui| {
+                if let Some(texture) = &self.file_preview_tex {
+                    draw_fitted(ui, texture, ui.available_size());
+                } else if let Some(error) = &self.file_preview_error {
+                    ui.label(RichText::new(error).color(theme::ERROR));
+                } else {
+                    ui.centered_and_justified(|ui| ui.label("Loading image…"));
+                }
+            });
+        if !open {
+            self.file_preview = None;
+            self.file_preview_rx = None;
+            self.file_preview_tex = None;
+            self.file_preview_error = None;
+        }
+    }
+
+    fn open_image_preview_data(&mut self, ctx: &egui::Context, title: String, data: Vec<u8>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repaint = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("zc-image-preview".into())
+            .spawn(move || {
+                let result = (|| {
+                    const MAX_PIXELS: u64 = 32_000_000;
+                    let reader = image::ImageReader::new(std::io::Cursor::new(data.clone()))
+                        .with_guessed_format()
+                        .map_err(|e| e.to_string())?;
+                    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+                    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+                        return Err("Image is too large to preview (32 megapixel limit).".into());
+                    }
+                    let image = image::load_from_memory(&data)
+                        .map_err(|e| e.to_string())?
+                        .to_rgba8();
+                    Ok((width as usize, height as usize, image.into_raw()))
+                })();
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+        self.file_preview = Some(title);
+        self.file_preview_rx = Some(rx);
+        self.file_preview_tex = None;
+        self.file_preview_error = None;
+    }
+
+    fn open_video_preview(&mut self, ctx: &egui::Context, title: String, data: Vec<u8>) {
+        if let Some(stop) = self.file_video_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_paused = paused.clone();
+        let repaint = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let extension = std::path::Path::new(&title)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let _ = std::thread::Builder::new()
+            .name("zc-video-preview".into())
+            .spawn(move || {
+                play_video_file(data, &extension, &worker_stop, &worker_paused, tx);
+                repaint.request_repaint();
+            });
+        self.file_video = Some(title);
+        self.file_video_rx = Some(rx);
+        self.file_video_data = None;
+        self.file_video_tex = None;
+        self.file_video_error = None;
+        self.file_video_stop = Some(stop);
+        self.file_video_paused = paused;
+    }
+
+    fn stop_video_preview(&mut self) {
+        if let Some(stop) = self.file_video_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.backend.send(ToBackend::StopVideoPreview);
+        self.file_video = None;
+        self.file_video_rx = None;
+        self.file_video_tex = None;
+        self.file_video_error = None;
+        self.file_video_paused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn video_preview_window(&mut self, ctx: &egui::Context) {
+        if let Some((title, data)) = self.file_video_data.take() {
+            self.open_video_preview(ctx, title, data);
+        }
+        let mut last_frame = None;
+        let mut finished = false;
+        if let Some(rx) = &self.file_video_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(frame)) => last_frame = Some(frame),
+                    Ok(Err(error)) => {
+                        self.file_video_error = Some(error);
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if let Some(frame) = last_frame {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width, frame.height],
+                &frame.rgba,
+            );
+            self.file_video_tex = Some(ctx.load_texture(
+                "file-video-preview",
+                image,
+                TextureOptions::LINEAR,
+            ));
+        }
+        if finished {
+            self.file_video_rx = None;
+        }
+        let Some(title) = self.file_video.clone() else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(33));
+        let mut open = true;
+        let mut stop_clicked = false;
+        egui::Window::new(format!("Video · {title}"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([900.0, 600.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let paused = self.file_video_paused.load(std::sync::atomic::Ordering::Relaxed);
+                    if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                        self.file_video_paused.store(!paused, std::sync::atomic::Ordering::Relaxed);
+                        self.backend.send(ToBackend::PausePreview(!paused));
+                    }
+                    if ui.button("Stop").clicked() {
+                        stop_clicked = true;
+                    }
+                    ui.label(RichText::new("Video plays locally").small().color(theme::MUTED));
+                });
+                if let Some(texture) = &self.file_video_tex {
+                    draw_fitted(ui, texture, ui.available_size());
+                } else if let Some(error) = &self.file_video_error {
+                    ui.label(RichText::new(error).color(theme::ERROR));
+                } else {
+                    ui.centered_and_justified(|ui| ui.label("Opening video…"));
+                }
+            });
+        if !open || stop_clicked {
+            self.stop_video_preview();
         }
     }
 
@@ -2574,6 +2831,7 @@ impl Gui {
 
     fn chat(&mut self, ui: &mut egui::Ui) {
         let mut cmd = None;
+        let previewing_audio = self.media.as_ref().is_some_and(|m| m.local_previewing());
         let group = self
             .snapshot
             .current
@@ -2601,7 +2859,7 @@ impl Gui {
                         .on_hover_text("Kept compressed and encrypted on this PC")
                         .clicked()
                     {
-                        cmd = Some(line.to_string());
+                        cmd = Some(MessageAction::Command(line.to_string()));
                     }
                 });
                 if self.snapshot.messages.is_empty() {
@@ -2676,8 +2934,10 @@ impl Gui {
                                                 .color(theme::person_color(&m.author)),
                                         );
                                     }
-                                    if let Some(c) = Self::message_body(ui, m) {
-                                        cmd = Some(c);
+                                    if let Some(action) =
+                                        Self::message_body(ui, m, previewing_audio)
+                                    {
+                                        cmd = Some(action);
                                     }
                                 });
                             });
@@ -2685,13 +2945,29 @@ impl Gui {
                 }
                 ui.add_space(6.0);
             });
-        if let Some(c) = cmd {
-            self.command(c);
+        if let Some(action) = cmd {
+            match action {
+                MessageAction::Command(c) => self.command(c),
+                MessageAction::PreviewImageFile(id) => {
+                    self.backend.send(ToBackend::PreviewImageFile(id));
+                }
+                MessageAction::PreviewAudioFile(id) => {
+                    self.backend.send(ToBackend::PreviewAudioFile(id));
+                }
+                MessageAction::PreviewVideoFile(id) => {
+                    self.backend.send(ToBackend::PreviewVideoFile(id));
+                }
+                MessageAction::StopAudio => self.command("/preview stop"),
+            }
         }
     }
 
-    /// Draws a message; returns a command for a button in it, if clicked.
-    fn message_body(ui: &mut egui::Ui, m: &MessageView) -> Option<String> {
+    /// Draws a message and returns the action for a button in it.
+    fn message_body(
+        ui: &mut egui::Ui,
+        m: &MessageView,
+        previewing_audio: bool,
+    ) -> Option<MessageAction> {
         let Some(file) = &m.file else {
             ui.label(&m.text);
             return None;
@@ -2716,7 +2992,7 @@ impl Gui {
                         )
                         .clicked()
                         {
-                            cmd = Some(format!("/download {id}"));
+                            cmd = Some(MessageAction::Command(format!("/download {id}")));
                         }
                     }
                     FileState::Downloading {
@@ -2746,6 +3022,10 @@ impl Gui {
                     }
                     FileState::Ready if m.mine => {
                         ui.label(RichText::new("Shared").small().color(theme::MUTED));
+                        if let Some(action) = Self::vault_preview_action(ui, file, previewing_audio)
+                        {
+                            cmd = Some(action);
+                        }
                     }
                     FileState::Ready => {
                         if theme::primary(
@@ -2756,10 +3036,18 @@ impl Gui {
                         )
                         .clicked()
                         {
-                            cmd = Some(format!("/save {id}"));
+                            cmd = Some(MessageAction::Command(format!("/save {id}")));
+                        }
+                        if let Some(action) = Self::vault_preview_action(ui, file, previewing_audio)
+                        {
+                            cmd = Some(action);
                         }
                     }
                     FileState::Saved(path) => {
+                        if let Some(action) = Self::vault_preview_action(ui, file, previewing_audio)
+                        {
+                            cmd = Some(action);
+                        }
                         if ui
                             .button(theme::with_icon(icon::FOLDER, "Show in folder"))
                             .on_hover_text(path.as_str())
@@ -2783,13 +3071,46 @@ impl Gui {
                             .button(theme::with_icon(icon::REFRESH, "Try again"))
                             .clicked()
                         {
-                            cmd = Some(format!("/download {id}"));
+                            cmd = Some(MessageAction::Command(format!("/download {id}")));
                         }
                     }
                 }
             });
         });
         cmd
+    }
+
+    fn vault_preview_action(
+        ui: &mut egui::Ui,
+        file: &zerocukru::app::FileView,
+        previewing_audio: bool,
+    ) -> Option<MessageAction> {
+        if is_previewable_image(&file.name)
+            && ui.button(theme::with_icon(icon::VIEW, "Preview image")).clicked()
+        {
+            return Some(MessageAction::PreviewImageFile(file.id.clone()));
+        }
+        if is_previewable_video(&file.name)
+            && ui.button(theme::with_icon(icon::VIEW, "Play video here")).clicked()
+        {
+            return Some(MessageAction::PreviewVideoFile(file.id.clone()));
+        }
+        if is_previewable_audio(&file.name)
+            && ui
+                .button(if previewing_audio {
+                    theme::with_icon(icon::STOP, "Stop audio")
+                } else {
+                    "Play audio here".to_owned()
+                })
+                .clicked()
+        {
+            return Some(if previewing_audio {
+                MessageAction::StopAudio
+            } else {
+                MessageAction::PreviewAudioFile(file.id.clone())
+            });
+        }
+        None
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -3481,6 +3802,200 @@ fn shorten(text: &str, max: usize) -> String {
     out
 }
 
+fn play_video_file(
+    data: Vec<u8>,
+    extension: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    paused: &std::sync::atomic::AtomicBool,
+    frames: std::sync::mpsc::SyncSender<Result<zc_video::Image, String>>,
+) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let result = (|| -> Result<(), String> {
+        const MAX_PIXELS: u64 = 33_177_600;
+        let mut file = tempfile::Builder::new()
+            .prefix("zerocukru-preview-")
+            .suffix(&format!(".{extension}"))
+            .tempfile()
+            .map_err(|e| format!("Couldn't prepare the video preview: {e}"))?;
+        file.write_all(&data)
+            .map_err(|e| format!("Couldn't prepare the video preview: {e}"))?;
+
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .arg("stream=width,height,r_frame_rate")
+            .args(["-of", "json"])
+            .arg(file.path())
+            .output()
+            .map_err(|_| {
+                "Video preview needs FFmpeg (ffmpeg and ffprobe) available in PATH.".to_string()
+            })?;
+        if !probe.status.success() {
+            let detail = String::from_utf8_lossy(&probe.stderr);
+            return Err(if detail.trim().is_empty() {
+                "FFmpeg couldn't read this video file.".into()
+            } else {
+                format!("FFmpeg couldn't read this video: {}", detail.trim())
+            });
+        }
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout)
+            .map_err(|e| format!("Couldn't read the video details: {e}"))?;
+        let stream = metadata
+            .get("streams")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|streams| streams.first())
+            .ok_or_else(|| "This file doesn't contain a video track.".to_string())?;
+        let width = stream
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Couldn't read the video's width.".to_string())?;
+        let height = stream
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Couldn't read the video's height.".to_string())?;
+        if width == 0 || height == 0 || width * height > MAX_PIXELS {
+            return Err("Video dimensions are too large to preview.".into());
+        }
+        let fps = stream
+            .get("r_frame_rate")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| {
+                let (n, d) = s.split_once('/')?;
+                let n = n.parse::<f64>().ok()?;
+                let d = d.parse::<f64>().ok()?;
+                (d > 0.0).then_some((n / d).clamp(1.0, 60.0))
+            })
+            .unwrap_or(30.0);
+        let scale = (1280.0 / width as f64)
+            .min(720.0 / height as f64)
+            .min(1.0);
+        let frame_width = ((width as f64 * scale).round() as u32).max(2) & !1;
+        let frame_height = ((height as f64 * scale).round() as u32).max(2) & !1;
+        let frame_len = (frame_width as usize)
+            .checked_mul(frame_height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| "Video frame is too large to preview.".to_string())?;
+
+        let mut child = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i"])
+            .arg(file.path())
+            .args(["-an", "-vf"])
+            .arg(format!("scale={frame_width}:{frame_height}"))
+            .args(["-r"])
+            .arg(format!("{fps:.3}"))
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| {
+                "Video preview needs FFmpeg (ffmpeg and ffprobe) available in PATH.".to_string()
+            })?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Couldn't read decoded video frames.".to_string())?;
+        let mut frame = vec![0u8; frame_len];
+        let mut frame_count = 0usize;
+        loop {
+            while paused.load(std::sync::atomic::Ordering::Relaxed)
+                && !stop.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill();
+                break;
+            }
+            let mut have = 0;
+            while have < frame_len {
+                match stdout.read(&mut frame[have..]) {
+                    Ok(0) if have == 0 => break,
+                    Ok(0) => {
+                        let _ = child.kill();
+                        return Err("Video ended on an incomplete frame.".into());
+                    }
+                    Ok(n) => have += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        let _ = child.kill();
+                        return Err(format!("Couldn't read decoded video: {e}"));
+                    }
+                }
+            }
+            if have == 0 {
+                break;
+            }
+            frame_count += 1;
+            let image = zc_video::Image {
+                width: frame_width as usize,
+                height: frame_height as usize,
+                rgba: frame.clone(),
+            };
+            match frames.try_send(Ok(image)) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("Couldn't stop the video decoder: {e}"))?;
+        if !stop.load(std::sync::atomic::Ordering::Relaxed) && frame_count == 0 {
+            return Err("FFmpeg decoded no video frames.".into());
+        }
+        if !stop.load(std::sync::atomic::Ordering::Relaxed) && !status.success() {
+            return Err("FFmpeg stopped while decoding this video.".into());
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let _ = frames.send(Err(error));
+    }
+}
+
+fn is_previewable_image(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
+            )
+        })
+}
+
+fn is_previewable_audio(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp3" | "ogg" | "oga" | "flac" | "wav" | "m4a" | "aac" | "mp4" | "mov" | "m4v"
+            )
+        })
+}
+
+fn is_previewable_video(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "mpeg" | "mpg" | "wmv" | "flv"
+            )
+        })
+}
+
 /// Puts a frame into a texture, re-uploading only when it changed.
 fn upload(
     ctx: &egui::Context,
@@ -3605,6 +4120,14 @@ fn default_export_path() -> String {
     dir.join("ZeroCukru account.zca").display().to_string()
 }
 
+impl Drop for Gui {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.file_video_stop {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.manage_window(&ui.ctx().clone());
@@ -3637,6 +4160,8 @@ impl eframe::App for Gui {
                 self.dialogs(&ctx);
                 self.pip_window(&ctx);
                 self.diagnostics_window(&ctx);
+                self.file_preview_window(&ctx);
+                self.video_preview_window(&ctx);
                 self.file_drop(ui);
             }
         }
@@ -3647,6 +4172,119 @@ impl eframe::App for Gui {
 mod tests {
     use super::*;
     use zerocukru::app::{GroupView, MemberView, ProposalView, RadioView};
+
+    #[test]
+    fn preview_actions_accept_common_attachment_formats() {
+        for path in ["art.BMP", "photo.jpg", "photo.jpeg", "screen.PNG", "scan.tiff"] {
+            assert!(is_previewable_image(path), "{path}");
+        }
+        for path in ["song.mp3", "song.ogg", "song.flac", "song.wav", "song.m4a", "song.aac"] {
+            assert!(is_previewable_audio(path), "{path}");
+        }
+        for path in ["clip.mp4", "clip.mov", "clip.mkv", "clip.webm", "clip.avi"] {
+            assert!(is_previewable_video(path), "{path}");
+        }
+        assert!(!is_previewable_video("document.pdf"));
+    }
+
+    #[test]
+    fn preview_buttons_work_for_shared_vault_files() {
+        fn click(name: &str) -> Option<MessageAction> {
+            let ctx = egui::Context::default();
+            let file = zerocukru::app::FileView {
+                id: "ab".repeat(32),
+                name: name.into(),
+                state: zerocukru::app::FileState::Ready,
+            };
+            let mut button_rect = egui::Rect::NOTHING;
+            let mut layout = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(500.0, 100.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = if is_previewable_image(name) {
+                        ui.button(theme::with_icon(icon::VIEW, "Preview image"))
+                    } else if is_previewable_video(name) {
+                        ui.button(theme::with_icon(icon::VIEW, "Play video here"))
+                    } else {
+                        ui.button("Play audio here")
+                    };
+                    button_rect = response.rect;
+                },
+            );
+            layout.textures_delta.clear();
+            let pos = button_rect.center();
+            let mut action = None;
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(500.0, 100.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    action = Gui::vault_preview_action(ui, &file, false);
+                });
+                out.textures_delta.clear();
+            }
+            action
+        }
+
+        assert!(matches!(click("picture.png"), Some(MessageAction::PreviewImageFile(_))));
+        assert!(matches!(click("sound.wav"), Some(MessageAction::PreviewAudioFile(_))));
+        assert!(matches!(click("clip.mov"), Some(MessageAction::PreviewVideoFile(_))));
+    }
+
+    #[test]
+    fn video_player_decodes_a_local_clip_when_ffmpeg_is_available() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=red:s=64x48:r=5")
+            .args(["-t", "0.6", "-an", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg couldn't create a test clip");
+
+        let data = std::fs::read(path).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let paused = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_paused = paused.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let worker = std::thread::spawn(move || {
+            play_video_file(data, "mp4", &worker_stop, &worker_paused, tx)
+        });
+        let frame = rx
+            .recv_timeout(Duration::from_secs(8))
+            .expect("video decoder didn't emit a frame")
+            .expect("video decoder reported an error");
+        assert_eq!((frame.width, frame.height), (64, 48));
+        assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+        worker.join().unwrap();
+    }
 
     /// Draws one frame of the main screen; returns the side panels' rects.
     fn frame(ctx: &egui::Context, gui: &mut Gui) -> (egui::Rect, egui::Rect) {
@@ -3678,6 +4316,7 @@ mod tests {
             key: [0; 32],
             name: name.into(),
             me,
+            online: me,
             in_voice: true,
             sharing: (!me).then(|| "1080p 30 fps".to_string()),
             sharing_private: false,
