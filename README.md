@@ -116,7 +116,7 @@ can run their own instead.
 | What | Pipeline |
 |---|---|
 | Chat, invites, admin changes | Reliable QUIC streams, encrypted by the group's MLS keys. Missed messages are sent by whoever is online when you come back. |
-| Voice | Mic → echo removal, noise suppression, auto volume, look-ahead gate → Opus at about 40 kbit/s → unreliable datagrams. A lost packet is rebuilt, never waited for. On your side every voice gets its own volume and mute, then a place in the room: people sit alternately left and right, spread evenly per side. |
+| Voice | Mic → echo removal, noise suppression, auto volume, look-ahead gate → Opus 1.6 at about 40 kbit/s, tuned per call to the worst listener's loss and delay → unreliable datagrams. A lost packet is rebuilt (deep redundancy, then neural concealment), never waited for. On your side every voice gets its own volume and mute, then a place in the room: people sit alternately left and right, spread evenly per side. |
 | Screen sharing | Capture → H.264 on the graphics card (or the CPU) → encrypted per frame → split into datagrams → a forwarding tree, where each viewer passes encrypted frames on to 2–3 others, so the streamer's upload stays flat. When frames start queuing the sender drains to 60% of the rate; on slow links it lowers resolution, not frame rate. |
 | Files | BLAKE3-checked pieces at lower priority, so they never slow a call, downloaded from every member who has them. Videos, audio and pictures open in the app's own player. |
 | Updates | The app checks GitHub releases, downloads the new version, and swaps itself once you're not in a call or a stream. |

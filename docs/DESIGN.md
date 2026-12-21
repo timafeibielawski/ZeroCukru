@@ -505,9 +505,11 @@ keys are bound to member identities, so it is end-to-end encrypted without an
 extra layer. Who is in voice, who shares a screen, the radio queue and display
 names are signalled inside MLS group messages (`GroupPayload::Signal`).
 
-- **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
-  40 kbit/s with in-band FEC planned for 20% loss, DTX and VBR: steadiness
-  before richness. RNNoise suppression and its voice activity detection,
+- **Voice** (`zc-voice`): libopus 1.6 (`opusic-sys`, built with cmake) at
+  40 kbit/s, DTX and VBR: steadiness before richness. A per-call tuner
+  (`tune.rs`) picks clean / moderate / bad from the worst listener's loss
+  and round trip: DRED off, 400 ms or 1 s (32 kbit/s when bad), with
+  hysteresis. Lost frames come back from FEC, then DRED, then deep PLC. RNNoise suppression and its voice activity detection,
   plus what sound survives suppression, gate the mic, with 100 ms pre-roll
   and 600 ms hangover; adaptive jitter
   buffer with FEC recovery and concealment that waits for late packets
@@ -570,7 +572,6 @@ names are signalled inside MLS group messages (`GroupPayload::Signal`).
 Known gaps:
 
 - No echo cancellation yet: use headphones.
-- Opus 1.3, so no DRED / deep PLC from Opus 1.5.
 - Streams go from the sharer to every viewer; the forwarding tree (§9.1) and
   simulcast come next. Fine for a few viewers on a good upload.
 - Decoders run in-process; the sandbox (§12.2) comes with milestone 6.

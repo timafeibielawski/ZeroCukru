@@ -2,3 +2,8 @@
 # Redistributable installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# libopus is built by cmake with parallel MSBuild jobs that share one PDB;
+# -FS makes them take turns writing it (else "PDB API call failed").
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-FS"

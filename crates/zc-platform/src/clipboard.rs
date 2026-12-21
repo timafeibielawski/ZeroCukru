@@ -170,6 +170,43 @@ pub fn stamp() -> String {
     "pasted".into()
 }
 
+/// The clipboard's text, if it holds any.
+#[cfg(windows)]
+pub fn text() -> Option<String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: the clipboard is open while its memory is locked and copied.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
+            || OpenClipboard(std::ptr::null_mut()) == 0
+        {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let mut out = None;
+        if !h.is_null() {
+            let size = GlobalSize(h) / 2;
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() && size <= 4 << 20 {
+                let units = std::slice::from_raw_parts(p, size);
+                let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                out = Some(String::from_utf16_lossy(&units[..end]));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+#[cfg(not(windows))]
+pub fn text() -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,7 @@ fn main() {
             fec: true,
             fec_loss: 10,
             redundancy: 0,
+            dred: 0,
             jitter: old_jitter,
         },
         Approach {
@@ -29,6 +30,7 @@ fn main() {
             fec: true,
             fec_loss: 10,
             redundancy: 0,
+            dred: 0,
             jitter: adaptive,
         },
         Approach {
@@ -37,6 +39,7 @@ fn main() {
             fec: false,
             fec_loss: 0,
             redundancy: 0,
+            dred: 0,
             jitter: adaptive,
         },
         Approach {
@@ -45,6 +48,7 @@ fn main() {
             fec: true,
             fec_loss: 25,
             redundancy: 0,
+            dred: 0,
             jitter: adaptive,
         },
         Approach {
@@ -53,6 +57,7 @@ fn main() {
             fec: true,
             fec_loss: 10,
             redundancy: 1,
+            dred: 0,
             jitter: adaptive,
         },
         Approach {
@@ -61,6 +66,7 @@ fn main() {
             fec: true,
             fec_loss: 10,
             redundancy: 2,
+            dred: 0,
             jitter: adaptive,
         },
         Approach {
@@ -69,6 +75,7 @@ fn main() {
             fec: true,
             fec_loss: 10,
             redundancy: 0,
+            dred: 0,
             jitter: JitterConfig {
                 margin_ms: 20.0,
                 ..adaptive
@@ -82,6 +89,7 @@ fn main() {
         fec: true,
         fec_loss: 10,
         redundancy: 1,
+        dred: 0,
         jitter,
     };
     let tuning = [

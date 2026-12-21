@@ -8,6 +8,7 @@ pub mod media;
 #[cfg(test)]
 mod netem;
 mod picture;
+pub mod stats;
 pub mod store;
 #[cfg(test)]
 mod tests;

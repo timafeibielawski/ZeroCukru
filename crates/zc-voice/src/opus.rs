@@ -1,7 +1,13 @@
 //! Safe wrappers around the Opus encoder and decoder.
 
-use unsafe_libopus as unsafe_opus;
-use unsafe_libopus::opus_encoder_ctl;
+use opusic_sys as unsafe_opus;
+
+/// `opus_encoder_ctl` with one integer argument.
+macro_rules! opus_encoder_ctl {
+    ($st:expr, $req:expr, $val:expr) => {
+        unsafe_opus::opus_encoder_ctl($st, $req, ($val) as i32)
+    };
+}
 
 use crate::{Error, Result};
 
@@ -88,6 +94,28 @@ impl Encoder {
         }
     }
 
+    /// Deep Redundancy (Opus 1.5+): how much earlier audio, in 10 ms units
+    /// (0 = off, at most 100), rides in each packet as a compact neural
+    /// copy. It sits in the packet's padding, so older decoders skip it. It
+    /// is taken out of the bitrate and sized from the loss rate set by
+    /// [`Encoder::set_fec`], so that must be above 0 for it to appear.
+    pub fn set_dred(&mut self, tens_of_ms: i32) {
+        unsafe {
+            opus_encoder_ctl!(
+                self.st,
+                unsafe_opus::OPUS_SET_DRED_DURATION_REQUEST,
+                tens_of_ms.clamp(0, 100)
+            );
+        }
+    }
+
+    /// Applies a tier's bitrate, FEC and DRED.
+    pub fn apply(&mut self, t: &crate::tune::Settings) {
+        self.set_bitrate(t.bitrate);
+        self.set_fec(t.fec, t.loss_percent);
+        self.set_dred(t.dred);
+    }
+
     pub fn set_dtx(&mut self, on: bool) {
         unsafe {
             opus_encoder_ctl!(self.st, unsafe_opus::OPUS_SET_DTX_REQUEST, on as i32);
@@ -123,6 +151,8 @@ impl Drop for Encoder {
 /// Decodes to stereo; mono streams come out on both channels.
 pub struct Decoder {
     st: *mut unsafe_opus::OpusDecoder,
+    dred_dec: *mut unsafe_opus::OpusDREDDecoder,
+    dred: *mut unsafe_opus::OpusDRED,
 }
 
 unsafe impl Send for Decoder {}
@@ -138,7 +168,68 @@ impl Decoder {
         if st.is_null() || err != unsafe_opus::OPUS_OK {
             return Err(Error::Opus(err));
         }
-        Ok(Self { st })
+        // Complexity 5 and up turns on the neural concealment of a lost
+        // frame (much better than the classic repeat-and-fade).
+        unsafe {
+            unsafe_opus::opus_decoder_ctl(st, unsafe_opus::OPUS_SET_COMPLEXITY_REQUEST, 10i32);
+        }
+        let mut err = 0;
+        let dred_dec = unsafe { unsafe_opus::opus_dred_decoder_create(&mut err) };
+        let dred = unsafe { unsafe_opus::opus_dred_alloc(&mut err) };
+        if dred_dec.is_null() || dred.is_null() {
+            unsafe {
+                unsafe_opus::opus_decoder_destroy(st);
+                if !dred_dec.is_null() {
+                    unsafe_opus::opus_dred_decoder_destroy(dred_dec);
+                }
+                if !dred.is_null() {
+                    unsafe_opus::opus_dred_free(dred);
+                }
+            }
+            return Err(Error::Opus(err));
+        }
+        Ok(Self { st, dred_dec, dred })
+    }
+
+    /// Whether `packet` carries in-band FEC (the frame before it).
+    pub fn has_fec(packet: &[u8]) -> bool {
+        unsafe { unsafe_opus::opus_packet_has_lbrr(packet.as_ptr(), packet.len() as i32) == 1 }
+    }
+
+    /// Rebuilds the frame `frames_back` (1 = the one right before) 20 ms
+    /// steps ahead of the one `packet` carries, from the Deep Redundancy
+    /// in `packet`. `None` when the packet has none reaching that far.
+    pub fn decode_dred(&mut self, packet: &[u8], frames_back: usize) -> Option<Vec<f32>> {
+        let offset = (frames_back * FRAME) as i32;
+        let mut end = 0;
+        let have = unsafe {
+            unsafe_opus::opus_dred_parse(
+                self.dred_dec,
+                self.dred,
+                packet.as_ptr(),
+                packet.len() as i32,
+                // Parsing stops at what is asked for, in 40 ms steps: ask for
+                // one step past the frame so it is covered whole.
+                offset + 1920,
+                SAMPLE_RATE as i32,
+                &mut end,
+                0,
+            )
+        };
+        if have < offset {
+            return None;
+        }
+        let mut out = vec![0f32; FRAME * Self::CHANNELS];
+        let n = unsafe {
+            unsafe_opus::opus_decoder_dred_decode_float(
+                self.st,
+                self.dred,
+                offset,
+                out.as_mut_ptr(),
+                FRAME as i32,
+            )
+        };
+        (n == FRAME as i32).then_some(out)
     }
 
     /// Decodes one 20 ms frame. `None` conceals a lost packet; `fec` takes
@@ -168,7 +259,11 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        unsafe { unsafe_opus::opus_decoder_destroy(self.st) }
+        unsafe {
+            unsafe_opus::opus_decoder_destroy(self.st);
+            unsafe_opus::opus_dred_decoder_destroy(self.dred_dec);
+            unsafe_opus::opus_dred_free(self.dred);
+        }
     }
 }
 
@@ -273,8 +368,8 @@ mod tests {
 
     /// A lost packet has to be made up at about the level of the speech
     /// around it, and the frames after it must not be thrown off. The
-    /// published unsafe-libopus 0.2.0 clamped SILK's concealment to a
-    /// constant +32767 instead (see vendor/unsafe-libopus/PATCHES.md).
+    /// unsafe-libopus 0.2.0 we used before clamped SILK's concealment to a
+    /// constant +32767 instead; the C libopus does not.
     #[test]
     fn lost_packets_are_concealed_at_speech_level() {
         let base = Setup {
@@ -356,5 +451,42 @@ mod tests {
         assert!(energy / 20.0 > 0.1, "decoded audio is near silent");
         // Concealment and FEC calls return a full frame.
         assert_eq!(dec.decode(None, false).len(), FRAME * 2);
+    }
+
+    /// Deep Redundancy rides in an ordinary packet: a decoder that never
+    /// asks for it decodes the same audio, and a lost frame can be rebuilt
+    /// from a later packet that carries it.
+    #[test]
+    fn dred_rebuilds_a_lost_frame_and_plain_decoding_still_works() {
+        let signal = voiced(FRAME * 60);
+        let mut with = Encoder::new(Mode::Voice, 1, 40_000).unwrap();
+        with.set_fec(false, 15);
+        with.set_dred(50);
+        let mut without = Encoder::new(Mode::Voice, 1, 40_000).unwrap();
+        without.set_fec(false, 15);
+        let (mut a, mut b) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+        let mut rebuilt = 0;
+        let (mut big, mut small) = (0, 0);
+        for (i, f) in signal.chunks(FRAME).enumerate() {
+            let p = with.encode(f).unwrap();
+            let q = without.encode(f).unwrap();
+            big += p.len();
+            small += q.len();
+            // Both decode normally.
+            assert_eq!(a.decode(Some(&p), false).len(), FRAME * 2);
+            assert_eq!(b.decode(Some(&q), false).len(), FRAME * 2);
+            if i > 20
+                && let Some(pcm) = a.decode_dred(&p, 2)
+            {
+                assert!(crate::rms(&pcm) > 0.0);
+                rebuilt += 1;
+            }
+            assert!(b.decode_dred(&q, 2).is_none());
+        }
+        assert!(
+            rebuilt > 20,
+            "only {rebuilt} frames came back; {big} vs {small} bytes"
+        );
+        assert!(big > small, "DRED should add bytes");
     }
 }

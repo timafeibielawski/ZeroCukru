@@ -1081,8 +1081,10 @@ pub fn glowing(ui: &mut Ui, text: &str, color: Color32) -> Response {
     );
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(4.0, 2.0), Sense::hover());
     let at = rect.min + vec2(2.0, 1.0);
+    // A little softer than the plain colour.
+    let color = color.gamma_multiply(0.85);
     let p = ui.painter();
-    for (r, alpha) in [(2.2, 26u8), (1.2, 44)] {
+    for (r, alpha) in [(1.4, 15u8), (0.8, 26)] {
         for i in 0..8 {
             let a = i as f32 / 8.0 * std::f32::consts::TAU;
             p.galley_with_override_text_color(
@@ -1474,7 +1476,7 @@ pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
     let (pos, vel) = state;
     if *vel == Vec2::ZERO {
         *pos = rect.min + (rect.size() - size) * vec2(0.3, 0.6);
-        *vel = vec2(62.0, 44.0);
+        *vel = vec2(25.0, 18.0);
     }
     *pos += *vel * dt;
     let max = rect.max - size;
@@ -1489,8 +1491,9 @@ pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
     let p = ui.painter_at(rect);
     let time = ui.input(|i| i.time);
     // A bad tape smears the colours apart, more during a tracking glitch.
-    let glitch = (time * 0.7).fract() < 0.04;
-    let split = if glitch { 5.0 } else { 2.0 } + (time * 9.0).sin() as f32 * 0.6;
+    // A glitch burst of about 0.4 s every 9 s.
+    let glitch = (time / 9.0).fract() < 0.045;
+    let split = if glitch { 4.0 } else { 1.5 } + (time * 4.0).sin() as f32 * 0.3;
     let font = FontId::new(20.0, masthead());
     for (off, tint) in [
         (-split, Color32::from_rgba_unmultiplied(255, 0, 70, 120)),
@@ -1524,7 +1527,8 @@ fn rand01(a: u32, b: u32) -> f32 {
 
 /// TV snow over `rect`, `strength` 0..1, new every frame.
 pub fn snow(p: &egui::Painter, rect: Rect, time: f64, strength: f32) {
-    let frame = (time * 30.0) as u32;
+    // New grain 15 times a second: calmer than every frame.
+    let frame = (time * 15.0) as u32;
     let cell = 3.0;
     let cols = (rect.width() / cell) as u32;
     let rows = (rect.height() / cell) as u32;
@@ -1615,29 +1619,86 @@ pub fn clock(ms: u64) -> String {
 /// A progress track with the time played and the total (just the time
 /// played when the length isn't known). Not seekable: the preview decoder
 /// only plays forward.
-pub fn time_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64) {
+/// Position in ms for a pointer at `x` on a bar from `left` of `width`.
+pub fn bar_to_ms(x: f32, left: f32, width: f32, len_ms: u64) -> u64 {
+    if width <= 0.0 {
+        return 0;
+    }
+    let f = ((x - left) / width).clamp(0.0, 1.0);
+    (f64::from(f) * len_ms as f64).round() as u64
+}
+
+/// `pos` moved by `delta` ms, kept inside the file.
+pub fn step_ms(pos: u64, delta: i64, len_ms: u64) -> u64 {
+    (pos as i64 + delta).clamp(0, len_ms as i64) as u64
+}
+
+/// A seekable time bar for a file on the player: the played part filled,
+/// a handle, the time under the pointer on hover, and "0:11 / 1:23" whole
+/// at the right end. A click jumps there; dragging shows the target and
+/// seeks on release. Returns the place to go to, if one was picked.
+/// `scrub` holds the target while dragging.
+pub fn seek_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64, scrub: &mut Option<u64>) -> Option<u64> {
+    let shown = scrub.unwrap_or(pos_ms);
     let text = if len_ms > 0 {
-        format!("{} / {}", clock(pos_ms.min(len_ms)), clock(len_ms))
+        format!("{} / {}", clock(shown.min(len_ms)), clock(len_ms))
     } else {
-        clock(pos_ms)
+        clock(shown)
     };
     let galley =
         ui.painter()
             .layout_no_wrap(text, egui::TextStyle::Small.resolve(ui.style()), MUTED);
-    // The time sits whole at the right end; the track takes the rest.
+    // The time sits whole at the right end; the bar takes the rest.
     let track_w =
         (ui.available_width() - galley.size().x - ui.spacing().item_spacing.x - 6.0).max(40.0);
-    let (track, _) = ui.allocate_exact_size(vec2(track_w, 8.0), Sense::hover());
+    let (area, resp) = ui.allocate_exact_size(vec2(track_w, 20.0), Sense::click_and_drag());
+    let track = Rect::from_center_size(area.center(), vec2(area.width(), 6.0));
+    let at = |x: f32| bar_to_ms(x, track.left(), track.width(), len_ms);
     let p = ui.painter();
-    p.rect_filled(track, 4.0, QUIET);
-    if len_ms > 0 {
-        let done = (pos_ms as f32 / len_ms as f32).clamp(0.0, 1.0);
-        let mut filled = track;
-        filled.set_width(track.width() * done);
-        p.rect_filled(filled, 4.0, ACCENT_HOT);
+    // The whole length behind, the played part in front.
+    p.rect_filled(track, 3.0, QUIET);
+    let live = len_ms > 0;
+    let mut done = if live {
+        (shown as f32 / len_ms as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if resp.hovered() || resp.dragged() {
+        p.rect_filled(track.expand2(vec2(0.0, 1.0)), 3.0, QUIET);
+    }
+    let mut filled = track;
+    filled.set_width(track.width() * done);
+    p.rect_filled(filled, 3.0, ACCENT_HOT);
+    if live && (resp.hovered() || resp.dragged() || scrub.is_some()) {
+        done = done.clamp(0.0, 1.0);
+        p.circle_filled(
+            egui::pos2(track.left() + track.width() * done, track.center().y),
+            6.0,
+            HEADING,
+        );
+    }
+    let mut result = None;
+    if live {
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            *scrub = Some(at(pos.x));
+        }
+        if resp.drag_stopped() {
+            result = scrub.take();
+        } else if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            *scrub = None;
+            result = Some(at(pos.x));
+        }
+        if let Some(pos) = resp.hover_pos() {
+            resp.clone().on_hover_text(clock(at(pos.x)));
+        }
     }
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
     ui.painter().galley(rect.min, galley, MUTED);
+    result
 }
 
 /// A TV with nothing tuned in: full-screen static, a bright band rolling
@@ -1648,10 +1709,10 @@ pub fn interference(p: &egui::Painter, rect: Rect, time: f64) {
     let cell = (rect.width() * rect.height() / 7000.0).sqrt().max(3.0);
     let cols = (rect.width() / cell).ceil() as u32;
     let rows = (rect.height() / cell).ceil() as u32;
-    let frame = (time * 30.0) as u32;
+    let frame = (time * 15.0) as u32;
     for row in 0..rows {
         for col in 0..cols {
-            let v = (rand01(frame ^ (row * 7919), col * 104_729 + row) * 215.0) as u8 + 10;
+            let v = (rand01(frame ^ (row * 7919), col * 104_729 + row) * 120.0) as u8 + 50;
             let at = rect.min + vec2(col as f32 * cell, row as f32 * cell);
             p.rect_filled(
                 Rect::from_min_size(at, Vec2::splat(cell)).intersect(rect),
@@ -1662,15 +1723,15 @@ pub fn interference(p: &egui::Painter, rect: Rect, time: f64) {
     }
     // The rolling band.
     let band_h = rect.height() * 0.18;
-    let y = rect.top() + ((time * 0.22).fract() as f32) * (rect.height() + band_h) - band_h;
+    let y = rect.top() + ((time * 0.11).fract() as f32) * (rect.height() + band_h) - band_h;
     let band =
         Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h)).intersect(rect);
     if band.is_positive() {
-        p.rect_filled(band, 0.0, Color32::from_white_alpha(46));
+        p.rect_filled(band, 0.0, Color32::from_white_alpha(26));
         p.hline(
             rect.x_range(),
             band.top(),
-            Stroke::new(2.0, Color32::from_white_alpha(70)),
+            Stroke::new(2.0, Color32::from_white_alpha(40)),
         );
     }
     let mut sy = rect.top();
@@ -1678,7 +1739,7 @@ pub fn interference(p: &egui::Painter, rect: Rect, time: f64) {
         p.hline(
             rect.x_range(),
             sy,
-            Stroke::new(1.0, Color32::from_black_alpha(55)),
+            Stroke::new(1.0, Color32::from_black_alpha(40)),
         );
         sy += 3.0;
     }
@@ -1694,19 +1755,19 @@ pub fn interference(p: &egui::Painter, rect: Rect, time: f64) {
 /// The idle screen's tape and tube: snow, scanlines, a rolling tracking
 /// band with colour fringes, a dark vignette and the VCR's readout.
 pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
-    snow(p, rect, time, 0.07);
+    snow(p, rect, time, 0.04);
     // The tracking band rolls down the picture.
     let band_h = 22.0;
-    let y = rect.top() + ((time * 0.18).fract() as f32) * (rect.height() + band_h) - band_h;
+    let y = rect.top() + ((time * 0.09).fract() as f32) * (rect.height() + band_h) - band_h;
     let band =
         Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h)).intersect(rect);
     if band.is_positive() {
         p.rect_filled(band, 0.0, Color32::from_white_alpha(4));
-        snow(p, band, time + 0.5, 0.25);
+        snow(p, band, time + 0.5, 0.12);
         for (dy, c) in [
-            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 30)),
-            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 20)),
-            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 30)),
+            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 16)),
+            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 10)),
+            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 16)),
         ] {
             let ly = band.top() + dy;
             if ly < rect.bottom() {
@@ -1720,7 +1781,7 @@ pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
         p.hline(
             rect.x_range(),
             sy,
-            Stroke::new(1.0, Color32::from_black_alpha(40)),
+            Stroke::new(1.0, Color32::from_black_alpha(30)),
         );
         sy += 3.0;
     }
@@ -1752,5 +1813,31 @@ pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
             0.0,
             Color32::from_white_alpha(40),
         );
+    }
+}
+
+#[cfg(test)]
+mod seek_tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_maps_to_a_time_inside_the_file() {
+        assert_eq!(bar_to_ms(100.0, 100.0, 200.0, 60_000), 0);
+        assert_eq!(bar_to_ms(200.0, 100.0, 200.0, 60_000), 30_000);
+        assert_eq!(bar_to_ms(300.0, 100.0, 200.0, 60_000), 60_000);
+        assert_eq!(bar_to_ms(-50.0, 100.0, 200.0, 60_000), 0, "left of the bar");
+        assert_eq!(
+            bar_to_ms(900.0, 100.0, 200.0, 60_000),
+            60_000,
+            "right of it"
+        );
+        assert_eq!(bar_to_ms(5.0, 0.0, 0.0, 60_000), 0, "no width");
+    }
+
+    #[test]
+    fn arrow_steps_stay_inside_the_file() {
+        assert_eq!(step_ms(10_000, 5000, 60_000), 15_000);
+        assert_eq!(step_ms(2000, -5000, 60_000), 0);
+        assert_eq!(step_ms(58_000, 5000, 60_000), 60_000);
     }
 }

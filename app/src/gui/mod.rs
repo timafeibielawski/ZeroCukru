@@ -6,6 +6,7 @@ mod anim;
 mod backend;
 mod board;
 mod crop;
+mod links;
 mod settings;
 pub mod theme;
 mod when;
@@ -103,12 +104,10 @@ enum MessageAction {
     StopAudio,
 }
 const TALK_LEVEL: f32 = 0.02;
-/// Below these toolbar widths the buttons lose their words, then the
-/// masthead its title, then your name its text (measured with 1.0.6's
-/// buttons and a short name).
-const TOOLBAR_FULL_WIDTH: f32 = 960.0;
-const TOOLBAR_TITLE_WIDTH: f32 = 560.0;
-const TOOLBAR_NAME_WIDTH: f32 = 460.0;
+/// Room taken by the masthead's title, and spare room kept in the toolbar
+/// so measured widths that are a little off never end in an overlap.
+const TOOLBAR_TITLE_ROOM: f32 = 200.0;
+const TOOLBAR_SLACK: f32 = 24.0;
 
 /// Streams and previews: the graphics card keeps smaller copies of each
 /// frame (mipmaps), so a 1080p stream shown in a smaller box stays smooth
@@ -270,6 +269,8 @@ pub struct Gui {
     pip: bool,
     /// The live call and stream numbers window.
     diagnostics: bool,
+    /// The stats panel's numbers, refreshed about twice a second.
+    stats_cache: Option<(std::time::Instant, zerocukru::stats::Stats)>,
     /// Empty room left and right of the bars (none in this layout).
     side_pad: f32,
     dialog: Option<Dialog>,
@@ -305,6 +306,12 @@ pub struct Gui {
     /// The audio file in the player (id), and whether it was stopped.
     audio_id: Option<String>,
     audio_stopped: bool,
+    /// Length of the audio file last played (ms), for the bar once it ends.
+    audio_len_ms: u64,
+    /// A place the bar was just sent to, shown until the player catches up.
+    seek_shown: Option<(u64, std::time::Instant)>,
+    /// The time bar is being dragged to this position (ms).
+    scrub: Option<u64>,
     file_video: Option<String>,
     file_video_rx: Option<std::sync::mpsc::Receiver<Result<zc_video::Image, String>>>,
     file_video_data: Option<(String, Vec<u8>)>,
@@ -471,6 +478,7 @@ impl Gui {
             audio: None,
             pip: false,
             diagnostics: false,
+            stats_cache: None,
             side_pad: 0.0,
             dialog: None,
             video: None,
@@ -492,6 +500,9 @@ impl Gui {
             video_rewound: false,
             audio_id: None,
             audio_stopped: false,
+            audio_len_ms: 0,
+            seek_shown: None,
+            scrub: None,
             file_video: None,
             file_video_rx: None,
             file_video_data: None,
@@ -936,6 +947,19 @@ impl Gui {
             self.import_path = path;
             self.error = None;
         }
+        egui::Panel::top("lock-title")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(10, 4)))
+            .show(ui, |ui| {
+                title_drag(ui, ui.max_rect().expand2(egui::vec2(10.0, 4.0)));
+                ui.horizontal(|ui| {
+                    theme::logo(ui, 22.0);
+                    theme::masthead_title(ui, 14.0, true);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        window_buttons(ui);
+                    });
+                });
+            });
         egui::CentralPanel::default_margins()
             .frame(Frame::new())
             .show(ui, |ui| {
@@ -1367,12 +1391,17 @@ impl Gui {
             .frame(Frame::new().inner_margin(margin))
             .show(ui, |ui| {
                 theme::bar(ui, margin, true, |ui| {
+                    // The empty parts of the bar are the window's title bar:
+                    // drag to move, double-click to maximise. Widgets added
+                    // after this sit on top and keep their clicks.
+                    title_drag(ui, ui.max_rect().expand2(egui::vec2(16.0, 7.0)));
                     ui.horizontal(|ui| {
-                        // Too narrow for words on every button: icons only
-                        // (each keeps its hover text), so the right-hand
-                        // buttons never slide over the left-hand ones.
-                        let width = ui.available_width() - 2.0 * self.side_pad;
-                        let compact = width < TOOLBAR_FULL_WIDTH;
+                        // Too narrow for everything: the masthead title goes,
+                        // then the words on the buttons, then your name's text
+                        // (each button keeps its hover text). Widths are
+                        // measured, so the right-hand group never slides over
+                        // the left-hand one.
+                        let (compact, show_title, name_full) = self.toolbar_fit(ui);
                         let label = |glyph: char, word: &str| {
                             if compact {
                                 theme::icon_or(glyph, word)
@@ -1382,7 +1411,7 @@ impl Gui {
                         };
                         ui.add_space(self.side_pad);
                         theme::logo(ui, 34.0);
-                        if width >= TOOLBAR_TITLE_WIDTH {
+                        if show_title {
                             theme::masthead_title(ui, 20.0, true);
                         }
                         ui.add_space(if compact { 8.0 } else { 18.0 });
@@ -1419,11 +1448,16 @@ impl Gui {
                             None => {
                                 if theme::primary(
                                     ui,
-                                    in_group,
+                                    in_group && self.snapshot.in_call,
                                     label(icon::SCREEN, "Share screen"),
                                     0.0,
                                 )
-                                .on_hover_text("A whole screen, or one window or app")
+                                .on_hover_text(if self.snapshot.in_call {
+                                    "A whole screen, or one window or app"
+                                } else {
+                                    "Join the voice call to share your screen"
+                                })
+                                .on_disabled_hover_text("Join the voice call to share your screen")
                                 .clicked()
                                 {
                                     self.dialog = Some(share_dialog(self.share_private));
@@ -1432,11 +1466,20 @@ impl Gui {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(self.side_pad);
+                            window_buttons(ui);
+                            ui.add_space(6.0);
                             self.update_button(ui);
                             let on = self.tab == Tab::Settings;
+                            let square = ui.spacing().interact_size.y;
                             if ui
-                                .selectable_label(on, label(icon::SETTINGS, "Settings"))
-                                .on_hover_text("Microphone, speakers and the tray")
+                                .add(
+                                    egui::Button::selectable(
+                                        on,
+                                        theme::icon_or(icon::SETTINGS, "Settings"),
+                                    )
+                                    .min_size(Vec2::new(square, square)),
+                                )
+                                .on_hover_text("Settings")
                                 .clicked()
                             {
                                 self.tab = if on { Tab::Chat } else { Tab::Settings };
@@ -1462,10 +1505,10 @@ impl Gui {
                                     Err(e) => self.note(e, true),
                                 }
                             }
-                            let me = if width < TOOLBAR_NAME_WIDTH {
-                                theme::icon_or(icon::CONTACT, &self.snapshot.me)
-                            } else {
+                            let me = if name_full {
                                 theme::with_icon(icon::CONTACT, &self.snapshot.me)
+                            } else {
+                                theme::icon_or(icon::CONTACT, &self.snapshot.me)
                             };
                             ui.menu_button(me, |ui| {
                                 if ui
@@ -1542,6 +1585,77 @@ impl Gui {
                     });
                 });
             });
+    }
+
+    /// Which toolbar form fits the row: (icons only, masthead title shown,
+    /// name with its text). Widths of both groups are measured, and the
+    /// first form whose left and right groups fit side by side wins.
+    fn toolbar_fit(&self, ui: &egui::Ui) -> (bool, bool, bool) {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let pad = 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
+        let btn = |text: String| {
+            let g = ui
+                .painter()
+                .layout_no_wrap(text, font.clone(), Color32::WHITE);
+            g.size().x + pad
+        };
+        let avail = ui.available_width() - 2.0 * self.side_pad;
+        let sharing = self.snapshot.sharing.is_some();
+        let update = match &self.update {
+            Update::Found(r) => btn(theme::with_icon(
+                icon::DOWNLOAD,
+                &format!("Update to {}", r.version),
+            )),
+            Update::Applying(..) => 150.0,
+            _ => 0.0,
+        };
+        let window = 3.0 * (38.0 + ui.spacing().item_spacing.x) + 6.0;
+        // (icons only, title, name text) from the roomiest form down. The
+        // masthead goes last: icons and a short name give way first.
+        for (compact, title, name) in [
+            (false, true, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let l = |glyph: char, word: &str| {
+                if compact {
+                    theme::icon_or(glyph, word)
+                } else {
+                    theme::with_icon(glyph, word)
+                }
+            };
+            let left = 34.0
+                + if title { TOOLBAR_TITLE_ROOM } else { 0.0 }
+                + if compact { 8.0 } else { 18.0 }
+                + btn(l(icon::ADD, "New group"))
+                + btn(l(icon::LINK, "Join"))
+                + if compact { 6.0 } else { 14.0 }
+                + if sharing {
+                    btn(theme::with_icon(
+                        icon::STOP,
+                        if compact { "Stop" } else { "Stop sharing" },
+                    ))
+                } else {
+                    btn(l(icon::SCREEN, "Share screen"))
+                };
+            let me = if name {
+                theme::with_icon(icon::CONTACT, &self.snapshot.me)
+            } else {
+                theme::icon_or(icon::CONTACT, &self.snapshot.me)
+            };
+            let right = window
+                + update
+                + (btn(theme::icon_or(icon::SETTINGS, "Settings"))
+                    .max(ui.spacing().interact_size.y + ui.spacing().item_spacing.x))
+                + btn(l(icon::REFRESH, "Refresh"))
+                + btn(me);
+            if left + right + TOOLBAR_SLACK <= avail {
+                return (compact, title, name);
+            }
+        }
+        (true, false, false)
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1910,9 +2024,12 @@ impl Gui {
                         .show(ui, |ui| self.settings_page(ui));
                 });
             });
-        // Above the floating remote, which is also a foreground layer.
-        ctx.move_to_top(backdrop.response.layer_id);
-        ctx.move_to_top(panel.response.layer_id);
+        // Above the floating remote, which is also a foreground layer; but
+        // not while a menu of the page is open, or it would open under it.
+        if !egui::Popup::is_any_open(ctx) {
+            ctx.move_to_top(backdrop.response.layer_id);
+            ctx.move_to_top(panel.response.layer_id);
+        }
         if open && !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
@@ -1945,11 +2062,20 @@ impl Gui {
                 let player_h = (full.width() - 24.0) * 9.0 / 16.0 + 24.0 + 46.0 + 46.0;
                 let top_h = (full.height() - player_h - 12.0)
                     .clamp(330.0, (full.height() - 220.0).max(330.0));
-                let top = Rect::from_min_size(full.min, Vec2::new(full.width(), top_h));
-                let bottom =
-                    Rect::from_min_max(egui::pos2(full.left(), top.bottom() + 12.0), full.max);
+                let bottom = Rect::from_min_max(
+                    egui::pos2(full.left(), full.top() + top_h + 12.0),
+                    full.max,
+                );
+                // The top row sits exactly over the TV frame, edge to edge.
+                let frame = tv_frame(bottom, TV_CONTROLS_H);
+                let top = Rect::from_min_size(
+                    egui::pos2(frame.left(), full.top()),
+                    Vec2::new(frame.width(), top_h),
+                );
+                // Members keep the width they have always had on this stage.
+                let old_col = (full.width() - (full.width() * 0.3).max(120.0) - 20.0) / 2.0;
                 let mut cols = ui.new_child(egui::UiBuilder::new().max_rect(top));
-                self.stage_columns(&mut cols, top);
+                self.stage_columns(&mut cols, top, old_col * 0.78);
                 let mut p = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
                 self.player(&mut p, bottom);
                 ui.allocate_rect(full, Sense::hover());
@@ -1959,19 +2085,21 @@ impl Gui {
     }
 
     /// Members, channels and voice, art: three columns side by side.
-    fn stage_columns(&mut self, ui: &mut egui::Ui, rect: Rect) {
+    fn stage_columns(&mut self, ui: &mut egui::Ui, rect: Rect, members_w: f32) {
         let gap = 10.0;
-        let art_w = (rect.width() * 0.3).max(120.0);
-        let rest = rect.width() - art_w - 2.0 * gap;
-        let col_w = rest / 2.0;
-        // The members list is 22% slimmer than a plain column; the other
-        // two share what that frees.
-        let members_w = col_w * 0.78;
-        let freed = (col_w - members_w) / 2.0;
+        // The mixer is slim and the channels give up the most room; the
+        // three share one height and exactly the width of `rect`.
+        let art_w = (rect.width() * 0.25).max(120.0);
+        let members_w = members_w.min(rect.width() - art_w - 2.0 * gap - 140.0);
+        // The mixer gets back half of the 42% the middle panel once gave up;
+        // members only a little of it, so channels keep the rest.
+        let middle = rect.width() - members_w - art_w - 2.0 * gap;
+        let freed = middle * 0.42;
+        let (members_w, art_w) = (members_w + freed * 0.15, art_w + freed / 2.0);
         let members = Rect::from_min_size(rect.min, Vec2::new(members_w, rect.height()));
-        let chans = Rect::from_min_size(
+        let chans = Rect::from_min_max(
             egui::pos2(members.right() + gap, rect.top()),
-            Vec2::new(col_w + freed, rect.height()),
+            egui::pos2(rect.right() - art_w - gap, rect.bottom()),
         );
         let art = Rect::from_min_max(egui::pos2(chans.right() + gap, rect.top()), rect.max);
         self.column_gap_x = chans.right() + gap / 2.0;
@@ -2036,15 +2164,19 @@ impl Gui {
             return;
         };
         let target = self.mixer_target();
-        let mixer = rect.shrink(10.0);
+        // Same height and edges as the other two panels, and the same rows
+        // whoever is picked, so the slider and the picture never move.
+        let mixer = rect;
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(mixer));
+        c.set_clip_rect(mixer);
         Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(8, 7, 8, 215))
-            .stroke(Stroke::new(1.0, theme::NEON))
-            .inner_margin(Margin::same(8))
+            .fill(Color32::from_rgba_unmultiplied(8, 7, 8, 235))
+            .stroke(Stroke::new(1.0, theme::TRIM))
+            .corner_radius(theme::PIN_RADIUS)
+            .inner_margin(Margin::same(12))
             .show(&mut c, |ui| {
-                ui.set_width(mixer.width() - 18.0);
-                ui.set_min_height(mixer.height() - 18.0);
+                ui.set_min_size(mixer.size() - Vec2::splat(26.0));
+                ui.set_max_size(mixer.size() - Vec2::splat(26.0));
                 theme::section(ui, "mixer");
                 let Some(who) = target else {
                     ui.label(
@@ -2054,106 +2186,112 @@ impl Gui {
                     );
                     return;
                 };
-                if who.me {
-                    // You: microphone, deafen and how loud everyone is.
-                    ui.label(
-                        RichText::new("You")
+                let name = if who.me { "You" } else { who.name.as_str() };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(name)
                             .family(theme::semibold())
                             .color(theme::HEADING),
-                    );
-                    ui.add_space(4.0);
+                    )
+                    .truncate(),
+                );
+                ui.add_space(4.0);
+                // One row of buttons in both cases.
+                let row_h = ui.spacing().interact_size.y;
+                let off = self.peer_muted.contains_key(&who.key);
+                ui.allocate_ui(Vec2::new(ui.available_width(), row_h), |ui| {
                     ui.horizontal(|ui| {
-                        let muted = media.muted();
-                        let glyph = if muted { icon::MIC_OFF } else { icon::MIC };
-                        if theme::toggle(ui, muted, theme::DANGER, &theme::icon_or(glyph, "mute"))
+                        if who.me {
+                            let muted = media.muted();
+                            let glyph = if muted { icon::MIC_OFF } else { icon::MIC };
+                            if theme::toggle(
+                                ui,
+                                muted,
+                                theme::DANGER,
+                                &theme::icon_or(glyph, "mute"),
+                            )
                             .on_hover_text(if muted {
                                 "Unmute"
                             } else {
                                 "Mute your microphone"
                             })
                             .clicked()
-                        {
-                            media.set_muted(!muted);
-                        }
-                        let deaf = media.deafened();
-                        let glyph = if deaf {
-                            icon::SPEAKER_OFF
-                        } else {
-                            icon::HEADPHONES
-                        };
-                        if theme::toggle(ui, deaf, theme::DANGER, &theme::icon_or(glyph, "deafen"))
+                            {
+                                media.set_muted(!muted);
+                            }
+                            let deaf = media.deafened();
+                            let glyph = if deaf {
+                                icon::SPEAKER_OFF
+                            } else {
+                                icon::HEADPHONES
+                            };
+                            if theme::toggle(
+                                ui,
+                                deaf,
+                                theme::DANGER,
+                                &theme::icon_or(glyph, "deafen"),
+                            )
                             .on_hover_text(if deaf {
                                 "Hear everyone again"
                             } else {
                                 "Deafen: hear nobody (and mute your mic)"
                             })
                             .clicked()
-                        {
-                            media.set_deafened(!deaf);
-                        }
-                    });
-                    ui.add_space(6.0);
-                    if let Some(v) = volume_slider(
-                        ui,
-                        RichText::new(theme::icon_or(icon::HEADPHONES, "voices"))
-                            .color(theme::MUTED),
-                        media.voice_volume(),
-                    ) {
-                        media.set_voice_volume(v);
-                    }
-                } else {
-                    let off = self.peer_muted.contains_key(&who.key);
-                    ui.horizontal(|ui| {
-                        theme::avatar_of(ui, &who.name, Some(&who.id), 24.0, false);
-                        let name = RichText::new(&who.name)
-                            .family(theme::semibold())
-                            .color(theme::HEADING);
-                        ui.add(egui::Label::new(name).truncate());
-                    });
-                    ui.add_space(4.0);
-                    let glyph = if off {
-                        icon::SPEAKER_OFF
-                    } else {
-                        icon::SPEAKER
-                    };
-                    if theme::toggle(
-                        ui,
-                        off,
-                        theme::DANGER,
-                        &theme::icon_or(glyph, "Mute for me"),
-                    )
-                    .on_hover_text(if off {
-                        format!("Hear {} again", who.name)
-                    } else {
-                        format!("Mute {} (only for you)", who.name)
-                    })
-                    .clicked()
-                    {
-                        match self.peer_muted.remove(&who.key) {
-                            Some(v) => media.set_peer_voice_volume(who.key, v),
-                            None => {
-                                self.peer_muted
-                                    .insert(who.key, media.peer_voice_volume(&who.key));
-                                media.set_peer_voice_volume(who.key, 0.0);
+                            {
+                                media.set_deafened(!deaf);
+                            }
+                        } else {
+                            let glyph = if off {
+                                icon::SPEAKER_OFF
+                            } else {
+                                icon::SPEAKER
+                            };
+                            if theme::toggle(
+                                ui,
+                                off,
+                                theme::DANGER,
+                                &theme::icon_or(glyph, "Mute for me"),
+                            )
+                            .on_hover_text(if off {
+                                format!("Muted for you: hear {} again", who.name)
+                            } else {
+                                format!("Mute for me: silence {} (only for you)", who.name)
+                            })
+                            .clicked()
+                            {
+                                match self.peer_muted.remove(&who.key) {
+                                    Some(v) => media.set_peer_voice_volume(who.key, v),
+                                    None => {
+                                        self.peer_muted
+                                            .insert(who.key, media.peer_voice_volume(&who.key));
+                                        media.set_peer_voice_volume(who.key, 0.0);
+                                    }
+                                }
                             }
                         }
-                    }
-                    ui.label(
-                        RichText::new(if off { "Muted for you" } else { "Mute for me" })
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                    ui.add_space(6.0);
-                    if !off
-                        && let Some(v) = volume_slider(
+                    });
+                });
+                ui.add_space(6.0);
+                // The slider is always there (dimmed while muted for you).
+                ui.add_enabled_ui(who.me || !off, |ui| {
+                    if who.me {
+                        if let Some(v) = volume_slider(
                             ui,
-                            RichText::new(theme::icon_or(icon::SPEAKER, "vol")).color(theme::MUTED),
-                            media.peer_voice_volume(&who.key),
-                        )
-                    {
+                            RichText::new(theme::icon_or(icon::HEADPHONES, "voices"))
+                                .color(theme::MUTED),
+                            media.voice_volume(),
+                        ) {
+                            media.set_voice_volume(v);
+                        }
+                    } else if let Some(v) = volume_slider(
+                        ui,
+                        RichText::new(theme::icon_or(icon::SPEAKER, "vol")).color(theme::MUTED),
+                        media.peer_voice_volume(&who.key),
+                    ) {
                         media.set_peer_voice_volume(who.key, v);
                     }
-                }
+                });
+                mixer_face(ui, &who.name, &who.id);
             });
     }
 
@@ -2219,32 +2357,71 @@ impl Gui {
         }
     }
 
-    /// Stop on the player: a video goes back to its first frame and waits,
-    /// audio goes quiet; the file stays on the player either way.
-    fn rewind_file(&mut self) {
+    /// Moves a file on the player to `ms` (a click or drag on the time bar,
+    /// or the arrow keys). A video's decoder restarts there; the sound of
+    /// the file restarts at the same place, paused or playing as it was.
+    fn seek_file(&mut self, is_video: bool, ms: u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        if self.file_video.is_some() {
+        if is_video {
             let Some(id) = self.file_video_id.clone() else {
                 return;
             };
-            if let Some(stop) = self.file_video_stop.take() {
-                stop.store(true, Relaxed);
+            let p = &self.file_video_progress;
+            // Seeking from the end plays on, as video sites do.
+            if p.ended.swap(false, Relaxed) {
+                self.file_video_paused.store(false, Relaxed);
             }
-            self.file_video_rx = None;
-            self.file_video_tex = None;
-            self.file_video_error = None;
-            self.file_video_progress.pos_ms.store(0, Relaxed);
-            // Open it again and hold it at the start: the sound too.
-            self.video_rewound = true;
-            self.backend.send(ToBackend::StopVideoPreview);
-            self.backend.send(ToBackend::PreviewVideoFile(id));
-            self.backend.send(ToBackend::PausePreview(true));
-            self.file_video_paused.store(true, Relaxed);
-        } else if self.audio.is_some() {
-            self.audio_stopped = true;
-            self.file_video_paused.store(false, Relaxed);
-            if self.media.as_ref().is_some_and(|m| m.local_previewing()) {
-                self.command("/preview stop");
+            p.pos_ms.store(ms, Relaxed);
+            p.seek_ms.store(ms, Relaxed);
+            let paused = self.file_video_paused.load(Relaxed);
+            self.backend.send(ToBackend::SeekPreview { id, ms, paused });
+        } else {
+            let Some(id) = self.audio_id.clone() else {
+                return;
+            };
+            if self.audio_stopped {
+                self.audio_stopped = false;
+                self.file_video_paused.store(false, Relaxed);
+            }
+            if let Some(a) = &mut self.audio {
+                a.1 = std::time::Instant::now();
+                a.2 = false;
+            }
+            let paused = self.file_video_paused.load(Relaxed);
+            self.backend.send(ToBackend::SeekPreview { id, ms, paused });
+        }
+        self.seek_shown = Some((ms, std::time::Instant::now()));
+    }
+
+    /// Play or pause on the player; at the end, play starts over.
+    fn toggle_file(&mut self, is_video: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ended = is_video && self.file_video_progress.ended.load(Relaxed);
+        if ended || (!is_video && self.audio_stopped) {
+            self.seek_file(is_video, 0);
+            return;
+        }
+        let paused = self.file_video_paused.load(Relaxed);
+        self.file_video_paused.store(!paused, Relaxed);
+        self.backend.send(ToBackend::PausePreview(!paused));
+    }
+
+    /// Where the file on the player is, and how long it is (ms).
+    fn file_position(&self, is_video: bool) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if is_video {
+            let p = &self.file_video_progress;
+            (p.pos_ms.load(Relaxed), p.len_ms.load(Relaxed))
+        } else {
+            let (pos, len) = self
+                .media
+                .as_ref()
+                .map_or((0, 0), |m| m.local_preview_progress());
+            // Ended, holding at the end.
+            if self.audio_stopped {
+                (self.audio_len_ms, self.audio_len_ms)
+            } else {
+                (pos, len)
             }
         }
     }
@@ -2252,10 +2429,18 @@ impl Gui {
     /// The audio file has ended (or never started) once it is quiet.
     fn poll_audio(&mut self) {
         let playing = self.media.as_ref().is_some_and(|m| m.local_previewing());
+        if playing && let Some(m) = &self.media {
+            self.audio_len_ms = m.local_preview_progress().1;
+        }
         if let Some((_, since, seen)) = &mut self.audio {
             if playing {
                 *seen = true;
-            } else if !self.audio_stopped && (*seen || since.elapsed() > Duration::from_secs(20)) {
+            } else if !self.audio_stopped && *seen {
+                // It played to the end: hold there, Play starts it over.
+                self.audio_stopped = true;
+                self.file_video_paused
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            } else if !self.audio_stopped && since.elapsed() > Duration::from_secs(20) {
                 self.audio = None;
             }
         }
@@ -2265,7 +2450,6 @@ impl Gui {
     /// own, else the bouncing logo. While a file plays, a stream being
     /// watched carries on in picture-in-picture.
     fn player(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        self.player_rect = rect;
         enum File {
             Video(String),
             Audio(String),
@@ -2305,6 +2489,13 @@ impl Gui {
             (title, viewers)
         };
         let live = file.is_some() || watching.is_some() || sharing.is_some();
+        // The frame never depends on the source: the control row's room is
+        // always kept, and the screen is exactly 16:9, so a 1080p or 720p
+        // stream fills it; the frame hugs it (narrower when the room is
+        // short, shorter when it is wide). Other shapes are fitted inside.
+        let controls_h = TV_CONTROLS_H;
+        let rect = tv_frame(rect, controls_h);
+        self.player_rect = rect;
         let p = ui.painter();
         p.rect_filled(rect, theme::PIN_RADIUS, theme::PIN);
         p.rect_stroke(
@@ -2317,9 +2508,8 @@ impl Gui {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let ui = &mut ui;
         let mut close_file = false;
-        let mut stop_file = false;
         ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
             ui.painter().circle_filled(
                 dot.center(),
                 6.0,
@@ -2370,11 +2560,6 @@ impl Gui {
         ui.painter()
             .hline(inner.x_range(), line_y, Stroke::new(1.0, theme::NEON));
         ui.add_space(8.0);
-        let controls_h = if watching.is_some() || file.is_some() {
-            40.0
-        } else {
-            0.0
-        };
         let room = Rect::from_min_max(
             egui::pos2(inner.left(), line_y + 8.0),
             egui::pos2(inner.right(), inner.bottom() - controls_h),
@@ -2479,6 +2664,15 @@ impl Gui {
                 }
             }
         }
+        if file.is_none() && watching.is_some() && !tv_off && !self.pip {
+            // Streams only: double-click pops it out; the pop-out window
+            // brings it back the same way.
+            let hit = ui.interact(video, egui::Id::unique("player-stream"), Sense::click());
+            if hit.double_clicked() {
+                self.pip = true;
+            }
+            hit.on_hover_text("Double-click for picture-in-picture");
+        }
         if file.is_some() {
             let hit = ui.interact(video, egui::Id::unique("player-file"), Sense::click());
             if hit.double_clicked() {
@@ -2488,58 +2682,59 @@ impl Gui {
         }
         // Dimmed by 80%, so they frame the picture without competing with it.
         theme::brackets(ui.painter(), video, 28.0, theme::PAPER.gamma_multiply(0.2));
-        let bar = Rect::from_min_max(egui::pos2(inner.left(), room.bottom() + 6.0), inner.max);
+        // The row under the picture spans exactly the picture's width.
+        let bar = Rect::from_min_max(
+            egui::pos2(video.left(), video.bottom() + 6.0),
+            egui::pos2(video.right(), inner.bottom()),
+        );
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bar));
         if let Some(f) = &file {
+            let is_video = matches!(f, File::Video(_));
+            let (mut pos, len) = self.file_position(is_video);
+            if let Some((ms, at)) = self.seek_shown {
+                if at.elapsed() < Duration::from_millis(500) {
+                    pos = ms;
+                } else {
+                    self.seek_shown = None;
+                }
+            }
+            let ended = len > 0 && (pos >= len || self.audio_stopped && !is_video);
+            let paused = self
+                .file_video_paused
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let mut toggle = false;
+            let mut seek_to = None;
             b.horizontal(|ui| {
-                // Video and audio files play, pause and stop.
-                let stopped = self.audio_stopped && matches!(f, File::Audio(_));
-                let paused = self
-                    .file_video_paused
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let (glyph, word) = if paused || stopped {
+                let (glyph, word) = if paused || ended {
                     (icon::PLAY, "Play")
                 } else {
                     (icon::PAUSE, "Pause")
                 };
                 if ui.button(theme::with_icon(glyph, word)).clicked() {
-                    if stopped {
-                        // Play again from the start.
-                        if let Some(id) = self.audio_id.clone() {
-                            self.audio_stopped = false;
-                            self.audio = Some((
-                                match f {
-                                    File::Audio(t) => t.clone(),
-                                    _ => String::new(),
-                                },
-                                std::time::Instant::now(),
-                                false,
-                            ));
-                            self.backend.send(ToBackend::PreviewAudioFile(id));
-                        }
-                    } else {
-                        self.file_video_paused
-                            .store(!paused, std::sync::atomic::Ordering::Relaxed);
-                        self.backend.send(ToBackend::PausePreview(!paused));
-                    }
+                    toggle = true;
                 }
-                if theme::stop_button(ui, theme::with_icon(icon::STOP, "Stop"))
-                    .on_hover_text("Stop and go back to the start")
-                    .clicked()
-                {
-                    stop_file = true;
-                }
-                // Just play, stop and the timeline: the volume is on the remote.
-                if matches!(f, File::Video(_)) {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    let pos = self.file_video_progress.pos_ms.load(Relaxed);
-                    let len = self.file_video_progress.len_ms.load(Relaxed);
-                    theme::time_bar(ui, pos, len);
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                }
+                seek_to = theme::seek_bar(ui, pos, len, &mut self.scrub);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
             });
-            if stop_file {
-                self.rewind_file();
+            // Space plays and pauses; the arrows move 5 s; not while typing.
+            if !ui.ctx().egui_wants_keyboard_input() {
+                let (space, step) = ui.input(|i| {
+                    (
+                        i.key_pressed(Key::Space),
+                        i64::from(i.key_pressed(Key::ArrowRight)) * 5000
+                            - i64::from(i.key_pressed(Key::ArrowLeft)) * 5000,
+                    )
+                });
+                toggle |= space;
+                if step != 0 && len > 0 {
+                    seek_to = Some(theme::step_ms(pos, step, len));
+                }
+            }
+            if toggle {
+                self.toggle_file(is_video);
+            }
+            if let Some(ms) = seek_to {
+                self.seek_file(is_video, ms);
             }
             if close_file {
                 self.close_player_file();
@@ -2549,54 +2744,12 @@ impl Gui {
         if watching.is_none() {
             return;
         }
-        let Some(m) = self.media.clone() else {
-            return;
-        };
+        // Volume, mute, stop, channels and INFO are on the remote; only
+        // LIVE stays, at the picture's right edge. Double-click the stream
+        // for picture-in-picture.
+        b.set_clip_rect(bar.intersect(b.clip_rect()));
         b.horizontal(|ui| {
-            let muted = m.stream_muted();
-            let glyph = if muted {
-                icon::SPEAKER_OFF
-            } else {
-                icon::SPEAKER
-            };
-            if theme::toggle(ui, muted, theme::DANGER, &theme::icon_or(glyph, "mute"))
-                .on_hover_text(if muted {
-                    "Turn the stream's sound back on"
-                } else {
-                    "Mute the stream (voices stay on)"
-                })
-                .clicked()
-            {
-                m.set_stream_muted(!muted);
-            }
-            if let Some(v) = volume_slider(ui, RichText::new(""), m.screen_volume()) {
-                m.set_screen_volume(v);
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button(theme::icon_or(icon::SETTINGS, "details"))
-                    .on_hover_text(format!("{} fps. Click for the stream's numbers.", m.fps()))
-                    .clicked()
-                {
-                    self.diagnostics = !self.diagnostics;
-                }
-                if ui
-                    .add(egui::Button::selectable(
-                        self.pip,
-                        theme::icon_or(icon::APP, "Pop out"),
-                    ))
-                    .on_hover_text("Picture-in-picture: a small window that stays on top")
-                    .clicked()
-                {
-                    self.pip = !self.pip;
-                }
-                if theme::stop_button(ui, "Stop")
-                    .on_hover_text("Stop watching")
-                    .clicked()
-                {
-                    self.command("/unwatch");
-                    self.stream_hidden = false;
-                }
                 ui.label(
                     RichText::new("LIVE")
                         .family(theme::semibold())
@@ -2649,7 +2802,7 @@ impl Gui {
             .snapshot
             .members
             .iter()
-            .filter(|m| !m.me && m.sharing.is_some() && (!m.sharing_private || in_call))
+            .filter(|m| !m.me && m.sharing.is_some() && in_call)
             .cloned()
             .collect();
         // Earliest transmission first.
@@ -2884,6 +3037,16 @@ impl Gui {
         }
         if power {
             self.set_power(!tv_off);
+            if tv_off
+                && !in_call
+                && self
+                    .snapshot
+                    .members
+                    .iter()
+                    .any(|m| !m.me && m.sharing.is_some())
+            {
+                self.note("Join the voice call to watch streams".into(), false);
+            }
             // Switching on tunes the first transmission, if nothing is watched.
             if tv_off
                 && watching.is_none()
@@ -2939,56 +3102,51 @@ impl Gui {
         let Some(media) = self.media.clone() else {
             return;
         };
-        let lines = media.diagnostics();
+        let stale = self
+            .stats_cache
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(500));
+        if stale {
+            let names: Vec<([u8; 32], String)> = self
+                .snapshot
+                .members
+                .iter()
+                .filter(|m| !m.me)
+                .map(|m| (m.key, m.name.clone()))
+                .collect();
+            let viewers = self
+                .snapshot
+                .members
+                .iter()
+                .find(|m| m.me)
+                .and_then(|m| m.viewers)
+                .unwrap_or(0);
+            self.stats_cache = Some((std::time::Instant::now(), media.stats(&names, viewers)));
+        }
+        let Some((_, stats)) = self.stats_cache.clone() else {
+            return;
+        };
         let mut open = true;
-        egui::Window::new("Call and stream details")
+        egui::Window::new("Connection stats")
             .open(&mut open)
             .resizable(true)
             .collapsible(false)
-            .default_width(520.0)
+            .default_width(460.0)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::DIALOG)
+                    .stroke(egui::Stroke::new(1.0, theme::TRIM)),
+            )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    if lines.is_empty() {
-                        ui.label("Nothing running: join a call, share or watch a screen.");
-                    }
-                    let mut section = "";
-                    for (s, line) in &lines {
-                        if *s != section {
-                            section = s;
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(*s).strong());
-                        }
-                        ui.label(RichText::new(line).small());
-                    }
-                    if self.snapshot.members.len() > 1 {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("People in this group").strong());
-                        for member in self.snapshot.members.iter().filter(|m| !m.me) {
-                            let status = if member.online { "online" } else { "offline" };
-                            if let Some(link) = media.link(&member.key) {
-                                let route = if link.direct { "direct" } else { "relay" };
-                                let loss = link.loss.map_or_else(
-                                    || "loss unknown".to_string(),
-                                    |loss| format!("{loss:.1}% voice loss"),
-                                );
-                                ui.label(RichText::new(format!(
-                                    "{} — {status}, {:.0} ms, {route}, {loss}",
-                                    member.name, link.rtt_ms
-                                )).small());
-                            } else {
-                                ui.label(RichText::new(format!("{} — {status}", member.name)).small());
-                            }
-                        }
-                    }
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Voice buffer, packet recovery, mic load, stream encoder and viewer stats are live.",
-                        )
-                        .small()
-                        .color(theme::MUTED),
-                    );
-                });
+                if ui.small_button("Copy stats").clicked() {
+                    ctx.copy_text(stats.to_text());
+                    self.toast_now(ctx, "Stats copied");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(560.0)
+                    .show(ui, |ui| {
+                        stats_body(ui, &stats);
+                    });
             });
         if !open {
             self.diagnostics = false;
@@ -3223,6 +3381,7 @@ impl Gui {
                                 .margin(Margin::symmetric(14, 7))
                                 .desired_width(f32::INFINITY),
                         );
+                        self.input_menu(&edit);
                         // Ctrl+V with files or a picture on the clipboard shares
                         // them; text still pastes into the box as usual.
                         let pasted = zc_platform::clipboard::paste_pressed(&mut self.paste_down);
@@ -3238,6 +3397,78 @@ impl Gui {
                     });
                 });
             });
+    }
+
+    /// Right-click menu of the message box: Cut, Copy, Paste, Select all.
+    fn input_menu(&mut self, edit: &egui::Response) {
+        let ctx = edit.ctx.clone();
+        let id = edit.id;
+        let mut action = None;
+        edit.context_menu(|ui| {
+            for (word, key) in [("Cut", 0), ("Copy", 1), ("Paste", 2), ("Select all", 3)] {
+                if ui.button(word).clicked() {
+                    action = Some(key);
+                    ui.close();
+                }
+            }
+        });
+        let Some(action) = action else { return };
+        let mut state = TextEdit::load_state(&ctx, id).unwrap_or_default();
+        let len = self.input.chars().count();
+        let (a, b) = state
+            .cursor
+            .char_range()
+            .map(|r| {
+                let [lo, hi] = r.sorted_cursors();
+                (
+                    usize::from(lo.index).min(len),
+                    usize::from(hi.index).min(len),
+                )
+            })
+            .unwrap_or((len, len));
+        let byte = |n: usize| {
+            self.input
+                .char_indices()
+                .nth(n)
+                .map_or(self.input.len(), |(i, _)| i)
+        };
+        let set = |state: &mut egui::text_edit::TextEditState, at: usize| {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(at),
+                )));
+        };
+        match action {
+            0 | 1 if a != b => {
+                let (x, y) = (byte(a), byte(b));
+                ctx.copy_text(self.input[x..y].to_string());
+                if action == 0 {
+                    self.input.replace_range(x..y, "");
+                    set(&mut state, a);
+                }
+            }
+            2 => {
+                if zc_platform::clipboard::has_files_or_picture() {
+                    self.paste_from_clipboard(&ctx);
+                } else if let Some(text) = zc_platform::clipboard::text() {
+                    // The box is one line.
+                    let text = text.replace(['\r', '\n'], " ");
+                    let (x, y) = (byte(a), byte(b));
+                    self.input.replace_range(x..y, &text);
+                    set(&mut state, a + text.chars().count());
+                }
+            }
+            3 => state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                ))),
+            _ => {}
+        }
+        state.store(&ctx, id);
+        edit.request_focus();
     }
 
     /// Shares what Ctrl+V finds on the clipboard: copied files as they are,
@@ -3605,9 +3836,12 @@ impl Gui {
             Some((name, id)) => (id.clone(), name.clone()),
             None => (self.snapshot.my_id.clone(), self.snapshot.me.clone()),
         };
-        let size = 40.0;
-        let c = picture.right_bottom() - Vec2::splat(size / 2.0 + 12.0);
-        theme::paint_avatar(&ui.painter_at(picture), c, size, &name, Some(&id), 0.55);
+        // Scales with the picture: 6% of its height (never under 14 px),
+        // and the corner margin with it.
+        let size = (picture.height() * 0.06).max(14.0);
+        let margin = size * 0.375;
+        let c = picture.right_bottom() - Vec2::splat(size / 2.0 + margin);
+        theme::paint_avatar(&ui.painter_at(picture), c, size, &name, Some(&id), 0.25);
     }
 
     fn open_video_preview(&mut self, ctx: &egui::Context, title: String, data: Vec<u8>) {
@@ -4232,7 +4466,24 @@ impl Gui {
         thumbs: &std::collections::HashMap<String, Thumb>,
     ) -> Option<MessageAction> {
         let mut cmd = None;
-        let own_menu = |ui: &mut egui::Ui, cmd: &mut Option<MessageAction>, can_edit: bool| {
+        let own_menu = |ui: &mut egui::Ui,
+                        cmd: &mut Option<MessageAction>,
+                        can_edit: bool,
+                        link: Option<&str>| {
+            if ui.button("Copy text").clicked() {
+                ui.ctx().copy_text(m.text.clone());
+                ui.close();
+            }
+            if let Some(url) = link
+                && ui.button("Copy link").clicked()
+            {
+                ui.ctx().copy_text(url.to_string());
+                ui.close();
+            }
+            if !m.mine {
+                return;
+            }
+            ui.separator();
             if can_edit && ui.button(theme::with_icon(icon::EDIT, "Edit")).clicked() {
                 *cmd = Some(MessageAction::Edit(m.id.clone(), m.text.clone()));
                 ui.close();
@@ -4248,11 +4499,15 @@ impl Gui {
         let Some(file) = &m.file else {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let mut job = egui::text::LayoutJob::default();
-            job.append(
-                &m.text,
-                0.0,
-                egui::TextFormat::simple(font.clone(), ui.visuals().text_color()),
-            );
+            let pieces = links::pieces(&m.text);
+            for piece in &pieces {
+                let mut format = egui::TextFormat::simple(font.clone(), ui.visuals().text_color());
+                if piece.url.is_some() {
+                    format.color = theme::ROSE;
+                    format.underline = Stroke::new(1.0, theme::ROSE);
+                }
+                job.append(&piece.text, 0.0, format);
+            }
             if m.edited {
                 job.append(
                     " (edited)",
@@ -4263,10 +4518,43 @@ impl Gui {
                     ),
                 );
             }
+            let mut probe = job.clone();
+            probe.wrap.max_width = ui.available_width();
             let r = ui.add(egui::Label::new(job).sense(Sense::click()));
-            if m.mine {
-                r.context_menu(|ui| own_menu(ui, &mut cmd, true));
+            // Which link, if any, is under the pointer (same layout as drawn).
+            let origin = r.rect.min;
+            let link_at = |pos: Option<egui::Pos2>| {
+                let pos = pos?;
+                if pieces.iter().all(|p| p.url.is_none()) {
+                    return None;
+                }
+                let galley = ui.painter().layout_job(probe.clone());
+                let at = usize::from(galley.cursor_from_pos(pos - origin).index);
+                let hit = galley.rect.contains((pos - origin).to_pos2());
+                hit.then(|| links::url_at(&pieces, at).map(str::to_string))?
+            };
+            let hovered = link_at(r.hover_pos());
+            let r = if let Some(url) = &hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                r.on_hover_text(url)
+            } else {
+                r
+            };
+            if r.clicked()
+                && let Some(url) = link_at(r.interact_pointer_pos())
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
+            // The link a right-click landed on, kept while the menu is open.
+            let key = r.id.with("menu-link");
+            if r.secondary_clicked() {
+                let url = link_at(r.interact_pointer_pos());
+                ui.data_mut(|d| d.insert_temp(key, url));
+            }
+            r.context_menu(|ui| {
+                let link: Option<String> = ui.data(|d| d.get_temp::<Option<String>>(key)).flatten();
+                own_menu(ui, &mut cmd, true, link.as_deref());
+            });
             return cmd;
         };
         // A picture we have shows in the message, as in other chats.
@@ -4302,9 +4590,7 @@ impl Gui {
                 if r.clicked() {
                     cmd = Some(MessageAction::OpenPicture(file.id.clone()));
                 }
-                if m.mine {
-                    r.context_menu(|ui| own_menu(ui, &mut cmd, false));
-                }
+                r.context_menu(|ui| own_menu(ui, &mut cmd, false, None));
                 Self::file_state_ui(ui, m, file, previewing_audio, &mut cmd);
             });
             return cmd;
@@ -4321,9 +4607,7 @@ impl Gui {
                         .wrap()
                         .sense(Sense::click()),
                 );
-                if m.mine {
-                    r.context_menu(|ui| own_menu(ui, &mut cmd, false));
-                }
+                r.context_menu(|ui| own_menu(ui, &mut cmd, false, None));
                 Self::file_state_ui(ui, m, file, previewing_audio, &mut cmd);
             });
         });
@@ -5129,14 +5413,38 @@ fn quiet(mut cmd: std::process::Command) -> std::process::Command {
     cmd
 }
 
-/// How far a previewed video has played, for the player's time bar. The
-/// decoder runs at the video's own speed and can't seek, so the bar only
-/// shows the position.
-#[derive(Default)]
+/// How far a previewed video has played, for the player's time bar, and
+/// where the bar asked it to go.
 struct VideoProgress {
     pos_ms: std::sync::atomic::AtomicU64,
     /// 0 when the file doesn't say how long it is.
     len_ms: std::sync::atomic::AtomicU64,
+    /// A place (ms) to restart the decoder at; `NO_SEEK` when none.
+    seek_ms: std::sync::atomic::AtomicU64,
+    /// Played to the end and holding on the last picture.
+    ended: std::sync::atomic::AtomicBool,
+}
+
+const NO_SEEK: u64 = u64::MAX;
+
+impl Default for VideoProgress {
+    fn default() -> Self {
+        Self {
+            pos_ms: Default::default(),
+            len_ms: Default::default(),
+            seek_ms: std::sync::atomic::AtomicU64::new(NO_SEEK),
+            ended: Default::default(),
+        }
+    }
+}
+
+/// The ffmpeg options that start decoding `ms` in (none for the start).
+fn ffmpeg_seek_args(ms: u64) -> Vec<String> {
+    if ms == 0 {
+        vec![]
+    } else {
+        vec!["-ss".into(), format!("{}.{:03}", ms / 1000, ms % 1000)]
+    }
 }
 
 fn play_video_file(
@@ -5223,44 +5531,64 @@ fn play_video_file(
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or_else(|| "Video frame is too large to preview.".to_string())?;
 
-        let mut child = quiet(Command::new("ffmpeg"))
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-re",
-                "-i",
-            ])
-            .arg(file.path())
-            .args(["-an", "-vf"])
-            .arg(format!("scale={frame_width}:{frame_height}"))
-            .args(["-r"])
-            .arg(format!("{fps:.3}"))
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                "Video preview needs FFmpeg (ffmpeg and ffprobe) available in PATH.".to_string()
-            })?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Couldn't read decoded video frames.".to_string())?;
+        // Starts the decoder at `start_ms` (fast input seek: `-ss` before `-i`).
+        let spawn =
+            |start_ms: u64| -> Result<(std::process::Child, std::process::ChildStdout), String> {
+                let mut child = quiet(Command::new("ffmpeg"))
+                    .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                    .args(ffmpeg_seek_args(start_ms))
+                    .args(["-re", "-i"])
+                    .arg(file.path())
+                    .args(["-an", "-vf"])
+                    .arg(format!("scale={frame_width}:{frame_height}"))
+                    .args(["-r"])
+                    .arg(format!("{fps:.3}"))
+                    .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| {
+                        "Video preview needs FFmpeg (ffmpeg and ffprobe) available in PATH."
+                            .to_string()
+                    })?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| "Couldn't read decoded video frames.".to_string())?;
+                Ok((child, stdout))
+            };
+        use std::sync::atomic::Ordering::Relaxed;
+        let (mut child, mut stdout) = spawn(0)?;
         let mut frame = vec![0u8; frame_len];
+        // Frames since the decoder (re)started, and where it started.
         let mut frame_count = 0usize;
-        loop {
+        let mut base_ms = 0u64;
+        let mut any_frame = false;
+        'play: loop {
+            // The time bar asked for another place: restart the decoder there.
+            let want = progress.seek_ms.swap(NO_SEEK, Relaxed);
+            if want != NO_SEEK {
+                let _ = child.kill();
+                let _ = child.wait();
+                (child, stdout) = spawn(want)?;
+                base_ms = want;
+                frame_count = 0;
+                progress.ended.store(false, Relaxed);
+            }
             // The first frame always shows, so a video opened paused (or
-            // stopped) has a picture to wait on.
+            // sought while paused) has a picture to wait on.
             while frame_count > 0
-                && paused.load(std::sync::atomic::Ordering::Relaxed)
-                && !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && paused.load(Relaxed)
+                && !stop.load(Relaxed)
+                && progress.seek_ms.load(Relaxed) == NO_SEEK
             {
                 std::thread::sleep(Duration::from_millis(40));
             }
-            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if progress.seek_ms.load(Relaxed) != NO_SEEK {
+                continue;
+            }
+            if stop.load(Relaxed) {
                 let _ = child.kill();
                 break;
             }
@@ -5281,12 +5609,27 @@ fn play_video_file(
                 }
             }
             if have == 0 {
-                break;
+                if !any_frame {
+                    let _ = child.wait();
+                    return Err("FFmpeg decoded no video frames.".into());
+                }
+                // The end: stay on the last picture, paused, until the bar
+                // moves or Play starts it over.
+                progress.ended.store(true, Relaxed);
+                progress
+                    .pos_ms
+                    .store(progress.len_ms.load(Relaxed).max(base_ms), Relaxed);
+                paused.store(true, Relaxed);
+                while !stop.load(Relaxed) && progress.seek_ms.load(Relaxed) == NO_SEEK {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                continue 'play;
             }
+            any_frame = true;
             frame_count += 1;
             progress.pos_ms.store(
-                (frame_count as f64 / fps * 1000.0) as u64,
-                std::sync::atomic::Ordering::Relaxed,
+                base_ms + (frame_count as f64 / fps * 1000.0) as u64,
+                Relaxed,
             );
             let image = zc_video::Image {
                 width: frame_width as usize,
@@ -5297,7 +5640,7 @@ fn play_video_file(
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {}
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    stop.store(true, Relaxed);
                     let _ = child.kill();
                     break;
                 }
@@ -5306,10 +5649,7 @@ fn play_video_file(
         let status = child
             .wait()
             .map_err(|e| format!("Couldn't stop the video decoder: {e}"))?;
-        if !stop.load(std::sync::atomic::Ordering::Relaxed) && frame_count == 0 {
-            return Err("FFmpeg decoded no video frames.".into());
-        }
-        if !stop.load(std::sync::atomic::Ordering::Relaxed) && !status.success() {
+        if !stop.load(Relaxed) && !status.success() {
             return Err("FFmpeg stopped while decoding this video.".into());
         }
         Ok(())
@@ -5534,6 +5874,206 @@ impl eframe::App for Gui {
                 self.file_drop(ui);
             }
         }
+        window_frame(&ui.ctx().clone());
+    }
+}
+
+/// Where the Settings microphone menu was drawn, for the design screenshot
+/// test to click it.
+#[cfg(test)]
+static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
+
+/// Room kept under the picture for the control row, whatever is playing.
+const TV_CONTROLS_H: f32 = 40.0;
+
+/// Fixed parts of the player's frame around its 16:9 screen: the margin,
+/// the header line, the gap under it, and the margin below.
+const TV_CHROME_H: f32 = 12.0 + 44.0 + 12.0;
+
+/// `rect` cut down to the frame that fits a 16:9 screen with the most width
+/// the room allows: width-limited keeps the full width and trims the
+/// height, height-limited trims the width and centres the frame.
+fn tv_frame(rect: Rect, controls_h: f32) -> Rect {
+    let chrome_h = TV_CHROME_H + controls_h;
+    let screen_w = (rect.width() - 24.0).min((rect.height() - chrome_h) * 16.0 / 9.0);
+    if screen_w <= 0.0 {
+        return rect;
+    }
+    let size = Vec2::new(
+        (screen_w + 24.0).min(rect.width()),
+        (screen_w * 9.0 / 16.0 + chrome_h).min(rect.height()),
+    );
+    Rect::from_min_size(egui::pos2(rect.center().x - size.x / 2.0, rect.top()), size)
+}
+
+/// The person the mixer is on: their avatar in a trimmed frame.
+fn mixer_face(ui: &mut egui::Ui, name: &str, id: &str) {
+    ui.add_space(10.0);
+    ui.vertical_centered(|ui| {
+        // As wide as the column allows, square, never past it.
+        let side = ui
+            .available_width()
+            .min(ui.available_height() - 4.0)
+            .clamp(24.0, 144.0);
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+        let p = ui.painter();
+        let r = (side * 0.14).min(16.0);
+        p.rect_filled(rect, r, theme::PIN);
+        p.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.5, theme::TRIM),
+            egui::StrokeKind::Inside,
+        );
+        theme::paint_avatar(p, rect.center(), side * 0.78, name, Some(id), 1.0);
+    });
+}
+
+/// Drag on `rect` moves the window; double-click maximises or restores it.
+fn title_drag(ui: &mut egui::Ui, rect: egui::Rect) {
+    let r = ui.interact(
+        rect,
+        ui.make_persistent_id("title-drag"),
+        Sense::click_and_drag(),
+    );
+    if r.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if r.double_clicked() {
+        let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+    }
+}
+
+/// Minimise, maximise/restore and close, drawn in the app's style; call in
+/// a right-to-left layout (close ends up rightmost).
+fn window_buttons(ui: &mut egui::Ui) {
+    let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+    let ctx = ui.ctx().clone();
+    for kind in 0..3 {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 28.0), Sense::click());
+        let close = kind == 0;
+        if resp.hovered() {
+            let fill = if close { theme::DANGER } else { theme::RAISED };
+            ui.painter().rect_filled(rect, theme::PIN_RADIUS, fill);
+        }
+        let ink = if resp.hovered() {
+            theme::HEADING
+        } else {
+            theme::MUTED
+        };
+        let stroke = Stroke::new(1.4, ink);
+        let c = rect.center();
+        let p = ui.painter();
+        match kind {
+            0 => {
+                p.line_segment(
+                    [c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)],
+                    stroke,
+                );
+                p.line_segment(
+                    [c + egui::vec2(-5.0, 5.0), c + egui::vec2(5.0, -5.0)],
+                    stroke,
+                );
+            }
+            1 if maxed => {
+                let back = egui::Rect::from_min_size(c + egui::vec2(-3.0, -6.0), Vec2::splat(9.0));
+                let front = egui::Rect::from_min_size(c + egui::vec2(-6.0, -3.0), Vec2::splat(9.0));
+                p.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+                p.rect_filled(front, 0.0, theme::INK);
+                p.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+            }
+            1 => {
+                let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                p.rect_stroke(sq, 0.0, stroke, egui::StrokeKind::Inside);
+            }
+            _ => {
+                p.line_segment(
+                    [c + egui::vec2(-5.0, 3.0), c + egui::vec2(5.0, 3.0)],
+                    stroke,
+                );
+            }
+        }
+        let (tip, cmd) = match kind {
+            0 => ("Close", egui::ViewportCommand::Close),
+            1 if maxed => ("Restore", egui::ViewportCommand::Maximized(false)),
+            1 => ("Maximize", egui::ViewportCommand::Maximized(true)),
+            _ => ("Minimize", egui::ViewportCommand::Minimized(true)),
+        };
+        if resp.on_hover_text(tip).clicked() {
+            ctx.send_viewport_cmd(cmd);
+        }
+    }
+}
+
+/// Which edge or corner of a `w` x `h` window a pointer at `p` is on, within
+/// `grab` points of the border.
+fn edge_at(p: egui::Pos2, w: f32, h: f32, grab: f32) -> Option<egui::viewport::ResizeDirection> {
+    use egui::viewport::ResizeDirection as D;
+    let (l, r) = (p.x <= grab, p.x >= w - grab);
+    let (t, b) = (p.y <= grab, p.y >= h - grab);
+    match (l, r, t, b) {
+        (true, _, true, _) => Some(D::NorthWest),
+        (_, true, true, _) => Some(D::NorthEast),
+        (true, _, _, true) => Some(D::SouthWest),
+        (_, true, _, true) => Some(D::SouthEast),
+        (true, ..) => Some(D::West),
+        (_, true, ..) => Some(D::East),
+        (_, _, true, _) => Some(D::North),
+        (_, _, _, true) => Some(D::South),
+        _ => None,
+    }
+}
+
+fn edge_cursor(d: egui::viewport::ResizeDirection) -> egui::CursorIcon {
+    use egui::viewport::ResizeDirection as D;
+    match d {
+        D::North | D::South => egui::CursorIcon::ResizeVertical,
+        D::East | D::West => egui::CursorIcon::ResizeHorizontal,
+        D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+/// Resizing from every edge and corner (the window has no native frame), and
+/// a 1 px trim line around it so it keeps an outline without a shadow.
+fn window_frame(ctx: &egui::Context) {
+    let (maxed, full, screen, pos, pressed) = ctx.input(|i| {
+        (
+            i.viewport().maximized.unwrap_or(false),
+            i.viewport().fullscreen.unwrap_or(false),
+            i.content_rect(),
+            i.pointer.latest_pos(),
+            i.pointer.primary_pressed(),
+        )
+    });
+    if maxed || full {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("window-frame"),
+    ));
+    painter.rect_stroke(
+        screen,
+        0.0,
+        Stroke::new(1.0, theme::TRIM),
+        egui::StrokeKind::Inside,
+    );
+    let Some(dir) = pos.and_then(|p| {
+        edge_at(
+            (p - screen.min).to_pos2(),
+            screen.width(),
+            screen.height(),
+            6.0,
+        )
+    }) else {
+        return;
+    };
+    ctx.set_cursor_icon(edge_cursor(dir));
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
     }
 }
 
@@ -5541,6 +6081,39 @@ impl eframe::App for Gui {
 mod tests {
     use super::*;
     use zerocukru::app::{GroupView, RadioView};
+
+    #[test]
+    fn the_tv_frame_always_holds_a_16_9_screen() {
+        for (w, h, controls) in [
+            (650.0, 420.0, 0.0),
+            (650.0, 300.0, 40.0),
+            (900.0, 700.0, 40.0),
+            (500.0, 900.0, 0.0),
+        ] {
+            let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(w, h));
+            let f = tv_frame(rect, controls);
+            assert!(rect.contains_rect(f), "{rect:?} {f:?}");
+            let screen_w = f.width() - 24.0;
+            let screen_h = f.height() - TV_CHROME_H - controls;
+            // At most a pixel off 16:9 when nothing clips it.
+            assert!((screen_w * 9.0 / 16.0 - screen_h).abs() < 1.0, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn window_edges_and_corners_are_found() {
+        use egui::viewport::ResizeDirection as D;
+        let at = |x, y| edge_at(egui::pos2(x, y), 1000.0, 800.0, 6.0);
+        assert_eq!(at(500.0, 400.0), None);
+        assert_eq!(at(2.0, 400.0), Some(D::West));
+        assert_eq!(at(998.0, 400.0), Some(D::East));
+        assert_eq!(at(500.0, 1.0), Some(D::North));
+        assert_eq!(at(500.0, 799.0), Some(D::South));
+        assert_eq!(at(1.0, 1.0), Some(D::NorthWest));
+        assert_eq!(at(999.0, 1.0), Some(D::NorthEast));
+        assert_eq!(at(1.0, 799.0), Some(D::SouthWest));
+        assert_eq!(at(999.0, 799.0), Some(D::SouthEast));
+    }
 
     #[test]
     fn preview_actions_accept_common_attachment_formats() {
@@ -5664,13 +6237,15 @@ mod tests {
         let worker_stop = stop.clone();
         let worker_paused = paused.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let progress = std::sync::Arc::new(VideoProgress::default());
+        let worker_progress = progress.clone();
         let worker = std::thread::spawn(move || {
             play_video_file(
                 data,
                 "mp4",
                 &worker_stop,
                 &worker_paused,
-                &VideoProgress::default(),
+                &worker_progress,
                 tx,
             )
         });
@@ -5680,6 +6255,23 @@ mod tests {
             .expect("video decoder reported an error");
         assert_eq!((frame.width, frame.height), (64, 48));
         assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+        // It plays to the end and holds there, paused, until told to stop.
+        let until = std::time::Instant::now() + Duration::from_secs(8);
+        while !progress.ended.load(std::sync::atomic::Ordering::Relaxed)
+            && std::time::Instant::now() < until
+        {
+            while rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(progress.ended.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(paused.load(std::sync::atomic::Ordering::Relaxed));
+        // Seeking from the end starts it again.
+        progress
+            .seek_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let again = rx.recv_timeout(Duration::from_secs(8)).unwrap().unwrap();
+        assert_eq!(again.width, 64);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         worker.join().unwrap();
     }
 
@@ -5744,6 +6336,31 @@ mod tests {
             done: Arc<std::sync::atomic::AtomicBool>,
         }
         impl eframe::App for Shot {
+            fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+                // ZC_SHOT_MENU: click the Settings microphone menu open.
+                if !self.settings || std::env::var("ZC_SHOT_MENU").is_err() {
+                    return;
+                }
+                let at = *MIC_MENU_AT.lock().unwrap();
+                if let Some(pos) = at
+                    && (20..=22).contains(&self.frames)
+                {
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                    let pressed = match self.frames {
+                        21 => Some(true),
+                        22 => Some(false),
+                        _ => None,
+                    };
+                    if let Some(pressed) = pressed {
+                        raw.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        });
+                    }
+                }
+            }
             fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
                 let file = |name: &str, id: &str| {
                     Some(zerocukru::app::FileView {
@@ -5902,7 +6519,7 @@ mod tests {
         };
         let path = out.join(format!("design-{name}.png"));
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([996.0, 880.0]),
+            viewport: egui::ViewportBuilder::default().with_inner_size([993.0, 998.0]),
             event_loop_builder: Some(Box::new(|b| {
                 b.with_any_thread(true);
             })),
@@ -6119,6 +6736,32 @@ mod tests {
     /// A GIF goes inline in the chat (its frames are asked for), never to
     /// the player, which takes only music and video.
     #[test]
+    fn a_seek_restarts_the_decoder_at_that_offset() {
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(ffmpeg_seek_args(0).is_empty());
+        assert_eq!(ffmpeg_seek_args(83_250), ["-ss", "83.250"]);
+        assert_eq!(ffmpeg_seek_args(5_007), ["-ss", "5.007"]);
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+        };
+        let mut gui = Gui::new(egui::Context::default(), args);
+        gui.file_video_id = Some("ab".repeat(32));
+        assert_eq!(gui.file_video_progress.seek_ms.load(Relaxed), NO_SEEK);
+        gui.file_video_progress.ended.store(true, Relaxed);
+        gui.file_video_paused.store(true, Relaxed);
+        gui.seek_file(true, 42_000);
+        // The worker is asked for that place; seeking from the end plays on.
+        assert_eq!(gui.file_video_progress.seek_ms.load(Relaxed), 42_000);
+        assert_eq!(gui.file_video_progress.pos_ms.load(Relaxed), 42_000);
+        assert!(!gui.file_video_progress.ended.load(Relaxed));
+        assert!(!gui.file_video_paused.load(Relaxed));
+    }
+
+    #[test]
     fn a_burst_of_messages_makes_one_sound() {
         let t = std::time::Instant::now();
         let s = Duration::from_secs;
@@ -6291,6 +6934,7 @@ mod tests {
             current: Some(0),
             members: vec![member("alice", false), member("tim", true)],
             watching: Some(("alice".into(), "alice-id".into())),
+            in_call: true,
             ..Default::default()
         };
         let _ = frame(&ctx, &mut gui);
@@ -6392,6 +7036,7 @@ mod tests {
             }],
             current: Some(0),
             members: vec![member("alice", false), member("tim", true)],
+            in_call: true,
             ..Default::default()
         };
         let _ = frame(&ctx, &mut gui);
@@ -6493,6 +7138,7 @@ mod tests {
                 sent_unix: zerocukru::app::now(),
                 archived: false,
             }],
+            in_call: true,
             ..Default::default()
         };
         let size = Vec2::new(1008.0, 880.0);
@@ -6661,4 +7307,209 @@ fn sector(p: &egui::Painter, c: egui::Pos2, r0: f32, r1: f32, a0: f32, a1: f32, 
         mesh.add_triangle(k + 1, k + 3, k + 2);
     }
     p.add(egui::Shape::mesh(mesh));
+}
+
+fn stat_head(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .small()
+            .strong()
+            .color(theme::ROSE),
+    );
+    let r = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(r.x_range(), r.top(), egui::Stroke::new(1.0, theme::LINE));
+    ui.add_space(3.0);
+}
+
+fn stat_line(ui: &mut egui::Ui, left: &str, right: String) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(left).small().color(theme::MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(right).small().color(theme::TEXT));
+        });
+    });
+}
+
+/// A tiny line graph of round trips, tinted by how bad the latest is.
+fn sparkline(ui: &mut egui::Ui, values: &[f32], size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, theme::PIN);
+    if values.len() < 2 {
+        return;
+    }
+    let max = values.iter().copied().fold(40.0f32, f32::max);
+    let n = values.len() - 1;
+    let pts: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            egui::pos2(
+                rect.left() + rect.width() * i as f32 / n as f32,
+                rect.bottom() - 2.0 - (rect.height() - 4.0) * (v / max).min(1.0),
+            )
+        })
+        .collect();
+    let last = *values.last().unwrap_or(&0.0);
+    let color = if last < 80.0 {
+        theme::TALKING
+    } else if last < 200.0 {
+        theme::LISTENING
+    } else {
+        theme::ERROR
+    };
+    ui.painter()
+        .add(egui::Shape::line(pts, egui::Stroke::new(1.2, color)));
+}
+
+fn stats_body(ui: &mut egui::Ui, st: &zerocukru::stats::Stats) {
+    use zerocukru::stats::bytes_text;
+    stat_head(ui, "Network");
+    stat_line(
+        ui,
+        "Now",
+        format!(
+            "up {:.0} kbit/s   down {:.0} kbit/s",
+            st.totals.up_kbps, st.totals.down_kbps
+        ),
+    );
+    stat_line(
+        ui,
+        "This session",
+        format!(
+            "{} up   {} down",
+            bytes_text(st.totals.up_bytes),
+            bytes_text(st.totals.down_bytes)
+        ),
+    );
+    stat_head(ui, "People");
+    if st.peers.is_empty() {
+        ui.label(
+            RichText::new("Nobody connected.")
+                .small()
+                .color(theme::MUTED),
+        );
+    }
+    for p in &st.peers {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&p.name).small().strong());
+            let route = match (&p.relay, p.direct) {
+                (Some(r), _) => format!("relay {r}"),
+                (None, true) => "direct".to_string(),
+                (None, false) => "relay".to_string(),
+            };
+            ui.label(RichText::new(route).small().color(if p.direct {
+                theme::TALKING
+            } else {
+                theme::LISTENING
+            }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format!("{:.0} ms", p.rtt_ms)).small());
+                sparkline(ui, &p.rtt_history, egui::vec2(90.0, 16.0));
+                if p.path_changes > 0 {
+                    ui.label(
+                        RichText::new(format!("{} path changes", p.path_changes))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                }
+            });
+        });
+    }
+    let v = &st.voice;
+    if v.in_call {
+        stat_head(ui, "My voice");
+        stat_line(
+            ui,
+            "Input / gate open",
+            format!(
+                "{:.0}% level, {:.0}% open",
+                v.level * 100.0,
+                v.gate_open_pct
+            ),
+        );
+        stat_line(
+            ui,
+            "Encoder",
+            format!(
+                "{} kbit/s, tier {}, FEC {}, DRED {}",
+                v.bitrate / 1000,
+                v.tier,
+                if v.fec { "on" } else { "off" },
+                if v.dred_ms > 0 {
+                    format!("{} ms", v.dred_ms)
+                } else {
+                    "off".into()
+                }
+            ),
+        );
+        stat_line(
+            ui,
+            "Worst listener",
+            format!("{:.1}% loss, {} ms", v.worst_loss_pct, v.worst_rtt_ms),
+        );
+    }
+    if !st.speakers.is_empty() {
+        stat_head(ui, "Voices I hear");
+        for s in &st.speakers {
+            let loss = s
+                .loss
+                .map_or("loss -".to_string(), |l| format!("loss {l:.1}%"));
+            stat_line(
+                ui,
+                &s.name,
+                format!(
+                    "{loss}, buffer {} ms, FEC {} DRED {} guessed {}",
+                    s.delay_ms, s.fec, s.dred, s.concealed
+                ),
+            );
+        }
+    }
+    if let Some(s) = &st.stream_out {
+        stat_head(ui, "My stream");
+        stat_line(
+            ui,
+            "Picture",
+            format!(
+                "{}p, {:.0} fps, {:.1} Mbit/s",
+                s.height, s.fps, s.bitrate_mbit
+            ),
+        );
+        stat_line(ui, "Encoder", s.encoder.clone());
+        stat_line(
+            ui,
+            "Frames",
+            format!("{:.0} dropped/s, {} late", s.dropped_per_s, s.late_frames),
+        );
+        stat_line(
+            ui,
+            "Rate control",
+            match (s.draining, s.limit_mbit) {
+                (true, _) => "draining a backlog".to_string(),
+                (_, Some(l)) => format!("limited near {l:.1} Mbit/s"),
+                _ => "free".to_string(),
+            },
+        );
+        stat_line(ui, "Viewers", s.viewers.to_string());
+    }
+    if let Some(s) = &st.stream_in {
+        stat_head(ui, "Watching");
+        stat_line(
+            ui,
+            "Picture",
+            format!(
+                "{}x{}, {:.0} fps (shown {:.0}), {:.1} Mbit/s",
+                s.width, s.height, s.fps, s.shown_fps, s.mbit
+            ),
+        );
+        stat_line(
+            ui,
+            "Decode",
+            format!(
+                "{:.1} ms a frame, {:.0} dropped/s",
+                s.decode_ms, s.dropped_per_s
+            ),
+        );
+    }
 }

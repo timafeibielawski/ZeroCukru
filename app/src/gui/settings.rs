@@ -539,7 +539,7 @@ fn device_pick(
             .and_then(|c| devices.iter().find(|d| &d.id == c))
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "Windows' default".into());
-        egui::ComboBox::from_id_salt(id)
+        let combo = egui::ComboBox::from_id_salt(id)
             .width(
                 (ui.available_width() - 20.0)
                     .clamp(120.0, 380.0)
@@ -570,6 +570,13 @@ fn device_pick(
                     }
                 }
             });
+        // The design screenshot test clicks the microphone menu open.
+        #[cfg(test)]
+        if id == "zc-mic" {
+            *super::MIC_MENU_AT.lock().unwrap() = Some(combo.response.rect.center());
+        }
+        #[cfg(not(test))]
+        let _ = combo;
     });
     changed
 }
@@ -739,6 +746,18 @@ impl Gui {
             31,
         );
         match self.media.clone() {
+            // The design screenshot shows the menus with made-up devices.
+            None if cfg!(test) && std::env::var("ZC_SHOT_MENU").is_ok() => {
+                let mics: Vec<zc_voice::DeviceInfo> = ["Headset Microphone", "Webcam Mic"]
+                    .iter()
+                    .map(|n| zc_voice::DeviceInfo {
+                        id: n.to_string(),
+                        name: n.to_string(),
+                    })
+                    .collect();
+                device_pick(ui, "zc-mic", "Microphone:", &None, &mics);
+                device_pick(ui, "zc-speakers", "Speakers / headphones:", &None, &mics);
+            }
             None => note(ui, "(sign in first, then pick your mic + speakers here)"),
             Some(media) => {
                 if self.devices.is_none() {

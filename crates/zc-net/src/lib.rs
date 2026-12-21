@@ -395,10 +395,29 @@ impl Node {
         let conn = self.open_connection(peer)?;
         let paths = conn.paths();
         let path = paths.iter().find(|p| p.is_selected())?;
+        let relay = match path.remote_addr() {
+            iroh::TransportAddr::Relay(url) => Some(url.host_str().unwrap_or("relay").to_string()),
+            _ => None,
+        };
         Some(LinkInfo {
             rtt: path.rtt(),
             direct: path.is_ip(),
+            relay,
         })
+    }
+
+    /// Bytes sent and received on each open connection so far (UDP level,
+    /// headers included). Totals restart when a connection does.
+    pub fn traffic(&self) -> Vec<(PeerId, u64, u64)> {
+        let conns = self.shared.conns.lock().unwrap();
+        conns
+            .iter()
+            .filter(|(_, c)| c.close_reason().is_none())
+            .map(|(p, c)| {
+                let s = c.stats();
+                (*p, s.udp_tx.bytes, s.udp_rx.bytes)
+            })
+            .collect()
     }
 
     /// Where a connected peer is right now, merged into what we had saved
@@ -686,11 +705,13 @@ impl ProtocolHandler for MainProtocol {
 }
 
 /// The path a connection uses right now.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct LinkInfo {
     pub rtt: Duration,
     /// Straight to the peer (otherwise through a relay server).
     pub direct: bool,
+    /// The relay server's host, when the path goes through one.
+    pub relay: Option<String>,
 }
 
 #[derive(Debug, Clone)]

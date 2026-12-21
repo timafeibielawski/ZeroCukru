@@ -1184,6 +1184,16 @@ impl App {
         self.send_signal(g, &Signal::Picture { image }, to)
     }
 
+    /// For tests: pretends `peer` announced a stream in the current group.
+    #[cfg(test)]
+    pub(crate) fn test_announce_stream(&mut self, peer: PeerId) {
+        let g = self.current.unwrap();
+        self.screens
+            .entry(g)
+            .or_default()
+            .insert(peer, (Quality::FULL_HD_30.label(), true));
+    }
+
     /// For tests: sends an edit for any message id, as a cheater would.
     #[cfg(test)]
     pub(crate) fn test_forge_edit(&mut self, id: [u8; 32], text: &str) {
@@ -2636,6 +2646,9 @@ impl App {
         let Some(g) = self.media.call_group() else {
             return vec![];
         };
+        // Streams are for people in the call: leaving ends mine and what I watch.
+        self.share_off();
+        let _ = self.unwatch();
         self.media.leave_call();
         let me = self.peer_id();
         if let Some(v) = self.voice.get_mut(&g) {
@@ -2650,8 +2663,10 @@ impl App {
     /// in the call may watch.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
+        if self.media.call_group() != Some(g) {
+            return Err("Join the voice call to share your screen".into());
+        }
         let q = Quality::FULL_HD_30;
-        let mut private = false;
         let mut source = Source::MainScreen;
         let usage = "usage: /share [open|private] [screen <id> | window <id>]";
         let mut words = arg.split_whitespace();
@@ -2665,8 +2680,8 @@ impl App {
             match w {
                 "screen" => source = Source::Screen(id()?),
                 "window" => source = Source::Window(id()?),
-                "private" => private = true,
-                "open" => private = false,
+                // Old words: every stream is for the call only now.
+                "private" | "open" => {}
                 _ => return Err(usage.into()),
             }
         }
@@ -2675,6 +2690,8 @@ impl App {
             .start_share(g, source, q)
             .map_err(|e| format!("can't share: {e}"))?;
         let me = self.peer_id();
+        // Every stream is for the call only, whatever was asked.
+        let private = true;
         self.share_private = private;
         self.screens
             .entry(g)
@@ -2765,11 +2782,11 @@ impl App {
             .trim()
             .parse()
             .map_err(|_| "usage: /watch <member id>")?;
-        let Some((_, private)) = self.screens.get(&g).and_then(|s| s.get(&peer)).cloned() else {
+        if self.media.call_group() != Some(g) {
+            return Err("Join the voice call to watch streams".into());
+        }
+        if !self.screens.get(&g).is_some_and(|s| s.contains_key(&peer)) {
             return Err("that member is not sharing a screen".into());
-        };
-        if private && self.media.call_group() != Some(g) {
-            return Err("that stream is only for people in the call: join voice first".into());
         }
         self.unwatch()?;
         self.media.watch(g, peer);
@@ -2889,7 +2906,7 @@ impl App {
         ) {
             return Err("I can preview MP3, OGG, FLAC, WAV, M4A and AAC audio files.".into());
         }
-        self.play_audio_preview(title.clone(), ext, data)?;
+        self.play_audio_preview(title.clone(), ext, data, 0)?;
         Ok(vec![format!("Playing {title} on this PC only.")])
     }
 
@@ -2918,17 +2935,49 @@ impl App {
         // MP4-family audio uses the same local speaker mixer while the video
         // is shown. Other video containers remain silent.
         if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
-            self.play_audio_preview(name.clone(), ext, data.clone())?;
+            self.play_audio_preview(name.clone(), ext, data.clone(), 0)?;
         }
         Ok((name, data))
     }
 
-    fn play_audio_preview(&mut self, title: String, ext: String, data: Vec<u8>) -> AppResult<()> {
-        self.media.play_local_preview(zc_radio::Fetched {
-            title,
-            data,
-            ext: Some(ext),
-        })
+    fn play_audio_preview(
+        &mut self,
+        title: String,
+        ext: String,
+        data: Vec<u8>,
+        start_ms: u64,
+    ) -> AppResult<()> {
+        self.media.play_local_preview(
+            zc_radio::Fetched {
+                title,
+                data,
+                ext: Some(ext),
+            },
+            start_ms,
+        )
+    }
+
+    /// Restarts the sound of a file in the vault from `start_ms`, held
+    /// paused or playing, for the player's time bar. Files without sound
+    /// the previews can play are left alone.
+    pub fn seek_preview(&mut self, id: &str, start_ms: u64, paused: bool) -> AppResult<()> {
+        let id = parse_file_id(id)?;
+        let (title, data) = self.vault.get(id)?;
+        let ext = Path::new(&title)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_sound = matches!(
+            ext.as_str(),
+            "mp3" | "ogg" | "oga" | "flac" | "wav" | "m4a" | "aac" | "mp4" | "mov" | "m4v"
+        );
+        if !has_sound {
+            return Ok(());
+        }
+        self.play_audio_preview(title, ext, data, start_ms)?;
+        self.media.set_local_preview_paused(paused);
+        Ok(())
     }
 
     // ---- radio ------------------------------------------------------------
@@ -3177,7 +3226,6 @@ impl App {
                 self.sync_voice_targets(g);
                 // Left the call: a private stream stops for them too.
                 if !on
-                    && self.share_private
                     && self.media.sharing().is_some_and(|(sg, _, _)| sg == g)
                     && self.media.remove_viewer(sender)
                 {
@@ -3242,7 +3290,7 @@ impl App {
             Signal::Watch { on } => {
                 let mine = self.media.sharing().is_some_and(|(sg, _, _)| sg == g);
                 let in_call = self.voice.get(&g).is_some_and(|v| v.contains(&sender));
-                if on && mine && self.share_private && !in_call {
+                if on && mine && !in_call {
                     self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
                 } else if on {
                     self.media.add_viewer(g, sender);

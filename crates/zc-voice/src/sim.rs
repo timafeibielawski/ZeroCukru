@@ -115,6 +115,8 @@ pub struct Approach {
     pub fec_loss: i32,
     /// Copies of earlier frames carried in each packet (RED), 0 for none.
     pub redundancy: u32,
+    /// Deep Redundancy reach in 10 ms units, 0 for none.
+    pub dred: i32,
     pub jitter: JitterConfig,
 }
 
@@ -177,6 +179,7 @@ pub fn encode(approach: &Approach, signal: &[Vec<f32>]) -> crate::Result<Vec<Vec
     let mut enc = Encoder::new(Mode::Voice, 1, approach.bitrate)?;
     enc.set_fec(approach.fec, approach.fec_loss);
     enc.set_dtx(false);
+    enc.set_dred(approach.dred);
     signal.iter().map(|f| enc.encode(f)).collect()
 }
 
@@ -291,13 +294,13 @@ pub fn run(link: &Link, approach: &Approach, packets: &[Vec<u8>], seed: u64) -> 
     let frames = packets.len() as u64;
     delays.sort_by(|a, b| a.total_cmp(b));
     let pct = |n: u64| 100.0 * n as f64 / frames as f64;
-    let played = s.played + s.fec + s.skipped;
+    let played = s.played + s.fec + s.dred + s.skipped;
     let quality = score(packets, &heard, &let_go);
     Report {
         quality,
         frames,
         guessed: pct(frames.saturating_sub(played)),
-        recovered: pct(s.fec),
+        recovered: pct(s.fec + s.dred),
         breaks_per_min: breaks as f64 / (frames as f64 * FRAME_MS / 60_000.0),
         delay_avg: delays.iter().sum::<f64>() / delays.len().max(1) as f64,
         delay_p95: delays.get(delays.len() * 95 / 100).copied().unwrap_or(0.0),
@@ -523,4 +526,60 @@ fn score(packets: &[Vec<u8>], heard: &[Option<Vec<f32>>], let_go: &[bool]) -> f6
         total += snr;
     }
     total / counted.max(1) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deep Redundancy and in-band FEC must cut what the listener hears
+    /// guessed on a link with 5-10 % bursty loss.
+    #[test]
+    fn dred_and_fec_reduce_gaps_on_a_lossy_link() {
+        let link = Link {
+            base_ms: 30.0,
+            jitter_ms: 5.0,
+            loss: 0.08,
+            burst: 3.0,
+            ..Link::new("8 % bursty")
+        };
+        let signal = speech(1500);
+        let jitter = JitterConfig::default();
+        let mk = |name, bitrate, fec, dred| Approach {
+            name,
+            bitrate,
+            fec,
+            fec_loss: 15,
+            redundancy: 0,
+            dred,
+            jitter,
+        };
+        let go = |a: &Approach| {
+            let packets = encode(a, &signal).unwrap();
+            average(&link, a, &packets, 6)
+        };
+        let plain = go(&mk("plain", 40_000, false, 0));
+        let fec = go(&mk("fec", 40_000, true, 0));
+        let dred = go(&mk("dred", 40_000, false, 100));
+        eprintln!(
+            "guessed %: plain {:.2} fec {:.2} dred {:.2}; breaks/min {:.1} {:.1} {:.1}; kbps {:.1} {:.1} {:.1}",
+            plain.guessed,
+            fec.guessed,
+            dred.guessed,
+            plain.breaks_per_min,
+            fec.breaks_per_min,
+            dred.breaks_per_min,
+            plain.kbps,
+            fec.kbps,
+            dred.kbps
+        );
+        assert!(
+            plain.guessed > 3.0,
+            "the link should hurt: {}",
+            plain.guessed
+        );
+        assert!(fec.guessed < plain.guessed * 0.8);
+        assert!(dred.guessed < fec.guessed * 0.6);
+        assert!(dred.breaks_per_min < plain.breaks_per_min * 0.6);
+    }
 }

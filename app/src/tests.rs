@@ -576,6 +576,9 @@ async fn viewer_fps() {
     bob.cmd(&format!("/join {t}")).await;
     alice.expect("joined \"screens\"").await;
     let alice_id = alice.app.lock().await.peer_id();
+    // Streams are for people in the call.
+    alice.cmd("/voice").await;
+    bob.cmd("/voice").await;
     let source = match std::env::var("ZC_FPS_WINDOW") {
         Ok(title) => {
             let s = zc_video::sources()
@@ -829,4 +832,32 @@ async fn offline_applies_at_once_and_listening_round_trips() {
     alice
         .until("bob offline", |s| state_of(s) == Some((false, false)))
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_are_only_for_people_in_the_call() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create tv").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"tv\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+
+    // Alice can't share without being in the call.
+    let err = alice.cmd_err("/share").await;
+    assert!(err.contains("Join the voice call"), "{err}");
+
+    // Bob sees a stream announced, but outside the call he can't tune it.
+    bob.app.lock().await.test_announce_stream(alice_id);
+    let err = bob.cmd_err(&format!("/watch {alice_id}")).await;
+    assert!(err.contains("Join the voice call to watch"), "{err}");
+    assert!(bob.app.lock().await.snapshot().watching.is_none());
+
+    // In the call he can; leaving it stops watching at once.
+    bob.cmd("/voice").await;
+    bob.cmd(&format!("/watch {alice_id}")).await;
+    assert!(bob.app.lock().await.snapshot().watching.is_some());
+    bob.cmd("/voice off").await;
+    assert!(bob.app.lock().await.snapshot().watching.is_none());
 }

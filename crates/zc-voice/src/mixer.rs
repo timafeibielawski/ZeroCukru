@@ -283,11 +283,21 @@ impl Mixer {
             let j = t.jitter.stats();
             s.played += j.played;
             s.fec += j.fec;
+            s.dred += j.dred;
             s.concealed += j.concealed;
             s.skipped += j.skipped;
             s.late += j.late;
         }
         s
+    }
+
+    /// What happened to each voice heard: (who, counts, delay held in ms).
+    pub fn track_stats(&self) -> Vec<(TrackKey, crate::JitterStats, u32)> {
+        self.tracks
+            .iter()
+            .filter(|(k, _)| k.kind == TrackKind::Voice)
+            .map(|(k, t)| (*k, t.jitter.stats(), t.jitter.target() as u32 * 20))
+            .collect()
     }
 
     /// The largest delay any track holds now, in ms.

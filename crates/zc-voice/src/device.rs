@@ -243,6 +243,18 @@ pub struct AudioSettings {
     pub overruns: AtomicU64,
     /// Slowest 20 ms of microphone processing lately, in microseconds.
     pub encode_us: AtomicU64,
+    /// The worst link among the listeners (loss per thousand, round trip in
+    /// ms), set by the app; the encoder follows it (see `tune`).
+    pub net_loss: AtomicU32,
+    pub net_rtt_ms: AtomicU32,
+    /// What the encoder is set to now.
+    pub tier: std::sync::atomic::AtomicU8,
+    pub enc_bitrate: AtomicU32,
+    pub enc_fec: AtomicBool,
+    pub enc_dred: AtomicU32,
+    /// How much of the time the gate has been open lately, in tenths of a
+    /// percent (for the details panel).
+    pub gate_open: AtomicU32,
 }
 
 impl AudioSettings {
@@ -605,6 +617,10 @@ fn encoder_loop(
     let mut focus = crate::dsp::VoiceFocus::default();
     let mut floor = crate::dsp::NoiseFloor::default();
     let mut resyncs = settings.reference.resyncs();
+    let mut tuner = crate::tune::Tuner::new(std::time::Instant::now());
+    let mut applied = (crate::tune::Tier::Clean, u16::MAX);
+    let mut tune_frames = 0u32;
+    let mut gate_ema = 0f32;
     raise_priority();
     let mut worst = 0u64;
     let mut worst_since = std::time::Instant::now();
@@ -614,6 +630,28 @@ fn encoder_loop(
             let started = std::time::Instant::now();
             let mut frame: Vec<f32> = pending.drain(..FRAME).collect();
             seq = seq.wrapping_add(1);
+            tune_frames += 1;
+            if tune_frames >= 25 {
+                tune_frames = 0;
+                let loss = settings.net_loss.load(Ordering::Relaxed).min(1000) as u16;
+                let rtt = settings.net_rtt_ms.load(Ordering::Relaxed) as f32;
+                let tier = tuner.update(std::time::Instant::now(), loss, rtt);
+                // Re-applied when the tier, or the loss it plans for, moves.
+                let plan = crate::tune::settings(tier, loss);
+                let key = (tier, plan.loss_percent as u16);
+                if key != applied {
+                    applied = key;
+                    encoder.apply(&plan);
+                    settings.tier.store(tier.index(), Ordering::Relaxed);
+                    settings
+                        .enc_bitrate
+                        .store(plan.bitrate as u32, Ordering::Relaxed);
+                    settings.enc_fec.store(plan.fec, Ordering::Relaxed);
+                    settings
+                        .enc_dred
+                        .store(plan.dred as u32 * 10, Ordering::Relaxed);
+                }
+            }
             rumble.process(&mut frame);
             // Always pulled, so the reference keeps pace with the mic even
             // while cancelling is off.
@@ -685,6 +723,10 @@ fn encoder_loop(
             let Some((out, audible)) = gate.push(frame, voice, level) else {
                 continue;
             };
+            gate_ema += ((audible as u8 as f32) - gate_ema) * 0.01;
+            settings
+                .gate_open
+                .store((gate_ema * 1000.0) as u32, Ordering::Relaxed);
             // The encoder sees every frame, silent ones as zeros, so it
             // stays warm and fades are encoded smoothly. Packets of 2 bytes
             // or less are DTX silence; no need to send.

@@ -74,6 +74,8 @@ pub struct JitterStats {
     pub played: u64,
     /// Lost frames rebuilt from the next packet's redundancy.
     pub fec: u64,
+    /// Lost frames rebuilt from Deep Redundancy in a later packet.
+    pub dred: u64,
     /// Lost frames guessed by concealment.
     pub concealed: u64,
     /// Frames dropped to cut delay.
@@ -283,18 +285,37 @@ impl JitterBuffer {
                 fade(&mut pcm, 0.0, 1.0);
                 return Some(pcm);
             }
-            // Lost packet: recover it from the next one's FEC if we have it.
-            let out = match self.packets.get(&n.wrapping_add(1)) {
-                Some((_, p)) => {
+            // Lost packet: rebuild it from the next packet's in-band FEC, or
+            // from a later packet's Deep Redundancy, before guessing.
+            let next = self.packets.get(&n.wrapping_add(1)).map(|(_, p)| p);
+            let mut out = match next {
+                Some(p) if Decoder::has_fec(p) => {
                     self.stats.fec += 1;
                     self.last_played = Some(n);
-                    self.decoder.decode(Some(p), true)
+                    Some(self.decoder.decode(Some(p), true))
                 }
-                None => {
-                    self.stats.concealed += 1;
-                    self.decoder.decode(None, false)
-                }
+                _ => None,
             };
+            if out.is_none() {
+                // The nearest later packet that carries DRED reaching back.
+                let found = self
+                    .packets
+                    .range(n.wrapping_add(1)..)
+                    .find_map(|(&k, (_, p))| {
+                        let back = k.wrapping_sub(n) as usize;
+                        (back <= RESYNC_GAP as usize).then(|| self.decoder.decode_dred(p, back))?
+                    });
+                if let Some(pcm) = found {
+                    self.stats.dred += 1;
+                    self.last_played = Some(n);
+                    out = Some(pcm);
+                }
+            }
+            // Nothing to rebuild it from: the decoder guesses.
+            let out = out.unwrap_or_else(|| {
+                self.stats.concealed += 1;
+                self.decoder.decode(None, false)
+            });
             self.next = Some(n.wrapping_add(1));
             return Some(out);
         }

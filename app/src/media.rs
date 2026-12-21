@@ -299,6 +299,8 @@ pub struct MediaShared {
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
     local_previewing: AtomicBool,
+    /// Position and length (ms) of the file playing on this PC.
+    preview_progress: Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
     /// The microphone and speakers picked in settings.
     devices: Mutex<zc_voice::DeviceChoice>,
     /// Where the audio choices are kept between runs.
@@ -327,6 +329,9 @@ pub struct MediaShared {
     send_link: Arc<SendLink>,
     /// The counters a second ago, to turn them into rates.
     diag_prev: Mutex<Option<(Instant, Counters)>>,
+    /// Graphs and byte totals for the stats panel, and its own rate base.
+    stat_hist: Mutex<crate::stats::History>,
+    stat_prev: Mutex<Option<(Instant, Counters)>>,
 }
 
 /// How the slowest viewer's link stands, for the diagnostics.
@@ -398,6 +403,7 @@ impl MediaShared {
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
             local_previewing: AtomicBool::new(false),
+            preview_progress: Mutex::new(None),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
             speed: Mutex::new(Default::default()),
@@ -414,6 +420,8 @@ impl MediaShared {
             share_stats: Mutex::new(None),
             send_link: Arc::default(),
             diag_prev: Mutex::new(None),
+            stat_hist: Mutex::default(),
+            stat_prev: Mutex::new(None),
         })
     }
 
@@ -585,6 +593,117 @@ impl MediaShared {
                     cur.overruns,
                 ),
             ));
+        }
+        out
+    }
+
+    /// The numbers for the stats panel; call about twice a second.
+    /// `names` are the group's members, `viewers` how many watch our share.
+    pub fn stats(&self, names: &[([u8; 32], String)], viewers: usize) -> crate::stats::Stats {
+        use crate::stats::*;
+        let now = Instant::now();
+        let cur = self.counters();
+        let (dt, prev) = {
+            let mut p = self.stat_prev.lock().unwrap();
+            let (at, prev) = p.get_or_insert((now, cur));
+            let out = (now.duration_since(*at).as_secs_f64(), *prev);
+            if out.0 >= 0.4 {
+                *p = Some((now, cur));
+            }
+            out
+        };
+        let rate = |a: u64, b: u64| {
+            if dt < 0.05 {
+                0.0
+            } else {
+                a.saturating_sub(b) as f64 / dt
+            }
+        };
+        let name_of = |k: &[u8; 32]| {
+            names
+                .iter()
+                .find(|(n, _)| n == k)
+                .map_or_else(|| "someone".to_string(), |(_, n)| n.clone())
+        };
+        let mut out = Stats::default();
+        {
+            let mut h = self.stat_hist.lock().unwrap();
+            for (key, name) in names {
+                let Some(info) = self.node.link(&PeerId(*key)) else {
+                    continue;
+                };
+                let rtt = info.rtt.as_secs_f32() * 1000.0;
+                let (rtt_history, path_changes) = h.note_peer(now, *key, rtt, info.direct);
+                out.peers.push(PeerStat {
+                    name: name.clone(),
+                    key: *key,
+                    direct: info.direct,
+                    relay: info.relay,
+                    rtt_ms: rtt,
+                    rtt_history,
+                    path_changes,
+                });
+            }
+            let conns: Vec<([u8; 32], u64, u64)> = self
+                .node
+                .traffic()
+                .into_iter()
+                .map(|(p, tx, rx)| (p.0, tx, rx))
+                .collect();
+            out.totals = h.note_traffic(now, &conns);
+        }
+        if let Some(m) = self.mixer.lock().unwrap().clone() {
+            for (k, j, delay) in m.lock().unwrap().track_stats() {
+                out.speakers.push(SpeakerStat {
+                    name: name_of(&k.peer),
+                    loss: self.link(&k.peer).and_then(|l| l.loss),
+                    delay_ms: delay,
+                    played: j.played,
+                    fec: j.fec,
+                    dred: j.dred,
+                    concealed: j.concealed,
+                });
+            }
+        }
+        if let Some(a) = &*self.audio.lock().unwrap() {
+            out.voice = MyVoice {
+                in_call: self.call_group.lock().unwrap().is_some(),
+                level: a.mic_level(),
+                gate_open_pct: a.gate_open.load(Ordering::Relaxed) as f32 / 10.0,
+                tier: zc_voice::tune::Tier::from_index(a.tier.load(Ordering::Relaxed)).name(),
+                bitrate: a.enc_bitrate.load(Ordering::Relaxed),
+                fec: a.enc_fec.load(Ordering::Relaxed),
+                dred_ms: a.enc_dred.load(Ordering::Relaxed),
+                worst_loss_pct: a.net_loss.load(Ordering::Relaxed) as f32 / 10.0,
+                worst_rtt_ms: a.net_rtt_ms.load(Ordering::Relaxed),
+            };
+        }
+        if let Some(s) = &*self.share_stats.lock().unwrap() {
+            let l = &self.send_link;
+            let nominal = l.nominal.load(Ordering::Relaxed) as f64;
+            let limit = l.limit.load(Ordering::Relaxed);
+            out.stream_out = Some(StreamOut {
+                height: s.height.load(Ordering::Relaxed),
+                fps: rate(cur.encoded, prev.encoded),
+                bitrate_mbit: nominal * l.rate.load(Ordering::Relaxed) as f64 / 1000.0 / 1e6,
+                encoder: s.encoder.lock().unwrap().clone(),
+                dropped_per_s: rate(cur.skipped, prev.skipped),
+                late_frames: l.late.load(Ordering::Relaxed),
+                limit_mbit: (limit > 0).then(|| nominal * limit as f64 / 1000.0 / 1e6),
+                draining: l.late.load(Ordering::Relaxed) > 0,
+                viewers,
+            });
+        }
+        if let Some((_, img)) = &*self.video.lock().unwrap() {
+            out.stream_in = Some(StreamIn {
+                width: img.width,
+                height: img.height,
+                fps: rate(cur.received, prev.received),
+                shown_fps: rate(cur.shown, prev.shown),
+                mbit: rate(cur.bytes, prev.bytes) * 8.0 / 1e6,
+                dropped_per_s: rate(cur.dropped, prev.dropped),
+                decode_ms: self.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            });
         }
         out
     }
@@ -821,6 +940,17 @@ impl MediaShared {
         self.stream_muted.load(Ordering::Relaxed)
     }
 
+    /// How far the file playing on this PC has got, and its length (ms; 0 if unknown).
+    pub fn local_preview_progress(&self) -> (u64, u64) {
+        self.preview_progress
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0, 0), |(p, l)| {
+                (p.load(Ordering::Relaxed), l.load(Ordering::Relaxed))
+            })
+    }
+
     pub fn local_previewing(&self) -> bool {
         self.local_previewing.load(Ordering::Relaxed)
     }
@@ -894,8 +1024,14 @@ impl MediaShared {
     /// The cue for a message from someone else. Out of a call there is no
     /// open speaker, so one is opened just for the cue.
     pub fn message_chime(&self) {
+        if let Some(cue) = cues()[2].clone() {
+            self.play_cue(cue);
+        }
+    }
+
+    /// Plays a cue unless deafened or one is still playing.
+    fn play_cue(&self, cue: Arc<Vec<f32>>) {
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let Some(cue) = cues()[2].clone() else { return };
         if self.deafened() {
             return;
         }
@@ -1402,7 +1538,30 @@ impl Media {
         let mut recent: std::collections::VecDeque<(u32, Vec<u8>)> =
             std::collections::VecDeque::with_capacity(MAX_REDUNDANCY);
         let devices = self.shared.devices();
+        let shared = self.shared.clone();
+        let mut ticks = 0u32;
         let audio = Audio::start(&devices, move |seq, pkt| {
+            // Twice a second: tell the encoder how the worst listener fares
+            // (loss they report while we talk, and round trip).
+            ticks += 1;
+            if ticks >= 25 {
+                ticks = 0;
+                let loss = their_loss.lock().unwrap();
+                let (mut worst_loss, mut worst_rtt) = (0u16, 0f32);
+                for p in targets.lock().unwrap().iter() {
+                    if let Some((v, _)) = loss.get(p).filter(|(_, at)| at.elapsed() < LOSS_STALE) {
+                        worst_loss = worst_loss.max(*v);
+                    }
+                    if let Some(info) = node.link(p) {
+                        worst_rtt = worst_rtt.max(info.rtt.as_secs_f32() * 1000.0);
+                    }
+                }
+                drop(loss);
+                if let Some(a) = &*shared.audio.lock().unwrap() {
+                    a.net_loss.store(worst_loss as u32, Ordering::Relaxed);
+                    a.net_rtt_ms.store(worst_rtt as u32, Ordering::Relaxed);
+                }
+            }
             // Only copies of the frames right before this one help; after a
             // pause they would be stale.
             recent.retain(|(s, _)| seq.wrapping_sub(*s) as usize <= MAX_REDUNDANCY);
@@ -1760,7 +1919,7 @@ impl Media {
 
     /// Plays an audio attachment on this PC only. The existing call/watch
     /// mixer is reused; otherwise a playback-only device is opened.
-    pub fn play_local_preview(&mut self, track: zc_radio::Fetched) -> AppResult<()> {
+    pub fn play_local_preview(&mut self, track: zc_radio::Fetched, start_ms: u64) -> AppResult<()> {
         self.stop_local_preview();
         let mixer = if let Some(mixer) = self.shared.mixer.lock().unwrap().clone() {
             mixer
@@ -1786,14 +1945,17 @@ impl Media {
         };
         let for_packets = mixer.clone();
         let internal = self.internal.clone();
-        self.local_preview = Some(zc_radio::Player::start(
+        let player = zc_radio::Player::start_at(
             track,
             self.radio_seq.clone(),
             move |seq, packet| for_packets.lock().unwrap().push(key, seq, &packet),
             move |error| {
                 let _ = internal.send(Internal::LocalPreviewEnded(error));
             },
-        ));
+            start_ms,
+        );
+        *self.shared.preview_progress.lock().unwrap() = Some(player.progress_handle());
+        self.local_preview = Some(player);
         Ok(())
     }
 

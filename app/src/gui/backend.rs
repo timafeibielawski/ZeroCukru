@@ -41,6 +41,12 @@ pub enum ToBackend {
     PreviewImageFile(String),
     PreviewVideoFile(String),
     PausePreview(bool),
+    /// Restart the sound of a file in the player at this many ms, paused or not.
+    SeekPreview {
+        id: String,
+        ms: u64,
+        paused: bool,
+    },
     /// Our profile picture, from the crop box (PNG bytes).
     Picture(Vec<u8>),
     /// The window is away (unfocused, minimized, in the tray) with nothing
@@ -345,6 +351,11 @@ async fn run_session(
                     ui.deliver(app.command("/preview stop").await);
                 }
                 Some(ToBackend::PausePreview(paused)) => app.pause_local_preview(paused),
+                Some(ToBackend::SeekPreview { id, ms, paused }) => {
+                    if let Err(e) = app.seek_preview(&id, ms, paused) {
+                        ui.send(ToUi::Error(e.to_string()));
+                    }
+                }
                 Some(ToBackend::ExportAccount { path, passphrase }) => {
                     app.flush_saves();
                     let dir = args.data.clone();

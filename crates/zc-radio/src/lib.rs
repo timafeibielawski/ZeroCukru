@@ -11,16 +11,17 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, TrackType};
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::Time;
 use zc_voice::resample::Resampler;
 use zc_voice::{Encoder, FRAME, Mode, SAMPLE_RATE};
 
@@ -222,6 +223,9 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    /// How far in the track has been sent, and its length (0: unknown), in ms.
+    pos_ms: Arc<AtomicU64>,
+    len_ms: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -231,9 +235,22 @@ impl Player {
     pub fn start(
         track: Fetched,
         seq: Arc<AtomicU32>,
-        mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
+        on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
         on_end: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Player {
+        Self::start_at(track, seq, on_packet, on_end, 0)
+    }
+
+    /// Like `start`, from `start_ms` into the track.
+    pub fn start_at(
+        track: Fetched,
+        seq: Arc<AtomicU32>,
+        mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
+        on_end: impl FnOnce(Option<String>) + Send + 'static,
+        start_ms: u64,
+    ) -> Player {
+        let pos_ms = Arc::new(AtomicU64::new(start_ms));
+        let len_ms = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -241,10 +258,19 @@ impl Player {
             let stop = stop.clone();
             let done = done.clone();
             let paused = paused.clone();
+            let progress = (pos_ms.clone(), len_ms.clone());
             std::thread::Builder::new()
                 .name("zc-radio".into())
                 .spawn(move || {
-                    let r = stream(track, &stop, &paused, &seq, &mut on_packet);
+                    let r = stream(
+                        track,
+                        &stop,
+                        &paused,
+                        &seq,
+                        &mut on_packet,
+                        start_ms,
+                        &progress,
+                    );
                     done.store(true, Ordering::Relaxed);
                     if !stop.load(Ordering::Relaxed) {
                         on_end(r.err().map(|e| e.to_string()));
@@ -256,8 +282,23 @@ impl Player {
             stop,
             done,
             paused,
+            pos_ms,
+            len_ms,
             thread,
         }
+    }
+
+    /// Shared (position, length) counters, for a window to read.
+    pub fn progress_handle(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (self.pos_ms.clone(), self.len_ms.clone())
+    }
+
+    /// (position, length) in ms; the length is 0 when the file doesn't say.
+    pub fn progress(&self) -> (u64, u64) {
+        (
+            self.pos_ms.load(Ordering::Relaxed),
+            self.len_ms.load(Ordering::Relaxed),
+        )
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -278,6 +319,17 @@ impl Drop for Player {
     }
 }
 
+/// A track timestamp in milliseconds.
+fn tb_ms(
+    format: &dyn symphonia::core::formats::FormatReader,
+    track_id: u32,
+    ts: symphonia::core::units::Timestamp,
+) -> Option<u64> {
+    let track = format.tracks().iter().find(|t| t.id == track_id)?;
+    let t = track.time_base?.calc_time(ts)?;
+    Some(t.as_millis().max(0) as u64)
+}
+
 fn dec_err(e: impl std::fmt::Display) -> Error {
     Error::Decode(e.to_string())
 }
@@ -288,6 +340,8 @@ fn stream(
     paused: &AtomicBool,
     seq: &AtomicU32,
     on_packet: &mut impl FnMut(u32, Vec<u8>),
+    start_ms: u64,
+    progress: &(Arc<AtomicU64>, Arc<AtomicU64>),
 ) -> Result<()> {
     let mss = MediaSourceStream::new(Box::new(Cursor::new(track.data)), Default::default());
     let mut hint = Hint::new();
@@ -306,6 +360,13 @@ fn stream(
         .default_track(TrackType::Audio)
         .ok_or_else(|| dec_err("no audio track"))?;
     let track_id = audio.id;
+    if let (Some(tb), Some(d)) = (audio.time_base, audio.duration)
+        && let Some(t) = tb.calc_duration(d)
+    {
+        progress
+            .1
+            .store(t.as_millis().max(0) as u64, Ordering::Relaxed);
+    }
     let params = audio
         .codec_params
         .as_ref()
@@ -315,6 +376,19 @@ fn stream(
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(dec_err)?;
     let mut encoder = Encoder::new(Mode::Music, 2, MUSIC_BITRATE).map_err(dec_err)?;
+    // Where the sound really starts: the seek lands at or before the target.
+    let mut from_ms = 0u64;
+    if start_ms > 0 {
+        let to = SeekTo::Time {
+            time: Time::from_millis_u64(start_ms),
+            track_id: Some(track_id),
+        };
+        if let Ok(done) = format.seek(SeekMode::Accurate, to) {
+            decoder.reset();
+            from_ms = tb_ms(format.as_ref(), track_id, done.actual_ts).unwrap_or(start_ms);
+        }
+    }
+    progress.0.store(from_ms, Ordering::Relaxed);
 
     let mut resampler: Option<(u32, Resampler)> = None;
     let mut samples: Vec<f32> = Vec::new();
@@ -380,6 +454,7 @@ fn stream(
             }
             on_packet(seq.fetch_add(1, Ordering::Relaxed), pkt);
             sent += 1;
+            progress.0.store(from_ms + sent * 20, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -423,6 +498,34 @@ mod tests {
         );
         assert_eq!(extension_of("https://youtube.com/watch?v=abc"), None);
         assert_eq!(title_from_url("https://x.org/a/My%20Song.mp3"), "My Song");
+    }
+
+    #[test]
+    fn a_seek_starts_playing_from_that_offset() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (end_tx, end_rx) = std::sync::mpsc::channel();
+        let player = Player::start_at(
+            Fetched {
+                title: "tone".into(),
+                data: wav(44_100, 2.0),
+                ext: Some("wav".into()),
+            },
+            Arc::new(AtomicU32::new(0)),
+            move |seq, _| {
+                let _ = tx.send(seq);
+            },
+            move |err| {
+                let _ = end_tx.send(err);
+            },
+            1500,
+        );
+        assert_eq!(end_rx.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        // Half a second left is about 25 packets, not the 100 of the whole.
+        let n = rx.try_iter().count();
+        assert!((20..=26).contains(&n), "{n}");
+        let (pos, len) = player.progress();
+        assert!((1900..=2100).contains(&pos), "{pos}");
+        assert!((1900..=2100).contains(&len), "{len}");
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Voice pipeline (DESIGN §8): microphone → noise suppression → Opus →
 //! network, and network → jitter buffer → Opus → mixer → speakers.
 //!
-//! Echo cancellation is not in yet, so people should use headphones.
-//! The Opus build is libopus 1.3 transpiled to Rust (no C toolchain needed);
-//! it has in-band FEC and DTX but not the 1.5 DRED/NoLACE extras.
+//! Opus is libopus 1.6 built from C source, with in-band FEC, DTX, Deep
+//! Redundancy (DRED) and neural loss concealment; `tune` picks how much of
+//! that to spend on each call.
 
 pub mod aec;
 mod device;
@@ -17,6 +17,7 @@ pub mod opus;
 pub mod resample;
 #[doc(hidden)]
 pub mod sim;
+pub mod tune;
 pub mod wav;
 
 pub use device::{
