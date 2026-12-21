@@ -136,8 +136,12 @@
     </ComponentGroup>
 
     <Component Id="StartMenuShortcut" Directory="MenuFolder">
-      <Shortcut Id="AppShortcut" Name="$(var.AppName)" Target="[#ZeroCukruExe]" Icon="AppIcon.ico"
-                WorkingDirectory="INSTALLFOLDER" Description="Peer-to-peer encrypted chat" />
+      <Shortcut Id="AppShortcut" Name="$(var.AppName)" Target="[#ZeroCukruExe]"
+                WorkingDirectory="INSTALLFOLDER" Description="Peer-to-peer encrypted chat">
+        <!-- No Icon: the shortcut shows the exe's own icon, so an in-place
+             update of the exe updates it too (an Icon here is a copy kept
+             in the installer cache, which updates never touch). -->
+      </Shortcut>
       <!-- Also in Settings > Apps; this is the one people look for. -->
       <Shortcut Id="UninstallShortcut" Name="Uninstall $(var.AppName)"
                 Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]"
@@ -148,7 +152,7 @@
     </Component>
 
     <Component Id="DesktopShortcut" Directory="DesktopFolder">
-      <Shortcut Id="DesktopAppShortcut" Name="$(var.AppName)" Target="[#ZeroCukruExe]" Icon="AppIcon.ico"
+      <Shortcut Id="DesktopAppShortcut" Name="$(var.AppName)" Target="[#ZeroCukruExe]"
                 WorkingDirectory="INSTALLFOLDER" Description="Peer-to-peer encrypted chat" />
       <RegistryValue Root="HKCU" Key="Software\$(var.AppName)" Name="DesktopShortcut"
                      Type="integer" Value="1" KeyPath="yes" />

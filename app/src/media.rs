@@ -37,9 +37,17 @@ const KIND_SCREEN_AUDIO: u8 = 6;
 const MAX_REDUNDANCY: usize = 2;
 /// How often listeners report.
 const REPORT_EVERY: Duration = Duration::from_secs(1);
-/// A gap in sequence numbers longer than this is a pause in speech (the
-/// voice gate), not loss.
-const SPEECH_GAP: u32 = 10;
+/// A run of missing sequence numbers longer than this is a pause in speech
+/// (the voice gate closing between words), not loss. The sender counts
+/// every 20 ms frame, sent or not, so a pause shows as a gap; only short
+/// holes (a few frames) are plausibly dropped packets.
+const LOSS_RUN_MAX: u32 = 3;
+/// No voice packet for this long ends a burst of speech: the loss window is
+/// dropped rather than reported.
+const SPEECH_SILENCE: Duration = Duration::from_millis(300);
+/// A loss figure older than this is stale (nobody has been talking) and is
+/// no longer shown or acted on.
+const LOSS_STALE: Duration = Duration::from_secs(3);
 /// kind (1) + group tag (4) + sequence number (4).
 const AUDIO_HEADER: usize = 9;
 /// group tag (4) + sequence number (4) + keyframe flag (1).
@@ -167,16 +175,26 @@ struct Reception {
     expected: u32,
     lost: u32,
     since: Option<Instant>,
+    last_at: Option<Instant>,
 }
 
 impl Reception {
     /// Notes packet `seq` (its own, not a copy); returns loss per thousand
     /// when a report is due.
     fn note(&mut self, seq: u32) -> Option<u16> {
+        let now = Instant::now();
+        // After a silence the old window means nothing: start afresh.
+        if self.last_at.is_some_and(|t| now - t > SPEECH_SILENCE) {
+            self.expected = 0;
+            self.lost = 0;
+            self.since = None;
+            self.last_seq = None;
+        }
+        self.last_at = Some(now);
         match self.last_seq {
             Some(last) if seq > last => {
                 let gap = seq - last;
-                if gap <= SPEECH_GAP {
+                if gap - 1 <= LOSS_RUN_MAX {
                     self.expected += gap;
                     self.lost += gap - 1;
                 } else {
@@ -300,7 +318,7 @@ pub struct MediaShared {
     /// Our own outgoing stream, while sharing.
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
     /// How much of each speaker's voice we lose, per thousand.
-    loss: Mutex<HashMap<[u8; 32], u16>>,
+    loss: Mutex<HashMap<[u8; 32], (u16, Instant)>>,
     /// What happens to the stream we watch.
     pub stats: VideoStats,
     /// What happens to the stream we share.
@@ -572,7 +590,10 @@ impl MediaShared {
     }
 
     fn set_loss(&self, peer: PeerId, permille: u16) {
-        self.loss.lock().unwrap().insert(peer.0, permille);
+        self.loss
+            .lock()
+            .unwrap()
+            .insert(peer.0, (permille, Instant::now()));
     }
 
     /// How a member is reached and how their voice arrives.
@@ -582,7 +603,13 @@ impl MediaShared {
         Some(Link {
             rtt_ms: info.rtt.as_secs_f32() * 1000.0,
             direct: info.direct,
-            loss: self.loss.lock().unwrap().get(key).map(|v| *v as f32 / 10.0),
+            loss: self
+                .loss
+                .lock()
+                .unwrap()
+                .get(key)
+                .filter(|(_, at)| at.elapsed() < LOSS_STALE)
+                .map(|(v, _)| *v as f32 / 10.0),
         })
     }
 
@@ -859,23 +886,39 @@ impl MediaShared {
 
     /// The short cue for someone joining (or leaving) the call.
     pub fn chime(&self, join: bool) {
-        static CUES: std::sync::OnceLock<[Option<Arc<Vec<f32>>>; 2]> = std::sync::OnceLock::new();
-        let cues = CUES.get_or_init(|| {
-            let load = |name: &str, bytes: &[u8]| match zc_voice::wav::decode_stereo_48k(bytes) {
-                Ok(samples) => Some(Arc::new(samples)),
-                Err(e) => {
-                    eprintln!("call sound {name} can't be played: {e}");
-                    None
-                }
-            };
-            [
-                load("join.wav", include_bytes!("../assets/sounds/join.wav")),
-                load("leave.wav", include_bytes!("../assets/sounds/leave.wav")),
-            ]
-        });
-        if let Some(cue) = &cues[usize::from(!join)] {
+        if let Some(cue) = &cues()[usize::from(!join)] {
             self.with_mixer(|m| m.chime(cue.clone()));
         }
+    }
+
+    /// The cue for a message from someone else. Out of a call there is no
+    /// open speaker, so one is opened just for the cue.
+    pub fn message_chime(&self) {
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(cue) = cues()[2].clone() else { return };
+        if self.deafened() {
+            return;
+        }
+        if self.mixer.lock().unwrap().is_some() {
+            self.with_mixer(|m| m.chime(cue));
+            return;
+        }
+        if BUSY.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let devices = self.devices();
+        let _ = std::thread::Builder::new()
+            .name("zc-message-sound".into())
+            .spawn(move || {
+                if let Ok(audio) = Audio::playback(&devices) {
+                    audio.mixer.lock().unwrap().chime(cue.clone());
+                    // Long enough to play out, plus the device's own buffer.
+                    std::thread::sleep(Duration::from_millis(
+                        (cue.len() / 2 * 1000 / 48_000) as u64 + 400,
+                    ));
+                }
+                BUSY.store(false, Ordering::SeqCst);
+            });
     }
 
     fn with_mixer(&self, f: impl FnOnce(&mut Mixer)) {
@@ -1088,7 +1131,7 @@ struct RadioPlayer {
 pub struct Inbound {
     node: Node,
     shared: Arc<MediaShared>,
-    their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
+    their_loss: Arc<Mutex<HashMap<PeerId, (u16, Instant)>>>,
     routes: Mutex<Routes>,
 }
 
@@ -1174,7 +1217,10 @@ impl Inbound {
             KIND_REPORT => {
                 if call.is_some() && payload.len() >= 2 {
                     let permille = u16::from_le_bytes([payload[0], payload[1]]);
-                    self.their_loss.lock().unwrap().insert(from, permille);
+                    self.their_loss
+                        .lock()
+                        .unwrap()
+                        .insert(from, (permille, Instant::now()));
                 }
             }
             KIND_VOICE | KIND_RADIO => {
@@ -1256,7 +1302,7 @@ pub struct Media {
     shares: u64,
     pub transfers: Arc<crate::transfer::Transfers>,
     /// What each listener says they lose of our voice, per thousand.
-    their_loss: Arc<Mutex<HashMap<PeerId, u16>>>,
+    their_loss: Arc<Mutex<HashMap<PeerId, (u16, Instant)>>>,
 }
 
 impl Media {
@@ -1273,7 +1319,7 @@ impl Media {
             internal.clone(),
             shared.clone(),
         );
-        let their_loss: Arc<Mutex<HashMap<PeerId, u16>>> = Arc::default();
+        let their_loss: Arc<Mutex<HashMap<PeerId, (u16, Instant)>>> = Arc::default();
         let inbound = Arc::new(Inbound {
             node: node.clone(),
             shared: shared.clone(),
@@ -1363,7 +1409,12 @@ impl Media {
             let mut built: [Option<Bytes>; MAX_REDUNDANCY + 1] = Default::default();
             let loss = their_loss.lock().unwrap().clone();
             for p in targets.lock().unwrap().iter() {
-                let want = redundancy_for(loss.get(p).copied().unwrap_or(0)).min(recent.len());
+                let want = redundancy_for(
+                    loss.get(p)
+                        .filter(|(_, at)| at.elapsed() < LOSS_STALE)
+                        .map_or(0, |(v, _)| *v),
+                )
+                .min(recent.len());
                 let b = built[want].get_or_insert_with(|| {
                     if want == 0 {
                         audio_packet(KIND_VOICE, g, seq, &pkt)
@@ -1974,6 +2025,28 @@ fn decode_loop(
     }
 }
 
+/// The sound cues, decoded once: join, leave, message.
+fn cues() -> &'static [Option<Arc<Vec<f32>>>; 3] {
+    static CUES: std::sync::OnceLock<[Option<Arc<Vec<f32>>>; 3]> = std::sync::OnceLock::new();
+    CUES.get_or_init(|| {
+        let load = |name: &str, bytes: &[u8]| match zc_voice::wav::decode_stereo_48k(bytes) {
+            Ok(samples) => Some(Arc::new(samples)),
+            Err(e) => {
+                eprintln!("sound {name} can't be played: {e}");
+                None
+            }
+        };
+        [
+            load("join.wav", include_bytes!("../assets/sounds/join.wav")),
+            load("leave.wav", include_bytes!("../assets/sounds/leave.wav")),
+            load(
+                "message.wav",
+                include_bytes!("../assets/sounds/message.wav"),
+            ),
+        ]
+    })
+}
+
 #[cfg(test)]
 mod voice_packet_tests {
     use super::*;
@@ -2050,22 +2123,59 @@ mod voice_packet_tests {
         assert!(split_red(1, &[1, 9, 0]).is_none(), "cut short");
     }
 
-    #[test]
-    fn loss_is_counted_but_pauses_are_not() {
+    /// Feeds sequence numbers and returns the loss reported at the end.
+    fn loss_of(seqs: impl Iterator<Item = u32>) -> Option<u16> {
         let mut r = Reception::default();
         let mut report = None;
-        // 100 frames with every tenth lost, a long pause, then 20 more.
-        for s in (0..100u32).filter(|s| s % 10 != 5) {
+        let mut last = 0;
+        for s in seqs {
             report = report.or(r.note(s));
-        }
-        for s in 500..520u32 {
-            report = report.or(r.note(s));
+            last = s;
         }
         r.since = Some(Instant::now() - REPORT_EVERY);
-        let permille = r.note(520).or(report).unwrap();
+        r.note(last + 1).or(report)
+    }
+
+    #[test]
+    fn loss_is_counted_but_pauses_are_not() {
+        // 100 frames with every tenth lost, a long pause, then 20 more.
+        let permille = loss_of((0..100u32).filter(|s| s % 10 != 5).chain(500..520)).unwrap();
         assert!((80..=100).contains(&permille), "{permille}");
         assert_eq!(redundancy_for(0), 0);
         assert_eq!(redundancy_for(20), 1);
         assert_eq!(redundancy_for(100), 2);
+    }
+
+    #[test]
+    fn short_gate_pauses_between_words_are_not_loss() {
+        // Words of 12 frames with 4 to 8 silent frames between them.
+        let mut seqs = vec![];
+        let mut s = 0u32;
+        for pause in [4u32, 8, 5, 6, 7, 4, 8, 5] {
+            seqs.extend(s..s + 12);
+            s += 12 + pause;
+        }
+        seqs.extend(s..s + 12);
+        assert_eq!(loss_of(seqs.into_iter()), Some(0));
+    }
+
+    #[test]
+    fn single_dropped_frames_still_count() {
+        let permille = loss_of((0..100u32).filter(|s| s % 5 == 1)).unwrap();
+        // Every fifth frame kept means four missing between each: pauses.
+        assert_eq!(permille, 0);
+        let permille = loss_of((0..100u32).filter(|s| s % 5 != 1)).unwrap();
+        assert!((190..=210).contains(&permille), "{permille}");
+    }
+
+    #[test]
+    fn silence_ends_the_window() {
+        let mut r = Reception::default();
+        for s in (0..30u32).filter(|s| s % 3 != 1) {
+            r.note(s);
+        }
+        r.last_at = Some(Instant::now() - SPEECH_SILENCE * 2);
+        r.note(100);
+        assert_eq!((r.expected, r.lost), (1, 0));
     }
 }

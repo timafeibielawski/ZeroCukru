@@ -46,6 +46,8 @@ pub const GOLD: Color32 = Color32::from_rgb(210, 172, 96);
 pub const SELECTED: Color32 = Color32::from_rgb(112, 18, 44);
 pub const ERROR: Color32 = Color32::from_rgb(255, 110, 124);
 pub const DANGER: Color32 = Color32::from_rgb(150, 16, 42);
+/// "Listening": online, but away and not in a call.
+pub const LISTENING: Color32 = Color32::from_rgb(236, 196, 70);
 pub const TALKING: Color32 = Color32::from_rgb(98, 214, 140);
 pub const QUIET: Color32 = Color32::from_rgb(72, 64, 72);
 pub const MINE_FILL: Color32 = Color32::from_rgb(76, 18, 40);
@@ -1070,6 +1072,30 @@ pub fn paint_avatar(
     );
 }
 
+/// Small text with a soft glow of its own colour behind it.
+pub fn glowing(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_string(),
+        egui::TextStyle::Small.resolve(ui.style()),
+        color,
+    );
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(4.0, 2.0), Sense::hover());
+    let at = rect.min + vec2(2.0, 1.0);
+    let p = ui.painter();
+    for (r, alpha) in [(2.2, 26u8), (1.2, 44)] {
+        for i in 0..8 {
+            let a = i as f32 / 8.0 * std::f32::consts::TAU;
+            p.galley_with_override_text_color(
+                at + vec2(a.cos(), a.sin()) * r,
+                galley.clone(),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+            );
+        }
+    }
+    p.galley(at, galley, color);
+    resp
+}
+
 /// The red ring around a member who is streaming.
 pub fn live_ring(p: &egui::Painter, face: Rect) {
     let r = face.width() / 2.0 + 3.5;
@@ -1595,9 +1621,13 @@ pub fn time_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64) {
     } else {
         clock(pos_ms)
     };
-    ui.label(RichText::new(text).small().color(MUTED));
-    let (track, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(40.0), 8.0), Sense::hover());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text, egui::TextStyle::Small.resolve(ui.style()), MUTED);
+    // The time sits whole at the right end; the track takes the rest.
+    let track_w =
+        (ui.available_width() - galley.size().x - ui.spacing().item_spacing.x - 6.0).max(40.0);
+    let (track, _) = ui.allocate_exact_size(vec2(track_w, 8.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(track, 4.0, QUIET);
     if len_ms > 0 {
@@ -1606,6 +1636,8 @@ pub fn time_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64) {
         filled.set_width(track.width() * done);
         p.rect_filled(filled, 4.0, ACCENT_HOT);
     }
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, MUTED);
 }
 
 /// A TV with nothing tuned in: full-screen static, a bright band rolling

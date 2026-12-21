@@ -43,6 +43,9 @@ pub enum ToBackend {
     PausePreview(bool),
     /// Our profile picture, from the crop box (PNG bytes).
     Picture(Vec<u8>),
+    /// The window is away (unfocused, minimized, in the tray) with nothing
+    /// playing in it.
+    Away(bool),
     StopVideoPreview,
     ExportAccount {
         path: String,
@@ -336,6 +339,7 @@ async fn run_session(
                     Ok((title, data)) => ui.send(ToUi::VideoPreview { title, data }),
                     Err(e) => ui.send(ToUi::Error(e.to_string())),
                 },
+                Some(ToBackend::Away(away)) => app.set_away(away),
                 Some(ToBackend::Picture(bytes)) => ui.deliver(app.set_picture_bytes(&bytes)),
                 Some(ToBackend::StopVideoPreview) => {
                     ui.deliver(app.command("/preview stop").await);
@@ -397,6 +401,7 @@ async fn run_session(
                 continue;
             }
         }
+        app.update_presence();
         for notice in app.take_notices() {
             ui.send(ToUi::Chat(notice));
         }

@@ -180,6 +180,24 @@ fn peer_of(key: PublicKey) -> PeerId {
     PeerId(*key.as_bytes())
 }
 
+/// How often an idle connection sends a keep-alive packet. iroh's default
+/// is 5 s; 30 s is about the longest that still keeps most routers from
+/// dropping the UDP mapping (some forget idle ones after ~30 s). If a direct
+/// path does drop, iroh falls back to the relay and punches a new one.
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
+/// A silent connection is closed after this long. It must be well above
+/// [`KEEP_ALIVE`] so a few lost keep-alives don't end a healthy link.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Congestion control stays iroh's own (Cubic); only the idle timers change.
+fn transport() -> iroh::endpoint::QuicTransportConfig {
+    let mut b = iroh::endpoint::QuicTransportConfig::builder().keep_alive_interval(KEEP_ALIVE);
+    if let Ok(idle) = IDLE_TIMEOUT.try_into() {
+        b = b.max_idle_timeout(Some(idle));
+    }
+    b.build()
+}
+
 fn key_of(peer: PeerId) -> Result<PublicKey> {
     PublicKey::from_bytes(&peer.0).map_err(|_| Error::BadAddress)
 }
@@ -199,7 +217,9 @@ impl Node {
             } else {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             };
-            let b = b.secret_key(SecretKey::from_bytes(secret));
+            let b = b
+                .secret_key(SecretKey::from_bytes(secret))
+                .transport_config(transport());
             if let Some(only) = config.bind_only {
                 return b
                     .clear_ip_transports()

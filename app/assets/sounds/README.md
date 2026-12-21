@@ -13,3 +13,5 @@ To use your own sounds, replace the two files with yours and rebuild.
 - A file that can't be read is skipped: that sound just stays silent.
 
 `make_placeholders.py` regenerates the simple placeholder chimes.
+
+`message.wav` plays when someone else sends a message or file (once per burst, 3 s apart). It was supplied by the user: `make_placeholders.py` never writes or touches it.

@@ -793,3 +793,40 @@ fn call_sounds_decode() {
         assert!(peak > 0.01 && peak < 0.5, "{name}: peak {peak}");
     }
 }
+
+#[tokio::test]
+async fn offline_applies_at_once_and_listening_round_trips() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create presence").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"presence\"").await;
+    let bob_name = bob.app.lock().await.snapshot().me;
+    let state_of = |s: &crate::app::Snapshot| {
+        s.members
+            .iter()
+            .find(|m| m.name == bob_name)
+            .map(|m| (m.online, m.listening))
+    };
+    alice
+        .until("bob online", |s| state_of(s) == Some((true, false)))
+        .await;
+
+    // Bob goes away with nothing running: Alice sees him listening, then
+    // online again when he comes back.
+    bob.app.lock().await.set_away(true);
+    alice
+        .until("bob listening", |s| state_of(s) == Some((true, true)))
+        .await;
+    bob.app.lock().await.set_away(false);
+    alice
+        .until("bob online again", |s| state_of(s) == Some((true, false)))
+        .await;
+
+    // His goodbye shows him offline while the connection is still up.
+    bob.app.lock().await.say_offline();
+    alice
+        .until("bob offline", |s| state_of(s) == Some((false, false)))
+        .await;
+}

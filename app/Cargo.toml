@@ -23,7 +23,7 @@ zc-radio = { version = "1.0.11", path = "../crates/zc-radio" }
 zc-video = { version = "1.0.11", path = "../crates/zc-video" }
 zc-voice = { version = "1.0.11", path = "../crates/zc-voice" }
 zeroize = "1.9.2"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "tiff"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff"] }
 tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -922,6 +922,25 @@ impl Gui {
         if tick(ui, &mut notify, "Notify me about new messages", 62).clicked() {
             self.set_notify(notify);
         }
+        let mut sound = self.message_sound;
+        if tick(ui, &mut sound, "Play a sound for new messages", 63).clicked() {
+            self.message_sound = sound;
+            self.save_window_prefs();
+        }
+        if self.notify
+            && self.tray.is_some()
+            && ui
+                .small_button("Test notification")
+                .on_hover_text("Shows one sample note, to check Windows lets it through")
+                .clicked()
+            && let Some(t) = &self.tray
+        {
+            t.notify_for(
+                "ZeroCukru \u{2014} #general / Test",
+                "Can: this is what a new message looks like.",
+                None,
+            );
+        }
         note(
             ui,
             "a note by the tray can when someone writes while you're away or in another chat",

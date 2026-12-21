@@ -2,11 +2,13 @@
 //! admin tab) and a watched screen in the middle, members on the right, a
 //! toolbar on top and a status bar at the bottom, all pinned on a board.
 
+mod anim;
 mod backend;
 mod board;
 mod crop;
 mod settings;
 pub mod theme;
+mod when;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,13 +135,38 @@ no snooping \u{2605} talk \u{00B7} stream \u{00B7} share files \u{2605} straight
 your friends' \u{2605} best enjoyed ice cold \u{2605}";
 
 /// A decoded picture (width, height, RGBA) or why it failed.
-type PreviewResult = Result<(usize, usize, Vec<u8>), String>;
+type PreviewResult = Result<Decoded, String>;
+
+/// A picture off the UI thread: one still, or the frames of a GIF.
+enum Decoded {
+    Still(usize, usize, Vec<u8>),
+    Anim(Vec<anim::Frame>),
+}
 
 /// A picture from the chat, as the chat shows it.
 enum Thumb {
     Loading,
     Failed,
     Ready(TextureHandle),
+    /// A GIF: each frame's texture and how long it shows, in ms.
+    Animated(Vec<(TextureHandle, u32)>),
+}
+
+impl Thumb {
+    /// What to draw `time` seconds in: the texture, its size, and how long
+    /// until it changes (infinite for a still).
+    fn frame(&self, time: f64) -> Option<(egui::TextureId, [usize; 2], f64)> {
+        match self {
+            Thumb::Ready(t) => Some((t.id(), t.resolution(), f64::INFINITY)),
+            Thumb::Animated(frames) => {
+                let delays: Vec<u32> = frames.iter().map(|f| f.1).collect();
+                let (i, next) = anim::frame_at(&delays, time);
+                let t = &frames[i].0;
+                Some((t.id(), t.resolution(), next))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Thumbnails kept at once; older ones are let go and reload if needed.
@@ -150,6 +177,24 @@ const THUMB_SIDE: u32 = 1280;
 /// A picture in a message fits in this box.
 const THUMB_BOX: Vec2 = Vec2::new(320.0, 240.0);
 /// Notifications for one group are at least this far apart.
+/// Messages closer together than this make one sound.
+const SOUND_GAP: Duration = Duration::from_secs(3);
+
+/// Coalesces incoming messages: a sound only when `SOUND_GAP` has passed
+/// since the previous message, so a burst that keeps coming stays quiet.
+#[derive(Default)]
+struct Burst {
+    last: Option<std::time::Instant>,
+}
+
+impl Burst {
+    fn hit(&mut self, now: std::time::Instant) -> bool {
+        let play = self.last.is_none_or(|l| now.duration_since(l) >= SOUND_GAP);
+        self.last = Some(now);
+        play
+    }
+}
+
 const NOTIFY_EVERY: Duration = Duration::from_secs(4);
 
 pub struct Gui {
@@ -202,6 +247,12 @@ pub struct Gui {
     player_rect: Rect,
     /// Where the chat column was drawn (tests check it fits the window).
     chat_rect: Rect,
+    /// Ctrl+V was down at the last frame (to see a new press).
+    paste_down: bool,
+    /// What the backend was last told about the window being away.
+    away_sent: Option<bool>,
+    /// A small note that fades out: its text and when it appeared.
+    toast: Option<(String, f64)>,
     /// The picture being cropped for the profile.
     crop: Option<crop::Crop>,
     /// The middle of the gap between the channels column and the art.
@@ -239,6 +290,9 @@ pub struct Gui {
     editing: Option<(String, String, bool)>,
     /// Tell me about new messages while I'm elsewhere.
     notify: bool,
+    /// A sound for each burst of incoming messages.
+    message_sound: bool,
+    sound_burst: Burst,
     /// When each group last made a notification, and how many came since.
     notified: std::collections::HashMap<String, (std::time::Instant, u32)>,
     /// A picture standing in for a watched stream, for screenshots.
@@ -352,10 +406,12 @@ impl Gui {
         let saved_hint = zerocukru::store::saved_hint(&args.data);
         let finding = (!profile_exists).then(|| find_accounts(&ctx));
         let data_dir = args.data.clone();
+        fix_shortcut_icons_once(&data_dir);
         // On unless turned off, like most voice apps.
         let prefs = std::fs::read_to_string(data_dir.join(WINDOW_PREFS)).unwrap_or_default();
         let close_to_tray = !prefs.contains("tray=off");
         let notify = !prefs.contains("notify=off");
+        let message_sound = !prefs.contains("msound=off");
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         // Updates are not optional: they keep everyone on the newest
         // features (1.1.0 and later still talk). Tests never reach out to GitHub.
@@ -403,6 +459,9 @@ impl Gui {
             remote_offset: Vec2::ZERO,
             player_rect: Rect::NOTHING,
             chat_rect: Rect::NOTHING,
+            paste_down: false,
+            away_sent: None,
+            toast: None,
             crop: None,
             column_gap_x: 0.0,
             peer_muted: Default::default(),
@@ -424,6 +483,8 @@ impl Gui {
             faces: Default::default(),
             editing: None,
             notify,
+            message_sound,
+            sound_burst: Burst::default(),
             notified: Default::default(),
             #[cfg(test)]
             test_video: None,
@@ -463,10 +524,11 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
-                on_off(self.notify)
+                on_off(self.notify),
+                on_off(self.message_sound)
             ),
         );
     }
@@ -568,6 +630,13 @@ impl Gui {
     /// out of focus or the message is in a chat that isn't open. Bursts
     /// of messages in one group make one note.
     fn notify_chat(&mut self, ctx: &egui::Context, n: zerocukru::app::ChatNotice) {
+        // The sound plays focused or not, once for a burst.
+        if self.message_sound
+            && self.sound_burst.hit(std::time::Instant::now())
+            && let Some(m) = &self.media
+        {
+            m.message_chime();
+        }
         let focused = ctx.input(|i| i.focused);
         if !self.notify || (focused && n.in_view) {
             return;
@@ -582,12 +651,26 @@ impl Gui {
         }
         let more = std::mem::take(&mut entry.1);
         entry.0 = std::time::Instant::now();
-        let mut text = format!("{}: {}", n.author, shorten(&n.preview, 120));
+        let what = if !n.is_file {
+            shorten(&n.preview, 120)
+        } else if is_previewable_image(&n.preview) {
+            "sent a picture".to_string()
+        } else {
+            "sent a file".to_string()
+        };
+        let mut text = if n.is_file {
+            format!("{} {what}", n.author)
+        } else {
+            format!("{}: {what}", n.author)
+        };
         if more > 0 {
             text.push_str(&format!(" (+{more} more)"));
         }
+        let title = format!("ZeroCukru \u{2014} #{} / {}", n.channel, n.group);
+        // Where a click on it goes: the group, then the channel.
+        let target = format!("{} {}", n.group_no, n.channel_no);
         if let Some(t) = &self.tray {
-            t.notify(&n.group, &text);
+            t.notify_for(&title, &text, Some(&target));
         }
     }
 
@@ -597,6 +680,10 @@ impl Gui {
         use zc_platform::tray;
         if self.app_window.is_none() {
             self.app_window = tray::own_window("ZeroCukru");
+            if let Some(w) = self.app_window {
+                // The taskbar gets the exe's own icon at its own sizes.
+                tray::set_window_icons(w);
+            }
         }
         let Some(window) = self.app_window else {
             return;
@@ -610,6 +697,14 @@ impl Gui {
                     self.close_to_tray = false;
                 }
             }
+        }
+        // A click on a note opens the chat it was about.
+        if let Some(Some(target)) = self.tray.as_ref().and_then(|t| t.take_click())
+            && let Some((g, c)) = target.split_once(' ')
+        {
+            self.command(format!("/use {g}"));
+            self.command(format!("/channel {c}"));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
@@ -812,7 +907,15 @@ impl Gui {
                         Screen::Main => self.note(e, true),
                     }
                 }
-                ToUi::Ticket(t) => self.dialog = Some(Dialog::Ticket(t)),
+                ToUi::Ticket(t) => {
+                    // The link is copied for you; the dialog still shows it.
+                    ctx.copy_text(t.clone());
+                    self.toast = Some((
+                        "Invite link copied to clipboard".into(),
+                        ctx.input(|i| i.time),
+                    ));
+                    self.dialog = Some(Dialog::Ticket(t));
+                }
             }
         }
     }
@@ -2389,7 +2492,7 @@ impl Gui {
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bar));
         if let Some(f) = &file {
             b.horizontal(|ui| {
-                // Video and audio files pause, play and set their volume.
+                // Video and audio files play, pause and stop.
                 let stopped = self.audio_stopped && matches!(f, File::Audio(_));
                 let paused = self
                     .file_video_paused
@@ -2426,15 +2529,7 @@ impl Gui {
                 {
                     stop_file = true;
                 }
-                if let Some(m) = self.media.clone()
-                    && let Some(v) = volume_slider(
-                        ui,
-                        RichText::new(theme::icon_or(icon::SPEAKER, "vol")).color(theme::MUTED),
-                        m.radio_volume(),
-                    )
-                {
-                    m.set_radio_volume(v);
-                }
+                // Just play, stop and the timeline: the volume is on the remote.
                 if matches!(f, File::Video(_)) {
                     use std::sync::atomic::Ordering::Relaxed;
                     let pos = self.file_video_progress.pos_ms.load(Relaxed);
@@ -3053,19 +3148,20 @@ impl Gui {
                         };
                         menu_on
                             .push(ui.add(egui::Label::new(name).truncate().sense(Sense::click())));
-                        let mut state = vec![];
-                        if m.admin {
-                            state.push("\u{2605} admin".to_string());
-                        }
-                        state.push(if m.online { "online" } else { "offline" }.to_string());
-                        if !state.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(state.join("   ")).small().color(theme::MUTED),
-                                )
-                                .truncate(),
-                            );
-                        }
+                        ui.horizontal(|ui| {
+                            if m.admin {
+                                ui.label(
+                                    RichText::new("\u{2605} admin").small().color(theme::MUTED),
+                                );
+                            }
+                            if m.online && m.listening {
+                                theme::glowing(ui, "listening", theme::LISTENING);
+                            } else if m.online {
+                                theme::glowing(ui, "online", theme::TALKING);
+                            } else {
+                                ui.label(RichText::new("offline").small().color(theme::MUTED));
+                            }
+                        });
                     });
                 });
             });
@@ -3127,6 +3223,12 @@ impl Gui {
                                 .margin(Margin::symmetric(14, 7))
                                 .desired_width(f32::INFINITY),
                         );
+                        // Ctrl+V with files or a picture on the clipboard shares
+                        // them; text still pastes into the box as usual.
+                        let pasted = zc_platform::clipboard::paste_pressed(&mut self.paste_down);
+                        if pasted && edit.has_focus() {
+                            self.paste_from_clipboard(ui.ctx());
+                        }
                         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (send || enter) && !self.input.trim().is_empty() {
                             let text = std::mem::take(&mut self.input);
@@ -3136,6 +3238,53 @@ impl Gui {
                     });
                 });
             });
+    }
+
+    /// Shares what Ctrl+V finds on the clipboard: copied files as they are,
+    /// a picture (a screenshot) as a PNG with a dated name.
+    fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+        if !zc_platform::clipboard::has_files_or_picture() {
+            return;
+        }
+        match zc_platform::clipboard::read() {
+            Some(zc_platform::clipboard::Clip::Files(paths)) => {
+                for p in &paths {
+                    self.command(format!("/file {}", p.display()));
+                }
+                self.toast_now(ctx, &format!("Sharing {} pasted file(s)", paths.len()));
+            }
+            Some(zc_platform::clipboard::Clip::Bitmap(bmp)) => {
+                let tx = self.backend.tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("zc-paste".into())
+                    .spawn(move || {
+                        let Ok(img) = image::load_from_memory(&bmp) else {
+                            return;
+                        };
+                        // Clipboard bitmaps often carry no alpha: opaque.
+                        let mut rgba = img.to_rgba8();
+                        for px in rgba.pixels_mut() {
+                            px.0[3] = 255;
+                        }
+                        let dir = std::env::temp_dir().join("zerocukru-paste");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let path = dir.join(format!(
+                            "Pasted image {}.png",
+                            zc_platform::clipboard::stamp()
+                        ));
+                        if rgba.save(&path).is_ok() {
+                            let _ =
+                                tx.send(ToBackend::Command(format!("/file {}", path.display())));
+                        }
+                    });
+                self.toast_now(ctx, "Sharing pasted image");
+            }
+            None => {}
+        }
+    }
+
+    fn toast_now(&mut self, ctx: &egui::Context, text: &str) {
+        self.toast = Some((text.to_string(), ctx.input(|i| i.time)));
     }
 
     /// The Windows "Open" box, on its own thread so the window keeps
@@ -3239,6 +3388,14 @@ impl Gui {
                     if u64::from(width) * u64::from(height) > MAX_PIXELS {
                         return Err("Image is too large to show (32 megapixel limit).".to_string());
                     }
+                    if anim::is_gif(&data) {
+                        let mut frames = anim::decode(&data)?;
+                        if frames.len() > 1 {
+                            return Ok(Decoded::Anim(frames));
+                        }
+                        let f = frames.remove(0);
+                        return Ok(Decoded::Still(f.size[0], f.size[1], f.rgba));
+                    }
                     let mut image = image::load_from_memory(&data).map_err(|e| e.to_string())?;
                     if image.width().max(image.height()) > THUMB_SIDE {
                         image = image.resize(
@@ -3248,7 +3405,7 @@ impl Gui {
                         );
                     }
                     let rgba = image.to_rgba8();
-                    Ok((
+                    Ok(Decoded::Still(
                         rgba.width() as usize,
                         rgba.height() as usize,
                         rgba.into_raw(),
@@ -3262,11 +3419,36 @@ impl Gui {
     fn poll_thumbs(&mut self, ctx: &egui::Context) {
         while let Ok((id, result)) = self.thumb_rx.try_recv() {
             match result {
-                Ok((w, h, rgba)) => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                    let tex =
-                        ctx.load_texture(format!("thumb-{id}"), image, TextureOptions::LINEAR);
-                    self.thumbs.insert(id.clone(), Thumb::Ready(tex));
+                Ok(decoded) => {
+                    let thumb = match decoded {
+                        Decoded::Still(w, h, rgba) => {
+                            let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                            Thumb::Ready(ctx.load_texture(
+                                format!("thumb-{id}"),
+                                image,
+                                TextureOptions::LINEAR,
+                            ))
+                        }
+                        Decoded::Anim(frames) => Thumb::Animated(
+                            frames
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, f)| {
+                                    let image =
+                                        egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
+                                    (
+                                        ctx.load_texture(
+                                            format!("thumb-{id}-{i}"),
+                                            image,
+                                            TextureOptions::LINEAR,
+                                        ),
+                                        f.delay_ms,
+                                    )
+                                })
+                                .collect(),
+                        ),
+                    };
+                    self.thumbs.insert(id.clone(), thumb);
                     self.thumb_order.retain(|o| *o != id);
                     self.thumb_order.push(id);
                     while self.thumb_order.len() > THUMBS_KEPT {
@@ -3281,6 +3463,39 @@ impl Gui {
                 }
             }
         }
+    }
+
+    /// The small note at the bottom: shows for a moment, then fades.
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        const SHOWN: f64 = 2.5;
+        let Some((text, at)) = &self.toast else {
+            return;
+        };
+        let age = ctx.input(|i| i.time) - at;
+        if !(0.0..SHOWN).contains(&age) {
+            self.toast = None;
+            return;
+        }
+        let fade = ((SHOWN - age) / 0.5).clamp(0.0, 1.0) as f32;
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(screen.center().x, screen.bottom() - 48.0))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(fade);
+                Frame::new()
+                    .fill(theme::DIALOG)
+                    .stroke(Stroke::new(1.0, theme::NEON))
+                    .corner_radius(theme::PILL)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .shadow(theme::HARD_SHADOW)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(text.as_str()).color(theme::HEADING));
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     /// The crop box for a new profile picture, while one is open.
@@ -3304,11 +3519,14 @@ impl Gui {
         let Some(id) = self.lightbox.clone() else {
             return;
         };
-        let Some(Thumb::Ready(tex)) = self.thumbs.get(&id) else {
+        let time = ctx.input(|i| i.time);
+        let Some((tex_id, [w, h], next)) = self.thumbs.get(&id).and_then(|t| t.frame(time)) else {
             self.lightbox = None;
             return;
         };
-        let tex = tex.clone();
+        if next.is_finite() {
+            ctx.request_repaint_after(Duration::from_secs_f64(next));
+        }
         let screen = ctx.content_rect();
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
         egui::Area::new(egui::Id::unique("lightbox"))
@@ -3318,7 +3536,6 @@ impl Gui {
                 let (rect, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(215));
-                let [w, h] = tex.resolution();
                 let room = rect.shrink(48.0).size();
                 let scale = (room.x / w as f32).min(room.y / h as f32).min(3.0);
                 let at = Rect::from_center_size(
@@ -3326,7 +3543,7 @@ impl Gui {
                     Vec2::new(w as f32 * scale, h as f32 * scale),
                 );
                 ui.painter().image(
-                    tex.id(),
+                    tex_id,
                     at,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
@@ -3843,7 +4060,30 @@ impl Gui {
                     });
                 }
                 let mut previous: Option<(&str, bool)> = None;
+                let mut last_day: Option<i64> = None;
+                let clock_now = zerocukru::app::now();
                 for m in &self.snapshot.messages {
+                    // A line between days.
+                    let off = zc_platform::localtime::utc_offset_secs(m.sent_unix);
+                    let day = when::day_number(m.sent_unix, off);
+                    if last_day != Some(day) {
+                        last_day = Some(day);
+                        previous = None;
+                        let now_off = zc_platform::localtime::utc_offset_secs(clock_now);
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(when::day_label(
+                                    m.sent_unix,
+                                    off,
+                                    clock_now,
+                                    now_off,
+                                ))
+                                .small()
+                                .color(theme::MUTED),
+                            );
+                        });
+                    }
                     // Several messages in a row from one person share a header.
                     let follow_up = previous == Some((m.author.as_str(), m.mine));
                     previous = Some((m.author.as_str(), m.mine));
@@ -3934,6 +4174,12 @@ impl Gui {
                                     {
                                         cmd = Some(action);
                                     }
+                                    ui.label(
+                                        RichText::new(when::clock(m.sent_unix, off))
+                                            .size(10.0)
+                                            .color(theme::MUTED),
+                                    )
+                                    .on_hover_text(when::full(m.sent_unix, off));
                                 });
                             });
                     });
@@ -4029,24 +4275,28 @@ impl Gui {
             && matches!(file.state, FileState::Ready | FileState::Saved(_))
         {
             match thumbs.get(&file.id) {
-                Some(Thumb::Ready(tex)) => picture = Some(tex.clone()),
-                Some(_) => {}
+                Some(t) => picture = t.frame(ui.input(|i| i.time)),
                 None => cmd = Some(MessageAction::LoadThumb(file.id.clone())),
             }
         }
-        if let Some(tex) = picture {
+        if let Some((tex_id, [w, h], next)) = picture {
             ui.vertical(|ui| {
-                let [w, h] = tex.resolution();
                 let scale = (THUMB_BOX.x.min(ui.available_width()) / w as f32)
                     .min(THUMB_BOX.y / h as f32)
                     .min(1.0);
                 let size = Vec2::new(w as f32 * scale, h as f32 * scale);
-                let r = ui
-                    .add(
-                        egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
-                            .corner_radius(8)
-                            .sense(Sense::click()),
-                    )
+                let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    egui::Image::new(egui::load::SizedTexture::new(tex_id, size))
+                        .corner_radius(8)
+                        .paint_at(ui, rect);
+                    // A GIF only keeps the window drawing while it is in view.
+                    if next.is_finite() {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_secs_f64(next));
+                    }
+                }
+                let r = r
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(format!("{} \u{2014} click to enlarge", file.name));
                 if r.clicked() {
@@ -4835,6 +5085,29 @@ fn default_pick(sources: &[zc_video::SourceInfo]) -> Option<usize> {
         .or((!sources.is_empty()).then_some(0))
 }
 
+/// The first time a new version runs, points old shortcuts (Start Menu,
+/// Desktop, taskbar pins) at the exe's own icon, so an in-place update
+/// shows the new one. The version last run is kept next to the prefs.
+fn fix_shortcut_icons_once(data_dir: &std::path::Path) {
+    if cfg!(test) || !cfg!(windows) {
+        return;
+    }
+    let marker = data_dir.join("icons_fixed_for");
+    let version = env!("CARGO_PKG_VERSION");
+    if std::fs::read_to_string(&marker).is_ok_and(|v| v.trim() == version) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("zc-shortcuts".into())
+        .spawn(move || {
+            zc_platform::shortcuts::repair_icons(&exe);
+            let _ = std::fs::write(marker, version);
+        });
+}
+
 fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -5054,7 +5327,7 @@ fn is_previewable_image(path: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
+                "bmp" | "gif" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
             )
         })
 }
@@ -5236,6 +5509,14 @@ impl eframe::App for Gui {
                     ctx.request_repaint_after(Duration::from_millis(80));
                 }
                 self.sync_faces(&ctx);
+                // Away: not in front, and nothing of ours playing in it.
+                let away = ctx.input(|i| !i.focused || i.viewport().minimized == Some(true))
+                    && self.file_video.is_none()
+                    && self.audio.is_none();
+                if self.away_sent != Some(away) {
+                    self.away_sent = Some(away);
+                    self.backend.send(ToBackend::Away(away));
+                }
                 if self.fullscreen {
                     self.fullscreen_ui(ui);
                     return;
@@ -5246,6 +5527,7 @@ impl eframe::App for Gui {
                 self.main_layout(ui);
                 self.dialogs(&ctx);
                 self.crop_ui(&ctx);
+                self.toast_ui(&ctx);
                 self.lightbox_ui(&ctx);
                 self.pip_window(&ctx);
                 self.diagnostics_window(&ctx);
@@ -5268,6 +5550,7 @@ mod tests {
             "photo.jpeg",
             "screen.PNG",
             "scan.tiff",
+            "anim.gif",
         ] {
             assert!(is_previewable_image(path), "{path}");
         }
@@ -5426,6 +5709,7 @@ mod tests {
             name: name.into(),
             me,
             online: me,
+            listening: false,
             in_voice: true,
             sharing: (!me).then(|| "1080p 30 fps".to_string()),
             viewers: None,
@@ -5507,6 +5791,7 @@ mod tests {
                     mine,
                     text: text.into(),
                     file: f,
+                    sent_unix: zerocukru::app::now(),
                     archived: false,
                 };
                 let mut timmy = member("Timmy", true);
@@ -5831,6 +6116,49 @@ mod tests {
         );
     }
 
+    /// A GIF goes inline in the chat (its frames are asked for), never to
+    /// the player, which takes only music and video.
+    #[test]
+    fn a_burst_of_messages_makes_one_sound() {
+        let t = std::time::Instant::now();
+        let s = Duration::from_secs;
+        let mut b = Burst::default();
+        assert!(b.hit(t), "the first one plays");
+        assert!(!b.hit(t + s(1)));
+        assert!(!b.hit(t + s(3)), "still within 3 s of the last one");
+        assert!(!b.hit(t + s(5)), "the burst keeps extending");
+        assert!(b.hit(t + s(9)), "after a quiet gap it plays again");
+    }
+
+    #[test]
+    fn a_gif_message_takes_the_inline_path() {
+        assert!(is_previewable_image("anim.GIF"));
+        assert!(!is_previewable_video("anim.gif") && !is_previewable_audio("anim.gif"));
+        let ctx = egui::Context::default();
+        let msg = MessageView {
+            id: "m".into(),
+            author_id: "x".into(),
+            edited: false,
+            author: "x".into(),
+            mine: false,
+            text: "anim.gif (10 KB)".into(),
+            file: Some(zerocukru::app::FileView {
+                id: "ab".repeat(32),
+                name: "anim.gif".into(),
+                state: zerocukru::app::FileState::Ready,
+            }),
+            sent_unix: zerocukru::app::now(),
+            archived: false,
+        };
+        let thumbs = std::collections::HashMap::new();
+        let mut action = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            action = Gui::message_body(ui, &msg, false, &thumbs);
+        });
+        out.textures_delta.clear();
+        assert!(matches!(action, Some(MessageAction::LoadThumb(_))));
+    }
+
     /// Closing a file on the player with no stream behind it switches the
     /// TV off (screensaver), not to static.
     #[test]
@@ -5892,6 +6220,7 @@ mod tests {
                 mine: t.len() == 5,
                 text: t.to_string(),
                 file: None,
+                sent_unix: zerocukru::app::now(),
                 archived: false,
             })
             .chain([MessageView {
@@ -5906,6 +6235,7 @@ mod tests {
                     name: "HoLMM.mov".into(),
                     state: zerocukru::app::FileState::Ready,
                 }),
+                sent_unix: zerocukru::app::now(),
                 archived: false,
             }])
             .collect(),
@@ -6160,6 +6490,7 @@ mod tests {
                 mine: false,
                 text: "hi".into(),
                 file: None,
+                sent_unix: zerocukru::app::now(),
                 archived: false,
             }],
             ..Default::default()

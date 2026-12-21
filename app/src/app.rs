@@ -266,7 +266,21 @@ enum Signal {
     Picture {
         image: Vec<u8>,
     },
+    /// I'm closing the app: show me offline now, not after the connection
+    /// times out. Older versions ignore it.
+    Offline,
+    /// Whether I'm only listening (window away, no call, no stream).
+    /// Older versions ignore it and show me online.
+    Presence {
+        listening: bool,
+    },
 }
+
+/// How long a change to "listening" must hold before it is announced, so
+/// switching windows doesn't flicker it.
+const LISTENING_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the app waits at exit for the "offline" notice to go out.
+const OFFLINE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// What is kept besides the account state: edits, deletions and the
 /// pictures of the people we know (`extras.zc`, sealed like the state).
@@ -289,8 +303,16 @@ struct Note {
 pub struct ChatNotice {
     pub group: String,
     pub author: String,
+    /// The channel's name.
+    pub channel: String,
     /// The text, or the file's name.
     pub preview: String,
+    /// The message is a file (its name is the preview).
+    pub is_file: bool,
+    /// Where to go to read it: its group's and channel's numbers, as
+    /// `/use` and `/channel` take them.
+    pub group_no: usize,
+    pub channel_no: usize,
     /// It landed in the chat the window shows right now.
     pub in_view: bool,
 }
@@ -370,6 +392,17 @@ pub struct App {
     screen_viewers: HashMap<PeerId, usize>,
     /// When each member's stream (ours too) started, as near as we know.
     screen_since: HashMap<PeerId, std::time::Instant>,
+    /// Members who said they are only listening.
+    listening: std::collections::HashSet<PeerId>,
+    /// Members who said they are closing, until they say anything again.
+    departed: std::collections::HashSet<PeerId>,
+    /// The window is away (unfocused, minimized or in the tray) and nothing
+    /// is playing in it, as the GUI last said.
+    away: bool,
+    /// What we want to show (`listening`), since when, and what was sent.
+    presence_want: bool,
+    presence_since: std::time::Instant,
+    presence_sent: bool,
     /// Our own share is for people in the call only.
     share_private: bool,
     radio: HashMap<GroupId, RadioInfo>,
@@ -434,6 +467,8 @@ pub struct MemberView {
     pub me: bool,
     /// There is a live authenticated network connection to this peer.
     pub online: bool,
+    /// Online, but only listening (away, no call or stream).
+    pub listening: bool,
     pub in_voice: bool,
     /// Sharing their screen, at this quality.
     pub sharing: Option<String>,
@@ -482,6 +517,8 @@ pub struct MessageView {
     pub mine: bool,
     pub text: String,
     pub file: Option<FileView>,
+    /// When it was sent (Unix seconds).
+    pub sent_unix: u64,
     /// From the archive (older than three months).
     pub archived: bool,
 }
@@ -700,6 +737,12 @@ impl App {
             screens: HashMap::new(),
             screen_viewers: HashMap::new(),
             screen_since: HashMap::new(),
+            listening: Default::default(),
+            departed: Default::default(),
+            away: false,
+            presence_want: false,
+            presence_since: std::time::Instant::now(),
+            presence_sent: false,
             share_private: false,
             radio: HashMap::new(),
             radio_host: None,
@@ -809,6 +852,7 @@ impl App {
                 mine: m.author == me,
                 text,
                 file,
+                sent_unix: m.body.sent_unix,
                 archived,
             }
         };
@@ -858,7 +902,12 @@ impl App {
                 key: p.0,
                 name: self.name_of(p),
                 me: *p == me,
-                online: *p == me || self.node.link(p).is_some(),
+                online: *p == me || (self.node.link(p).is_some() && !self.departed.contains(p)),
+                listening: if *p == me {
+                    self.presence_sent
+                } else {
+                    self.listening.contains(p)
+                },
                 in_voice: voice.is_some_and(|v| v.contains(p)),
                 sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
                 viewers: if *p == me {
@@ -908,7 +957,48 @@ impl App {
         }
     }
 
+    /// The window says whether it is away (unfocused, minimized or in the
+    /// tray) with nothing playing in it.
+    pub fn set_away(&mut self, away: bool) {
+        self.away = away;
+        self.update_presence();
+    }
+
+    /// Announces "listening" or "online" when it changes: into listening
+    /// only after it has held for a few seconds, back at once.
+    pub fn update_presence(&mut self) {
+        let want = self.away
+            && self.media.call_group().is_none()
+            && self.media.sharing().is_none()
+            && self.media.watching().is_none();
+        if want != self.presence_want {
+            self.presence_want = want;
+            self.presence_since = std::time::Instant::now();
+        }
+        if want == self.presence_sent
+            || (want && !cfg!(test) && self.presence_since.elapsed() < LISTENING_AFTER)
+        {
+            return;
+        }
+        self.presence_sent = want;
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        for g in groups {
+            let _ = self.send_signal(g, &Signal::Presence { listening: want }, None);
+        }
+    }
+
+    /// Tells every group we are closing.
+    pub(crate) fn say_offline(&mut self) {
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        for g in groups {
+            let _ = self.send_signal(g, &Signal::Offline, None);
+        }
+    }
+
     pub async fn shutdown(&mut self) {
+        // Tell everyone first, so they show us offline at once.
+        self.say_offline();
+        tokio::time::sleep(OFFLINE_WAIT).await;
         self.voice_off();
         self.media.stop_local_preview();
         self.share_off();
@@ -1686,6 +1776,9 @@ impl App {
         if self.pictures.contains_key(&self.peer_id()) {
             self.send_picture(g, Some(to))?;
         }
+        if self.presence_sent {
+            self.send_signal(g, &Signal::Presence { listening: true }, Some(to))?;
+        }
         if self.media.call_group() == Some(g) {
             self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
         }
@@ -2285,6 +2378,23 @@ impl App {
                     if msg.author != self.peer_id() {
                         self.notices.push(ChatNotice {
                             group: self.group_label(g),
+                            channel: self
+                                .channel_order(g)
+                                .iter()
+                                .find(|(c, _)| *c == ch)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_default(),
+                            is_file: matches!(msg.body.content, Content::File { .. }),
+                            group_no: self
+                                .groups
+                                .keys()
+                                .position(|k| *k == g)
+                                .map_or(0, |i| i + 1),
+                            channel_no: self
+                                .channel_order(g)
+                                .iter()
+                                .position(|(c, _)| *c == ch)
+                                .map_or(0, |i| i + 1),
                             author: self.name_of(&msg.author),
                             preview: match &msg.body.content {
                                 Content::Text(t) => t.clone(),
@@ -2754,9 +2864,9 @@ impl App {
             .to_ascii_lowercase();
         if !matches!(
             ext.as_str(),
-            "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
+            "bmp" | "gif" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
         ) {
-            return Err("I can preview BMP, JPEG, PNG and TIFF images.".into());
+            return Err("I can show BMP, GIF, JPEG, PNG and TIFF pictures.".into());
         }
         Ok((name, data))
     }
@@ -2986,7 +3096,26 @@ impl App {
     fn on_signal(&mut self, g: GroupId, sender: PeerId, sig: Signal) -> AppResult<Vec<String>> {
         let me = self.peer_id();
         let mut out = vec![];
+        // Anything but a goodbye shows they are back.
+        if !matches!(sig, Signal::Offline) {
+            self.departed.remove(&sender);
+        }
         match sig {
+            Signal::Offline => {
+                if sender != me {
+                    self.departed.insert(sender);
+                    self.listening.remove(&sender);
+                }
+            }
+            Signal::Presence { listening } => {
+                if sender != me {
+                    if listening {
+                        self.listening.insert(sender);
+                    } else {
+                        self.listening.remove(&sender);
+                    }
+                }
+            }
             Signal::Profile { name, reply } => {
                 let name = clean_name(&name);
                 if !name.is_empty() {

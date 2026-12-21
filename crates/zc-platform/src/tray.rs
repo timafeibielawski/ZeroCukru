@@ -22,8 +22,9 @@ mod imp {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_RESPECT_QUIET_TIME,
+        NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -53,10 +54,18 @@ mod imp {
 
     /// Everything the hidden window's procedure needs, per tray thread.
     struct State {
+        click: Arc<Click>,
         app: HWND,
         tip: String,
         quitting: Arc<AtomicBool>,
         taskbar_created: u32,
+    }
+
+    /// What a click on a note should open, shared with the `Tray` handle.
+    #[derive(Default)]
+    pub struct Click {
+        target: std::sync::Mutex<Option<String>>,
+        clicked: AtomicBool,
     }
 
     thread_local! {
@@ -86,6 +95,30 @@ mod imp {
         }
         copy_into(&mut d.szTip, tip);
         d
+    }
+
+    /// Gives the window the exe's own icon at the big and small sizes the
+    /// taskbar and title bar want, so they stay crisp at any DPI.
+    pub fn set_window_icons(app: WindowId) {
+        // SAFETY: loads the app's icon resource (linked by app/build.rs) and
+        // hands it to the window, which keeps using it.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+                let cx = GetSystemMetrics(metric);
+                let icon = LoadImageW(
+                    module,
+                    1 as _,
+                    IMAGE_ICON,
+                    cx,
+                    cx,
+                    LR_DEFAULTCOLOR | LR_SHARED,
+                );
+                if !icon.is_null() {
+                    SendMessageW(app.0 as HWND, WM_SETICON, kind as usize, icon as LPARAM);
+                }
+            }
+        }
     }
 
     /// Brings the app's window back and to the front.
@@ -165,6 +198,11 @@ mod imp {
                 let app = WindowId(st.app as isize);
                 match l as u32 & 0xffff {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(app),
+                    // A click on a note: bring the window back and say where.
+                    NIN_BALLOONUSERCLICK => {
+                        show(app);
+                        st.click.clicked.store(true, Ordering::SeqCst);
+                    }
                     // "Open" is handled inside the menu; Quit is ours.
                     WM_RBUTTONUP | WM_CONTEXTMENU if menu(hwnd) == MENU_QUIT => quit(),
                     _ => {}
@@ -229,15 +267,18 @@ mod imp {
         hwnd: Arc<std::sync::Mutex<isize>>,
         thread: Option<JoinHandle<()>>,
         quitting: Arc<AtomicBool>,
+        click: Arc<Click>,
     }
 
     impl Tray {
         pub fn new(app: WindowId, tip: &str) -> Result<Tray, String> {
             let quitting = Arc::new(AtomicBool::new(false));
+            let click = Arc::new(Click::default());
             let hwnd = Arc::new(std::sync::Mutex::new(0isize));
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let thread = {
                 let quitting = quitting.clone();
+                let click = click.clone();
                 let hwnd = hwnd.clone();
                 let tip = tip.to_string();
                 std::thread::Builder::new()
@@ -278,6 +319,7 @@ mod imp {
                             }
                             STATE.with(|st| {
                                 *st.borrow_mut() = Some(State {
+                                    click,
                                     app: app.0 as HWND,
                                     tip: tip.clone(),
                                     quitting,
@@ -309,6 +351,7 @@ mod imp {
                 hwnd,
                 thread: Some(thread),
                 quitting,
+                click,
             })
         }
 
@@ -317,17 +360,51 @@ mod imp {
             self.quitting.load(Ordering::SeqCst)
         }
 
-        /// A one-line note by the icon, such as "still running here".
+        /// A note by the icon, such as "still running here".
         pub fn notify(&self, title: &str, text: &str) {
+            self.notify_for(title, text, None);
+        }
+
+        /// Takes the target of a note that was clicked since last asked.
+        /// `Some(None)`: a note without a target was clicked.
+        pub fn take_click(&self) -> Option<Option<String>> {
+            self.click
+                .clicked
+                .swap(false, Ordering::SeqCst)
+                .then(|| self.click.target.lock().unwrap().clone())
+        }
+
+        /// A native notification (Windows shows an icon note as a toast),
+        /// with the app's can on it. `target` comes back from `take_click`.
+        /// Focus Assist and Do Not Disturb are respected.
+        pub fn notify_for(&self, title: &str, text: &str, target: Option<&str>) {
+            *self.click.target.lock().unwrap() = target.map(str::to_string);
             let w = *self.hwnd.lock().unwrap() as HWND;
             let mut d = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: w,
                 uID: 1,
                 uFlags: NIF_INFO,
-                dwInfoFlags: NIIF_USER,
+                dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME,
                 ..Default::default()
             };
+            // SAFETY: loads the app's own icon (resource 1), as for the tray.
+            unsafe {
+                let module = GetModuleHandleW(std::ptr::null());
+                let cx = GetSystemMetrics(SM_CXICON);
+                // Shared: Windows owns it, so nothing leaks per note.
+                let icon = LoadImageW(
+                    module,
+                    1 as _,
+                    IMAGE_ICON,
+                    cx,
+                    cx,
+                    LR_DEFAULTCOLOR | LR_SHARED,
+                );
+                if !icon.is_null() {
+                    d.hBalloonIcon = icon as HICON;
+                }
+            }
             copy_into(&mut d.szInfoTitle, title);
             copy_into(&mut d.szInfo, text);
             // SAFETY: modifies our own icon with a valid structure.
@@ -356,6 +433,7 @@ mod imp {
     pub fn own_window(_: &str) -> Option<WindowId> {
         None
     }
+    pub fn set_window_icons(_: WindowId) {}
 
     pub struct Tray;
 
@@ -367,7 +445,11 @@ mod imp {
             false
         }
         pub fn notify(&self, _: &str, _: &str) {}
+        pub fn notify_for(&self, _: &str, _: &str, _: Option<&str>) {}
+        pub fn take_click(&self) -> Option<Option<String>> {
+            None
+        }
     }
 }
 
-pub use imp::{Tray, hide, own_window, show};
+pub use imp::{Tray, hide, own_window, set_window_icons, show};
