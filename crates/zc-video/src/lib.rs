@@ -1002,7 +1002,9 @@ fn capture_loop(
                     });
                 }
                 // The smaller of what this PC and what the bitrate allow.
-                let at = step.max(rate_step.load(Ordering::Relaxed)).min(heights.len() - 1);
+                let at = step
+                    .max(rate_step.load(Ordering::Relaxed))
+                    .min(heights.len() - 1);
                 let (w, h) = target_size(raw.width, raw.height, heights[at]);
                 let t = Instant::now();
                 let planes = to_planes(&raw.data, raw.width, raw.height, w, h, raw.bgra);

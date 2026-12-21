@@ -63,8 +63,14 @@ pub enum ToUi {
     /// Delete stopped partway; the text says what is left.
     DeleteFailed(String),
     Snapshot(Box<Snapshot>),
-    ImagePreview { title: String, data: Vec<u8> },
-    VideoPreview { title: String, data: Vec<u8> },
+    ImagePreview {
+        title: String,
+        data: Vec<u8>,
+    },
+    VideoPreview {
+        title: String,
+        data: Vec<u8>,
+    },
     Notice(String),
     Error(String),
     /// An approved invite ticket to show with a Copy button.

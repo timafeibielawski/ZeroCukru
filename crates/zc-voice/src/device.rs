@@ -257,7 +257,8 @@ impl AudioSettings {
     pub fn apply(&self, e: VoiceEffects) {
         self.raw_mic.store(!e.noise, Ordering::Relaxed);
         self.echo_off.store(!e.echo, Ordering::Relaxed);
-        self.auto_volume_off.store(!e.auto_volume, Ordering::Relaxed);
+        self.auto_volume_off
+            .store(!e.auto_volume, Ordering::Relaxed);
         self.focus_off.store(!e.focus, Ordering::Relaxed);
     }
 }
@@ -759,7 +760,12 @@ mod tests {
             let mut dec = crate::opus::Decoder::new().unwrap();
             let rms_of = |x: &[f32]| crate::rms(&x.iter().step_by(2).copied().collect::<Vec<_>>());
             // Speech up to the first long digital silence, then 40 silent frames.
-            let frames: Vec<&[f32]> = speech.chunks_exact(FRAME).collect();
+            let frames: Vec<&[f32]> = speech
+                .as_chunks::<FRAME>()
+                .0
+                .iter()
+                .map(|f| &f[..])
+                .collect();
             let first_quiet = frames.iter().position(|f| crate::rms(f) == 0.0).unwrap();
             let talk_end = frames[..first_quiet]
                 .iter()
@@ -781,7 +787,9 @@ mod tests {
                 .collect();
             println!(
                 "noise floor {floor:e}: last packet at frame {} ({} bytes, out rms {level_in:.4}); concealed frames rms: {}",
-                last_real[0], last_real[1], plc.join(" ")
+                last_real[0],
+                last_real[1],
+                plc.join(" ")
             );
         }
     }
@@ -803,7 +811,7 @@ mod tests {
         let (mut n, mut loud, mut worst) = (0, 0, 0f32);
         let mut shown = 0;
         let mut k = 0;
-        for f in speech.chunks_exact(FRAME) {
+        for f in speech.as_chunks::<FRAME>().0 {
             let scaled: Vec<f32> = f.iter().map(|s| s * 0.3).collect();
             let p = enc.encode(&scaled).unwrap();
             if p.len() <= 2 {
@@ -828,7 +836,9 @@ mod tests {
                 lossy.decode(Some(&p), false);
             }
         }
-        println!("{n} packets concealed, {loud} came out more than 3x louder than the real thing, worst x{worst:.1}");
+        println!(
+            "{n} packets concealed, {loud} came out more than 3x louder than the real thing, worst x{worst:.1}"
+        );
     }
 
     /// Clicks and pops in what a listener hears, from real speech through
@@ -847,10 +857,15 @@ mod tests {
         let mut dec = crate::opus::Decoder::new().unwrap();
         let mut plain: Vec<f32> = vec![];
         let mut trace = vec![];
-        for (i, f) in speech.chunks_exact(FRAME).enumerate() {
+        for (i, f) in speech.as_chunks::<FRAME>().0.iter().enumerate() {
             let scaled: Vec<f32> = f.iter().map(|s| s * 0.3).collect();
             let p = enc.encode(&scaled).unwrap();
-            let out: Vec<f32> = dec.decode(Some(&p), false).iter().step_by(2).copied().collect();
+            let out: Vec<f32> = dec
+                .decode(Some(&p), false)
+                .iter()
+                .step_by(2)
+                .copied()
+                .collect();
             if (146..=158).contains(&i) || (168..=173).contains(&i) {
                 trace.push(format!(
                     "frame {i}: in rms {:.4}, packet {} bytes (toc {:#04x}), out rms {:.4}",
@@ -887,34 +902,89 @@ mod tests {
                 rms(&plain[w..w + FRAME])
             );
         }
-        println!("Opus alone, no gate, no network: {base} clicks over {:.0} s", plain.len() as f64 / 48_000.0);
+        println!(
+            "Opus alone, no gate, no network: {base} clicks over {:.0} s",
+            plain.len() as f64 / 48_000.0
+        );
         let links = Link::presets();
         let variants: [(&str, VoiceEffects); 5] = [
-            ("noise only", VoiceEffects { noise: true, echo: false, auto_volume: false, focus: false }),
-            ("+ echo", VoiceEffects { noise: true, echo: true, auto_volume: false, focus: false }),
-            ("+ auto volume", VoiceEffects { noise: true, echo: false, auto_volume: true, focus: false }),
-            ("+ focus", VoiceEffects { noise: true, echo: false, auto_volume: false, focus: true }),
+            (
+                "noise only",
+                VoiceEffects {
+                    noise: true,
+                    echo: false,
+                    auto_volume: false,
+                    focus: false,
+                },
+            ),
+            (
+                "+ echo",
+                VoiceEffects {
+                    noise: true,
+                    echo: true,
+                    auto_volume: false,
+                    focus: false,
+                },
+            ),
+            (
+                "+ auto volume",
+                VoiceEffects {
+                    noise: true,
+                    echo: false,
+                    auto_volume: true,
+                    focus: false,
+                },
+            ),
+            (
+                "+ focus",
+                VoiceEffects {
+                    noise: true,
+                    echo: false,
+                    auto_volume: false,
+                    focus: true,
+                },
+            ),
             ("all on", VoiceEffects::default()),
         ];
         for (name, fx) in variants {
             let sent = send_speech(&speech, fx, 0.004, 0.3);
-            for link in links.iter().filter(|l| ["LAN", "good Wi-Fi", "busy Wi-Fi", "far relay"].contains(&l.name)) {
-                let (heard, ticks) = sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 1);
+            for link in links
+                .iter()
+                .filter(|l| ["LAN", "good Wi-Fi", "busy Wi-Fi", "far relay"].contains(&l.name))
+            {
+                let (heard, ticks) =
+                    sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 1);
                 if std::env::var("ZC_DUMP").is_ok() && link.name == "LAN" {
                     for c in sim::clicks(&heard, 0.02).iter().take(3) {
                         let from = c.at.saturating_sub(10);
-                        println!("[{name}] click at {} ({:.3}s) size {:.3}: {:.3?}", c.at, c.at as f64 / 48000.0, c.size, &heard[from..from + 20]);
+                        println!(
+                            "[{name}] click at {} ({:.3}s) size {:.3}: {:.3?}",
+                            c.at,
+                            c.at as f64 / 48000.0,
+                            c.size,
+                            &heard[from..from + 20]
+                        );
                         let f = c.at / FRAME;
-                        println!("   ticks around frame {f}: {:?}", &ticks[f.saturating_sub(6)..f + 3]);
+                        println!(
+                            "   ticks around frame {f}: {:?}",
+                            &ticks[f.saturating_sub(6)..f + 3]
+                        );
                     }
                 }
                 if false {
                     for c in sim::clicks(&heard, 0.02).iter().take(3) {
                         let f0 = (c.at / FRAME).saturating_sub(8);
                         let rmss: Vec<String> = (f0..f0 + 24)
-                            .map(|f| format!("{:.3}", crate::rms(&heard[f * FRAME..(f + 1) * FRAME])))
+                            .map(|f| {
+                                format!("{:.3}", crate::rms(&heard[f * FRAME..(f + 1) * FRAME]))
+                            })
                             .collect();
-                        println!("click at frame {} ({:.2}s), frame rms from {f0}: {}", c.at / FRAME, c.at as f64 / 48000.0, rmss.join(" "));
+                        println!(
+                            "click at frame {} ({:.2}s), frame rms from {f0}: {}",
+                            c.at / FRAME,
+                            c.at as f64 / 48000.0,
+                            rmss.join(" ")
+                        );
                     }
                 }
                 let c = sim::clicks(&heard, 0.005);
@@ -959,18 +1029,30 @@ mod tests {
                     let heard = sim::play_out(&sent, link, crate::JitterConfig::default(), 1, 2);
                     let c = sim::clicks(&heard, 0.005);
                     if std::env::var("ZC_DUMP").is_ok() && link.name == "LAN" {
-                        let (heard, ticks) = sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 2);
+                        let (heard, ticks) =
+                            sim::play_out_traced(&sent, link, crate::JitterConfig::default(), 1, 2);
                         for k in c.iter().take(3) {
                             let f = k.at / FRAME;
                             let from = k.at.saturating_sub(8);
-                            println!("   fan {fan} x{gain} click at {} ({:.3}s) size {:.4}: {:.4?}\n      ticks {:?}", k.at, k.at as f64 / 48000.0, k.size, &heard[from..from + 16], &ticks[f.saturating_sub(5)..(f + 3).min(ticks.len())]);
+                            println!(
+                                "   fan {fan} x{gain} click at {} ({:.3}s) size {:.4}: {:.4?}\n      ticks {:?}",
+                                k.at,
+                                k.at as f64 / 48000.0,
+                                k.size,
+                                &heard[from..from + 16],
+                                &ticks[f.saturating_sub(5)..(f + 3).min(ticks.len())]
+                            );
                         }
                     }
                     total += c.len();
                     worst = c.iter().map(|c| c.size).fold(worst, f32::max);
                     row.push(format!("{}:{}", link.name, c.len()));
                 }
-                println!("fan {fan:<5} voice x{gain:<3} {:>4} packets  clicks {}", sent.len(), row.join("  "));
+                println!(
+                    "fan {fan:<5} voice x{gain:<3} {:>4} packets  clicks {}",
+                    sent.len(),
+                    row.join("  ")
+                );
             }
         }
         println!("total clicks {total}, worst {worst:.3}");
@@ -1188,7 +1270,13 @@ mod tests {
             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (rng >> 8) as f32 / (1 << 24) as f32
         };
-        for (hold, talk) in [(3.0, 3.0), (10.0, 6.0), (1.5, 1.5), (30.0, 15.0), (6.0, 40.0)] {
+        for (hold, talk) in [
+            (3.0, 3.0),
+            (10.0, 6.0),
+            (1.5, 1.5),
+            (30.0, 15.0),
+            (6.0, 40.0),
+        ] {
             let mut g = SoftGate::new(GATE);
             let mut out: Vec<f32> = vec![];
             let (mut on, mut left) = (false, 5);

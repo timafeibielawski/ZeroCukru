@@ -201,10 +201,10 @@ impl Node {
             };
             let b = b.secret_key(SecretKey::from_bytes(secret));
             if let Some(only) = config.bind_only {
-                return Ok(b
+                return b
                     .clear_ip_transports()
                     .bind_addr(only.to_string().as_str())
-                    .map_err(net)?);
+                    .map_err(net);
             }
             Ok(match port {
                 Some(p) => b
@@ -803,10 +803,7 @@ mod tests {
         // New to old: refused, with a message that says why.
         let old_addr = postcard::to_allocvec(&old.endpoint().addr()).unwrap();
         let err = new.request_join(&old_addr, b"hi").await.unwrap_err();
-        assert!(
-            err.to_string().contains("older than 1.1.0"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("older than 1.1.0"), "{err}");
         // Old to new, on every old protocol: refused too.
         for alpn in [
             &b"zerocukru/main/1"[..],
@@ -855,7 +852,8 @@ mod tests {
             .unwrap();
         assert!(matches!(brx.recv().await, Some(Event::Message { .. })));
 
-        let _ = a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
+        // Only the arrival matters here, not the delivery report.
+        drop(a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap());
         let Some(Media::Frame { from, data }) = bmx.recv().await else {
             panic!()
         };

@@ -256,7 +256,10 @@ async fn channels_admins_and_deleting_a_group() {
     assert!(err.contains("creator"), "{err}");
     bob.until("bob is admin", |s| s.admin && !s.creator).await;
     let out = alice.cmd("/deletegroup").await;
-    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    assert!(
+        out.iter().any(|l| l.contains("deleted by its creator")),
+        "{out:?}"
+    );
     bob.expect("deleted by its creator").await;
     bob.until("group gone", |s| s.groups.is_empty()).await;
 }
@@ -446,10 +449,11 @@ async fn frames_skip_the_event_loop() {
     // Hold Bob's event loop the whole time: frames must arrive anyway.
     let held = bob.app.lock().await;
     for seq in 1..=5 {
-        let _ = node
-            .send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
-            .await
-            .unwrap();
+        drop(
+            node.send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
+                .await
+                .unwrap(),
+        );
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while shared.frames_received() < 5 {
@@ -480,7 +484,10 @@ async fn a_deleted_group_goes_for_members_who_were_away() {
 
     carol.app.lock().await.shutdown().await;
     let out = alice.cmd("/deletegroup").await;
-    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    assert!(
+        out.iter().any(|l| l.contains("deleted by its creator")),
+        "{out:?}"
+    );
     bob.expect("deleted by its creator").await;
 
     alice.app.lock().await.shutdown().await;
@@ -609,8 +616,12 @@ async fn viewer_fps() {
         }
         if s >= next_report {
             next_report = s + 1;
-            if s >= 6 && s % 3 == 0 {
-                for (k, v) in a_shared.diagnostics().into_iter().chain(shared.diagnostics()) {
+            if s >= 6 && s.is_multiple_of(3) {
+                for (k, v) in a_shared
+                    .diagnostics()
+                    .into_iter()
+                    .chain(shared.diagnostics())
+                {
                     println!("  t={s:>2}s [{k}] {v}");
                 }
             }

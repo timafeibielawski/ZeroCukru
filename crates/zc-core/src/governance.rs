@@ -90,11 +90,7 @@ pub enum Outcome {
 
 /// Whether `proposal` may take effect, given the group's admins and its
 /// creator (`None` when unknown: then any admin may delete the group).
-pub fn decide(
-    proposal: &Proposal,
-    admins: &BTreeSet<PeerId>,
-    creator: Option<PeerId>,
-) -> Outcome {
+pub fn decide(proposal: &Proposal, admins: &BTreeSet<PeerId>, creator: Option<PeerId>) -> Outcome {
     if proposal.verify(PROPOSAL_DOMAIN).is_err() {
         return Outcome::Rejected;
     }
@@ -192,7 +188,10 @@ mod tests {
                 admin: false,
             },
         ] {
-            assert_eq!(decide(&act(&m[1], action), &admins, creator), Outcome::Rejected);
+            assert_eq!(
+                decide(&act(&m[1], action), &admins, creator),
+                Outcome::Rejected
+            );
         }
         let demote = act(
             &m[0],

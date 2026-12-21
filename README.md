@@ -10,12 +10,13 @@ added on top.
 
 ## The idea
 
-Most group-chat apps are a building you rent a room in. Your messages, voice
+I built ZeroCukru because most group-chat apps are a building you rent a
+room in. Your messages, voice
 and streams go through the company's servers, which store them, can read
 much of them, and can change the rules, the price or the features whenever
 they like.
 
-ZeroCukru starts from the other end. A group is just the people in it:
+I wanted to start from the other end. A group is just the people in it:
 
 - **Your PCs are the network.** Messages, voice and video go straight from
   one member to another. Nobody runs a server for the group, and nothing
@@ -59,7 +60,7 @@ To build it yourself with Rust:
 cargo run --release -p zerocukru --bin zerocukru
 ```
 
-Windows is the only platform we build and test. The Linux code is still there
+Windows is the only platform I build and test. The Linux code is still there
 for anyone who wants to build it themselves, without support.
 
 ## How the communication works
@@ -76,7 +77,7 @@ serverless directory that torrent clients use. Millions of computers each
 hold a small part of the DHT, so no one owns it and it can't be switched
 off. Each PC publishes a small signed record under its key. The record
 holds the address of the relay it is reachable through, never its own IP.
-In our test, two fresh PCs found each other through the DHT alone in 2.8
+In my test, two fresh PCs found each other through the DHT alone in 2.8
 seconds.
 
 ### Connecting directly
@@ -92,30 +93,44 @@ passes along encrypted bytes and can't read them. The relays are public ones
 run by n0, the makers of the iroh networking library, at no charge. Anyone
 can run their own instead.
 
-### What travels how
+### The protocol (as of 1.1.1)
 
-| What | How it is sent |
+- **One connection per friend.** iroh's QUIC with standard Cubic congestion
+  control, TLS 1.3, and the friend's key checked on both ends. Lookup goes
+  through n0's address lookup and the DHT at the same time; whichever
+  answers first wins.
+- **Two protocol names.** `zerocukru/main/1.1.0` carries all group traffic
+  and only lets in keys the group knows. `zerocukru/join/1.1.0` takes one
+  short request from someone holding an invite. Both names are frozen at
+  1.1.0, so every version from 1.1.0 on talks to every other.
+- **Messages that age well.** Everything is encoded with postcard, and new
+  kinds of message are only ever added at the end. An older version skips
+  what it can't read instead of failing. In 1.1.1 that covers group
+  renames and a stream's start time (for the tape counter): a 1.1.0 PC
+  simply doesn't show them until it updates.
+- Versions up to 1.0.11 used their own version as the protocol name, so
+  they only talk to themselves.
+
+### The delivery pipelines
+
+| What | Pipeline |
 |---|---|
-| Chat, invites, admin changes | Reliable QUIC streams, encrypted by the group's MLS keys |
-| Voice | Opus at about 20–28 kbit/s in unreliable datagrams; a lost packet is rebuilt, never waited for |
-| Screen sharing | H.264 on the graphics card (or the CPU), split into datagrams, encrypted per frame |
-| Files | BLAKE3-checked pieces at lower priority, so they never slow a call |
+| Chat, invites, admin changes | Reliable QUIC streams, encrypted by the group's MLS keys. Missed messages are sent by whoever is online when you come back. |
+| Voice | Mic → echo removal, noise suppression, auto volume, look-ahead gate → Opus at about 20–28 kbit/s → unreliable datagrams. A lost packet is rebuilt, never waited for. On your side every voice gets its own volume and mute, then a place in the room: people sit alternately left and right, spread evenly per side. |
+| Screen sharing | Capture → H.264 on the graphics card (or the CPU) → encrypted per frame → split into datagrams → a forwarding tree, where each viewer passes encrypted frames on to 2–3 others, so the streamer's upload stays flat. When frames start queuing the sender drains to 60% of the rate; on slow links it lowers resolution, not frame rate. |
+| Files | BLAKE3-checked pieces at lower priority, so they never slow a call, downloaded from every member who has them. Videos, audio and pictures open in the app's own player. |
+| Updates | The app checks GitHub releases, downloads the new version, and swaps itself once you're not in a call or a stream. |
 
-Every version from 1.1.0 on talks to every other: the protocol name stays
-at 1.1.0's, and what a newer version adds, an older one skips. Versions up
-to 1.0.11 used their own version as the protocol name, so they only talk to
-themselves. Updates are still automatic, so everyone gets new features.
+## Practical discoveries
 
-## Research and findings
-
-These are things we learned while building it, most of them by measuring.
+Things I learned while building it, most of them by measuring.
 
 **BBR looked better on paper than at home.** QUIC normally uses Cubic
 congestion control, which treats every lost packet as a sign of overload
 and cuts the sending rate. On simulated lossy links **BBR**, which measures
 the real bandwidth and delay instead, did far better, so 1.1.0 used it.
-Between real PCs it lost more packets, so later versions went back to Cubic
-and the pre-1.1.0 network setup:
+Between real PCs it lost more packets, so 1.1.1 went back to Cubic and the
+pre-1.1.0 network setup, keeping the DHT as an extra way to find each other:
 
 | Simulated link | Cubic | BBR |
 |---|---|---|
@@ -133,12 +148,12 @@ encoder if the card still sends too much. The frame rate stays put. On a
 is useless. When frames start queuing, the sender briefly drops to 60% of
 the rate to clear the queue, rather than letting delay pile up.
 
-**Voice pops come from hard edges.** Every click we chased came from sound
+**Voice pops come from hard edges.** Every click I chased came from sound
 starting or stopping too sharply: the gate opening, a packet lost, the
 limiter reacting. The fix each time was a short fade. The gate looks 80 ms
 ahead and fades in before the word, so the start of a sentence is never cut.
 
-**Why we use the DHT and not a company's directory.** We compared how
+**Why I use the DHT and not a company's directory.** I compared how
 others solve "finding each other":
 
 - **Discord, Teams:** everything goes through their servers.

@@ -211,7 +211,8 @@ pub fn relaunch(replaced: Option<&Path>) -> Result<(), String> {
         }
     }
     let mut cmd = Command::new(&me);
-    cmd.args(&args).env(WAIT_PID, std::process::id().to_string());
+    cmd.args(&args)
+        .env(WAIT_PID, std::process::id().to_string());
     if let Some(old) = replaced {
         cmd.arg("--replace").arg(old);
     }

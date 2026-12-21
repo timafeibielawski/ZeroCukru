@@ -431,10 +431,13 @@ on_render(|card| {
   passphrase is entered. With no account on the PC, the sign-in screen looks
   for account files in Documents, Desktop, Downloads (also under OneDrive)
   and on USB sticks, and offers the newest one.
-- The icon is the pink "0" soda can from the logo art, cut out by
-  `app/assets/make_can_icon.py` (plain Python) into the `.ico` for the
-  installer, a `.res` linked into the exe and raw pixels for the window icon.
-  Inside the app the can is drawn in code (`theme::paint_can`).
+- The icon is the app's own can (`theme::paint_icon_can`, the same drawing as
+  the logo and the bouncing TV can), rendered at each icon size by the ignored
+  test `icon_shot` and packed by `app/assets/make_can_icon.py` (plain Python)
+  into the `.ico` for the installer, a `.res` linked into the exe and raw
+  pixels for the window icon:
+  `ZC_ICON_DIR=<folder> cargo test --release -p zerocukru --bin zerocukru icon_shot -- --ignored`
+  then `python app/assets/make_can_icon.py <folder>`.
 - Fonts are read from Windows at start: Verdana, Segoe UI and its icon font,
   Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Where one is
   missing, egui's own fonts stand in.

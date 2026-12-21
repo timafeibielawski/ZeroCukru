@@ -723,10 +723,51 @@ pub fn logo(ui: &mut Ui, size: f32) -> Response {
 /// Draws the can in `rect`. With `tint`, every part is that one colour, for
 /// the smeared copies of a bad tape.
 pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
+    can(p, rect, tint, false);
+}
+
+/// The same can for the app icon: less tilt and padding, so it fills the
+/// square. `make_can_icon.py` turns renders of this into the icon files.
+// Only the icon-rendering test draws it; the icon files are made from that.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn paint_icon_can(p: &egui::Painter, rect: Rect) {
+    can(p, rect, None, true);
+}
+
+/// Points of an arc, from `a0` to `a1` radians.
+fn arc(n: usize, a0: f32, a1: f32, f: impl Fn(f32) -> egui::Pos2) -> Vec<egui::Pos2> {
+    (0..=n)
+        .map(|i| f(a0 + (a1 - a0) * i as f32 / n as f32))
+        .collect()
+}
+
+/// Fills the band between two equally long lines of points; unlike a
+/// polygon it may curve either way.
+fn strip(p: &egui::Painter, a: &[egui::Pos2], b: &[egui::Pos2], color: Color32) {
+    let mut m = Mesh::default();
+    for (&x, &y) in a.iter().zip(b) {
+        m.colored_vertex(x, color);
+        m.colored_vertex(y, color);
+    }
+    for i in 0..(a.len().min(b.len()).saturating_sub(1)) as u32 {
+        let k = i * 2;
+        m.add_triangle(k, k + 1, k + 2);
+        m.add_triangle(k + 1, k + 3, k + 2);
+    }
+    p.add(Shape::mesh(m));
+}
+
+fn can(p: &egui::Painter, rect: Rect, tint: Option<Color32>, icon: bool) {
+    use std::f32::consts::{PI, TAU};
     let size = rect.width().min(rect.height());
-    let (w, h) = (size * 0.58, size * 0.86);
+    // Small: no halftone or speckles, a thicker outline, to stay crisp.
+    let small = size <= 32.0;
+    let (w, h, angle): (f32, f32, f32) = match (icon, small) {
+        (false, _) => (size * 0.60, size * 0.86, 0.13),
+        (true, true) => (size * 0.60, size * 0.92, 0.05),
+        (true, false) => (size * 0.58, size * 0.90, 0.11),
+    };
     let c = rect.center();
-    let angle: f32 = 0.13;
     let (sin, cos) = angle.sin_cos();
     // From can coordinates (-0.5..0.5 of its width and height) to the screen.
     let at = |x: f32, y: f32| {
@@ -737,61 +778,153 @@ pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
     let outline = col(Color32::from_rgb(10, 6, 8));
     let body = col(ACCENT_HOT);
     let shade = col(ACCENT_DEEP);
-    let label = col(Color32::from_rgb(14, 8, 10));
-    let shine = col(ROSE);
-    let line = (size * 0.06).max(1.2);
-
-    // The body: a neck that widens to the shoulders, then square sides with
-    // rounded feet. Convex, so one polygon each.
-    let shape = |grow: f32| -> Vec<egui::Pos2> {
-        let g = grow / w;
-        let gy = grow / h;
-        [
-            (-0.40 - g, -0.5 - gy),
-            (0.40 + g, -0.5 - gy),
-            (0.5 + g, -0.40),
-            (0.5 + g, 0.42),
-            (0.42 + g, 0.5 + gy),
-            (-0.42 - g, 0.5 + gy),
-            (-0.5 - g, 0.42),
-            (-0.5 - g, -0.40),
-        ]
-        .iter()
-        .map(|&(x, y)| at(x, y))
-        .collect()
+    let label = col(Color32::from_rgb(30, 8, 16));
+    let pink = col(ROSE);
+    let line = if small {
+        (size * 0.09).max(1.5)
+    } else {
+        (size * 0.045).max(1.2)
     };
-    p.add(Shape::convex_polygon(shape(line), outline, Stroke::NONE));
-    p.add(Shape::convex_polygon(shape(0.0), body, Stroke::NONE));
-    // Shadow down the left side, as a comic shades a cylinder.
+    let thin = Stroke::new((line * 0.6).max(1.0), outline);
+
+    // The silhouette: a cylinder with an elliptical lid and foot, grown by
+    // `g` pixels for the outline. Convex, so one polygon.
+    let rim = 0.10;
+    let sil = |g: f32| -> Vec<egui::Pos2> {
+        let (gx, gy) = (g / w, g / h);
+        let mut v = arc(16, 0.0, PI, |t| {
+            at(-(0.5 + gx) * t.cos(), -0.40 - (rim + gy) * t.sin())
+        });
+        v.extend(arc(16, 0.0, PI, |t| {
+            at((0.5 + gx) * t.cos(), 0.40 + (rim + gy) * t.sin())
+        }));
+        v
+    };
+    p.add(Shape::convex_polygon(sil(line), outline, Stroke::NONE));
+    p.add(Shape::convex_polygon(sil(0.0), body, Stroke::NONE));
+
+    // The lid: a light rim ring round a sunken top.
+    let lid = |rx: f32, ry: f32, y: f32| arc(24, 0.0, TAU, |t| at(rx * t.cos(), y + ry * t.sin()));
     p.add(Shape::convex_polygon(
-        vec![at(-0.5, -0.40), at(-0.34, -0.40), at(-0.34, 0.46), at(-0.42, 0.5), at(-0.5, 0.42)],
+        lid(0.5, rim, -0.40),
+        pink,
+        Stroke::NONE,
+    ));
+    p.add(Shape::convex_polygon(
+        lid(0.36, 0.06, -0.41),
         shade,
         Stroke::NONE,
     ));
-    // The shine down the right.
+    if !small {
+        p.add(Shape::closed_line(lid(0.36, 0.06, -0.41), thin));
+        // The ridge under the lid.
+        let ridge = arc(20, 0.0, PI, |t| at(0.5 * t.cos(), -0.33 + rim * t.sin()));
+        p.add(Shape::line(ridge, thin));
+    }
+    // The lid's front edge.
+    let edge = arc(20, 0.0, PI, |t| at(0.5 * t.cos(), -0.40 + rim * t.sin()));
+    p.add(Shape::line(edge, thin));
+
+    // Shadow down the left and along the foot, as a comic shades a cylinder.
+    let wall: Vec<_> = (0..=8)
+        .map(|i| at(-0.5, -0.38 + 0.78 * i as f32 / 8.0))
+        .collect();
+    let inner: Vec<_> = (0..=8)
+        .map(|i| {
+            let t = i as f32 / 8.0;
+            at(-0.40 + 0.04 * (t * PI).sin(), -0.38 + 0.78 * t)
+        })
+        .collect();
+    strip(p, &wall, &inner, shade);
+    let foot = |y: f32| arc(20, 0.0, PI, move |t| at(0.5 * t.cos(), y + rim * t.sin()));
+    strip(p, &foot(0.40), &foot(0.33), shade);
+
+    if !small {
+        // Halftone dots: the left side and above the foot, fading inwards.
+        for row in 0..14 {
+            let y = -0.30 + 0.047 * row as f32;
+            for k in 0..4 {
+                let x = -0.38 + 0.065 * k as f32 + if row % 2 == 0 { 0.0 } else { 0.03 };
+                let r = (0.024 - 0.005 * k as f32) * w;
+                if r > 0.3 {
+                    p.circle_filled(at(x, y), r, shade);
+                }
+            }
+        }
+        for row in 0..3 {
+            let y = 0.31 - 0.04 * row as f32;
+            for k in 0..14 {
+                let x = -0.36 + 0.055 * k as f32 + if row % 2 == 0 { 0.0 } else { 0.027 };
+                let r = (0.02 - 0.006 * row as f32) * w;
+                p.circle_filled(at(x, y), r, shade);
+            }
+        }
+    }
+
+    // The shine down the right, and a dash under it.
     p.add(Shape::convex_polygon(
-        vec![at(0.28, -0.36), at(0.36, -0.36), at(0.36, 0.40), at(0.28, 0.40)],
-        shine,
+        vec![
+            at(0.38, -0.28),
+            at(0.42, -0.24),
+            at(0.42, 0.22),
+            at(0.38, 0.26),
+            at(0.34, 0.22),
+            at(0.34, -0.24),
+        ],
+        pink,
         Stroke::NONE,
     ));
-    // The lid and the rims.
-    let thin = Stroke::new(line * 0.7, outline);
-    p.line_segment([at(-0.45, -0.40), at(0.45, -0.40)], thin);
-    p.line_segment([at(-0.30, -0.46), at(0.30, -0.46)], thin);
-    p.line_segment([at(-0.47, 0.42), at(0.47, 0.42)], thin);
-    // The dark label, and the 0 on it.
     p.add(Shape::convex_polygon(
-        vec![at(-0.40, -0.27), at(0.40, -0.27), at(0.40, 0.32), at(-0.40, 0.32)],
-        label,
+        vec![
+            at(0.38, 0.30),
+            at(0.41, 0.33),
+            at(0.38, 0.36),
+            at(0.35, 0.33),
+        ],
+        pink,
         Stroke::NONE,
     ));
-    let font = FontId::new(h * 0.62, masthead());
-    let galley = p.layout_no_wrap("0".into(), font, body);
-    let pos = at(0.0, 0.025) - galley.size() / 2.0;
-    p.add(
-        TextShape::new(pos, galley, body)
-            .with_angle_and_anchor(angle + 0.18, Align2::CENTER_CENTER),
-    );
+
+    // The dark label, curved round the can, and the 0 on it.
+    let sag = |x: f32, y: f32| y + 0.035 * (1.0 - (x / 0.32) * (x / 0.32));
+    let xs: Vec<f32> = (0..=10).map(|i| -0.32 + 0.064 * i as f32).collect();
+    let top: Vec<_> = xs.iter().map(|&x| at(x, sag(x, -0.26))).collect();
+    let bottom: Vec<_> = xs.iter().map(|&x| at(x, sag(x, 0.30))).collect();
+    strip(p, &top, &bottom, label);
+    p.add(Shape::line(top.clone(), thin));
+    p.add(Shape::line(bottom.clone(), thin));
+    p.line_segment([top[0], bottom[0]], thin);
+    p.line_segment([top[10], bottom[10]], thin);
+
+    // A big italic 0: a leaning ring, with a thin dark outline.
+    let (cx, cy) = (0.0, 0.045);
+    let ring = |rx: f32, ry: f32| -> Vec<egui::Pos2> {
+        arc(28, 0.0, TAU, |t| {
+            let y = ry * t.sin();
+            at(cx + rx * t.cos() - 0.12 * y, cy + y)
+        })
+    };
+    let (out_r, in_r) = (ring(0.205, 0.215), ring(0.105, 0.150));
+    strip(p, &out_r, &in_r, pink);
+    let edge = Stroke::new((line * 0.5).max(1.0), outline);
+    if !small {
+        p.add(Shape::line(out_r.clone(), edge));
+        p.add(Shape::line(in_r.clone(), edge));
+    }
+    if !small {
+        // Sparkle in the fill.
+        for i in 0..22 {
+            let k = 0.28 + 0.44 * (i as f32 * 0.618).fract();
+            let (po, pi) = (out_r[(i * 5) % 28], in_r[(i * 5) % 28]);
+            let pos = pi + (po - pi) * k;
+            let (r, tone) = if i % 3 == 0 {
+                (size * 0.011, col(Color32::from_rgb(255, 238, 244)))
+            } else {
+                (size * 0.008, body)
+            };
+            p.circle_filled(pos, r.max(0.5), tone);
+        }
+    }
 }
 
 /// "ZEROCUKRU" in the masthead face, with the katakana under it.
@@ -925,7 +1058,13 @@ pub fn audio_screen(p: &egui::Painter, rect: Rect, title: &str, playing: bool, t
         );
     }
     if !playing {
-        osd(p, rect.min + vec2(28.0, 30.0), Align2::LEFT_CENTER, "LOADING", 15.0);
+        osd(
+            p,
+            rect.min + vec2(28.0, 30.0),
+            Align2::LEFT_CENTER,
+            "LOADING",
+            15.0,
+        );
     }
 }
 
@@ -971,7 +1110,6 @@ pub fn stop_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     })
     .inner
 }
-
 
 /// A round button, filled with `on_fill` while switched on.
 pub fn toggle(ui: &mut Ui, on: bool, on_fill: Color32, text: &str) -> Response {
@@ -1212,7 +1350,11 @@ pub fn viewer_eye(ui: &mut Ui, height: f32) -> Response {
         let t = i as f32 / n as f32 * std::f32::consts::PI;
         pos2(c.x + hw * t.cos(), c.y + hh * t.sin().powf(0.8))
     }));
-    p.add(Shape::convex_polygon(lid, PAPER, Stroke::new(1.5, Color32::BLACK)));
+    p.add(Shape::convex_polygon(
+        lid,
+        PAPER,
+        Stroke::new(1.5, Color32::BLACK),
+    ));
     p.circle_filled(c, hh * 0.78, Color32::BLACK);
     p.text(
         c,
@@ -1319,27 +1461,36 @@ pub fn snow(p: &egui::Painter, rect: Rect, time: f64, strength: f32) {
 /// shadow.
 pub fn osd(p: &egui::Painter, at: Pos2, align: egui::Align2, text: &str, size: f32) {
     let font = FontId::monospace(size);
-    p.text(at + vec2(2.0, 2.0), align, text, font.clone(), Color32::from_black_alpha(140));
+    p.text(
+        at + vec2(2.0, 2.0),
+        align,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(140),
+    );
     p.text(at, align, text, font, OSD_GREEN);
 }
 
 /// The VCR's green, see-through so it sits on the picture, not over it.
 const OSD_GREEN: Color32 = Color32::from_rgba_premultiplied(102, 153, 102, 153);
 
-/// The VCR readout in the picture's corners: PLAY and how long the stream
+/// The VCR readout in the picture's corners: REC and how long the stream
 /// has run, or STOP and zeros with nothing on.
 pub fn tape_counter(p: &egui::Painter, rect: Rect, secs: Option<u64>, time: f64) {
     let at = rect.min + vec2(28.0, 30.0);
     match secs {
         Some(_) => {
+            // The red dot blinks like a camcorder's.
             if (time * 1.2).fract() < 0.6 {
-                p.add(egui::Shape::convex_polygon(
-                    vec![at + vec2(0.0, -7.0), at + vec2(0.0, 7.0), at + vec2(11.0, 0.0)],
-                    OSD_GREEN,
-                    Stroke::NONE,
-                ));
+                p.circle_filled(at + vec2(5.0, 0.0), 6.0, LIVE_RED);
             }
-            osd(p, at + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, "PLAY", 15.0);
+            osd(
+                p,
+                at + vec2(18.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                "REC",
+                15.0,
+            );
         }
         None => {
             p.rect_filled(
@@ -1347,7 +1498,13 @@ pub fn tape_counter(p: &egui::Painter, rect: Rect, secs: Option<u64>, time: f64)
                 0.0,
                 OSD_GREEN,
             );
-            osd(p, at + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, "STOP", 15.0);
+            osd(
+                p,
+                at + vec2(18.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                "STOP",
+                15.0,
+            );
         }
     }
     let n = secs.unwrap_or(0);
@@ -1360,6 +1517,38 @@ pub fn tape_counter(p: &egui::Painter, rect: Rect, secs: Option<u64>, time: f64)
     );
 }
 
+/// "1:05" or "1:02:03".
+pub fn clock(ms: u64) -> String {
+    let n = ms / 1000;
+    if n >= 3600 {
+        format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+    } else {
+        format!("{}:{:02}", n / 60, n % 60)
+    }
+}
+
+/// A progress track with the time played and the total (just the time
+/// played when the length isn't known). Not seekable: the preview decoder
+/// only plays forward.
+pub fn time_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64) {
+    let text = if len_ms > 0 {
+        format!("{} / {}", clock(pos_ms.min(len_ms)), clock(len_ms))
+    } else {
+        clock(pos_ms)
+    };
+    ui.label(RichText::new(text).small().color(MUTED));
+    let (track, _) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(40.0), 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(track, 4.0, QUIET);
+    if len_ms > 0 {
+        let done = (pos_ms as f32 / len_ms as f32).clamp(0.0, 1.0);
+        let mut filled = track;
+        filled.set_width(track.width() * done);
+        p.rect_filled(filled, 4.0, ACCENT_HOT);
+    }
+}
+
 /// The idle screen's tape and tube: snow, scanlines, a rolling tracking
 /// band with colour fringes, a dark vignette and the VCR's readout.
 pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
@@ -1367,8 +1556,8 @@ pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
     // The tracking band rolls down the picture.
     let band_h = 22.0;
     let y = rect.top() + ((time * 0.18).fract() as f32) * (rect.height() + band_h) - band_h;
-    let band = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h))
-        .intersect(rect);
+    let band =
+        Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h)).intersect(rect);
     if band.is_positive() {
         p.rect_filled(band, 0.0, Color32::from_white_alpha(4));
         snow(p, band, time + 0.5, 0.25);
@@ -1386,7 +1575,11 @@ pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
     // Scanlines.
     let mut sy = rect.top();
     while sy < rect.bottom() {
-        p.hline(rect.x_range(), sy, Stroke::new(1.0, Color32::from_black_alpha(40)));
+        p.hline(
+            rect.x_range(),
+            sy,
+            Stroke::new(1.0, Color32::from_black_alpha(40)),
+        );
         sy += 3.0;
     }
     // The tube's dark corners.
@@ -1412,6 +1605,10 @@ pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
         let w = rect.width() * (1.0 - age / 0.15);
         let line = Rect::from_center_size(rect.center(), vec2(w, 3.0));
         p.rect_filled(line, 0.0, Color32::WHITE);
-        p.rect_filled(line.expand2(vec2(0.0, 4.0)), 0.0, Color32::from_white_alpha(40));
+        p.rect_filled(
+            line.expand2(vec2(0.0, 4.0)),
+            0.0,
+            Color32::from_white_alpha(40),
+        );
     }
 }

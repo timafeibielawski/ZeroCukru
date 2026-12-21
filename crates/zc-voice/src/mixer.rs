@@ -227,9 +227,7 @@ impl Mixer {
                         ),
                         TrackKind::Radio => (radio_volume, &mut out, deafened),
                         // A file played here goes quiet with the stream's mute.
-                        TrackKind::Preview => {
-                            (radio_volume, &mut out, deafened || screen_muted)
-                        }
+                        TrackKind::Preview => (radio_volume, &mut out, deafened || screen_muted),
                         TrackKind::Screen => (screen_volume, &mut out, screen_muted),
                     };
                     let (gl, gr) = match key.kind {
@@ -335,7 +333,10 @@ mod tests {
         m.voice_volume = 0.5;
         m.peer_voice_volume.insert(peer, 2.0);
         assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 1.0);
-        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &[8; 32]), 0.5);
+        assert_eq!(
+            voice_gain(m.voice_volume, &m.peer_voice_volume, &[8; 32]),
+            0.5
+        );
     }
 
     #[test]

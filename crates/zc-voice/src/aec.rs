@@ -187,10 +187,7 @@ impl EchoCanceller {
         // A square-root Hann window: windowed twice (analysis and
         // synthesis) at 50% overlap it adds back up to exactly one.
         let window = (0..2 * BLOCK)
-            .map(|i| {
-                (std::f32::consts::PI * (i as f32 + 0.5) / (2 * BLOCK) as f32)
-                    .sin()
-            })
+            .map(|i| (std::f32::consts::PI * (i as f32 + 0.5) / (2 * BLOCK) as f32).sin())
             .collect();
         Self {
             fwd,
@@ -434,7 +431,12 @@ impl EchoCanceller {
         let sdd: f32 = near.iter().map(|v| v * v).sum();
         let see0: f32 = e.iter().map(|v| v * v).sum();
         let sff: f32 = fe.iter().map(|v| v * v).sum();
-        let dbf: f32 = y.iter().zip(&fy).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() + 1.0;
+        let dbf: f32 = y
+            .iter()
+            .zip(&fy)
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            + 1.0;
         let diff = sff - see0;
         self.davg1 = 0.6 * self.davg1 + 0.4 * diff;
         self.davg2 = 0.85 * self.davg2 + 0.15 * diff;
@@ -460,7 +462,11 @@ impl EchoCanceller {
         // Something went badly wrong (the output much louder than the mic
         // for a quarter second, or numbers blew up): start over.
         let sane = sff.is_finite() && see0.is_finite() && sff < n * 1e9;
-        self.worse = if sff > sdd + n * 1e4 { self.worse + 1 } else { 0 };
+        self.worse = if sff > sdd + n * 1e4 {
+            self.worse + 1
+        } else {
+            0
+        };
         if !sane || self.worse > 50 {
             tracing::debug!("echo canceller reset");
             self.forget();
@@ -625,7 +631,11 @@ mod tests {
         let mut lp = 0.0f32;
         while out.len() < len {
             let syllable = (48.0 * (80.0 + 220.0 * next(&mut rng))) as usize;
-            let loud = if next(&mut rng) < 0.15 { 0.0 } else { 0.3 + next(&mut rng) };
+            let loud = if next(&mut rng) < 0.15 {
+                0.0
+            } else {
+                0.3 + next(&mut rng)
+            };
             for i in 0..syllable {
                 let shape = (std::f32::consts::PI * i as f32 / syllable as f32).sin();
                 lp = 0.85 * lp + 0.15 * (next(&mut rng) - 0.5);
@@ -693,7 +703,11 @@ mod tests {
             out[r.clone()].copy_from_slice(&mic);
             if (b + 1) % 200 == 0 && std::env::var("AEC_TRACE").is_ok() {
                 let s = (b + 1 - 200) * BLOCK..(b + 1) * BLOCK;
-                let d: Vec<f32> = echo[s.clone()].iter().zip(&near[s.clone()]).map(|(a, b)| a + b).collect();
+                let d: Vec<f32> = echo[s.clone()]
+                    .iter()
+                    .zip(&near[s.clone()])
+                    .map(|(a, b)| a + b)
+                    .collect();
                 eprintln!(
                     "t={:.1}s erle {:.1} dB adapted {} leak {:.3} delay {} ms",
                     (b + 1) as f32 * BLOCK as f32 / 48000.0,
@@ -737,7 +751,13 @@ mod tests {
         let echo = convolve(far, &room(48 * 80, 48 * 60));
         let half = len / 2;
         let near: Vec<f32> = (0..len)
-            .map(|i| if i >= half { speech[(i + 48_000 * 3) % len] * 0.5 } else { 0.0 })
+            .map(|i| {
+                if i >= half {
+                    speech[(i + 48_000 * 3) % len] * 0.5
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let mut aec = EchoCanceller::new();
         let mut out = vec![0.0f32; len];
@@ -745,15 +765,29 @@ mod tests {
         let mut worst = std::time::Duration::ZERO;
         for b in 0..len / BLOCK {
             let r = b * BLOCK..(b + 1) * BLOCK;
-            let mut mic: Vec<f32> = echo[r.clone()].iter().zip(&near[r.clone()]).map(|(e, n)| e + n).collect();
+            let mut mic: Vec<f32> = echo[r.clone()]
+                .iter()
+                .zip(&near[r.clone()])
+                .map(|(e, n)| e + n)
+                .collect();
             let t = std::time::Instant::now();
             aec.process(&mut mic, &far[r.clone()]);
             worst = worst.max(t.elapsed());
             out[r.clone()].copy_from_slice(&mic);
             if (b + 1) % 200 == 0 && std::env::var("AEC_TRACE").is_ok() {
                 let s = (b + 1 - 200) * BLOCK..(b + 1) * BLOCK;
-                let d: Vec<f32> = echo[s.clone()].iter().zip(&near[s.clone()]).map(|(a, b)| a + b).collect();
-                eprintln!("t={:.0}s in/out {:.1} dB leak {:.3} delay {}", (b + 1) as f32 / 200.0, 10.0 * (energy(&d) / energy(&out[s])).log10(), aec.leak, aec.delay_ms());
+                let d: Vec<f32> = echo[s.clone()]
+                    .iter()
+                    .zip(&near[s.clone()])
+                    .map(|(a, b)| a + b)
+                    .collect();
+                eprintln!(
+                    "t={:.0}s in/out {:.1} dB leak {:.3} delay {}",
+                    (b + 1) as f32 / 200.0,
+                    10.0 * (energy(&d) / energy(&out[s])).log10(),
+                    aec.leak,
+                    aec.delay_ms()
+                );
             }
         }
         let per_block = started.elapsed() / (len / BLOCK) as u32;

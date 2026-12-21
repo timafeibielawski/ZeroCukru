@@ -215,7 +215,8 @@ mod tests {
     /// against the loudest real one, for a decoder of `channels`.
     fn conceal_ratio(channels: i32, su: Setup) -> (f32, f32) {
         let mut err = 0;
-        let enc = unsafe { unsafe_opus::opus_encoder_create(SAMPLE_RATE as i32, 1, su.app, &mut err) };
+        let enc =
+            unsafe { unsafe_opus::opus_encoder_create(SAMPLE_RATE as i32, 1, su.app, &mut err) };
         assert!(!enc.is_null() && err == unsafe_opus::OPUS_OK);
         unsafe {
             opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_BITRATE_REQUEST, su.bitrate);
@@ -226,14 +227,21 @@ mod tests {
                 opus_encoder_ctl!(enc, unsafe_opus::OPUS_SET_BANDWIDTH_REQUEST, b);
             }
         }
-        let st = unsafe { unsafe_opus::opus_decoder_create(SAMPLE_RATE as i32, channels, &mut err) };
+        let st =
+            unsafe { unsafe_opus::opus_decoder_create(SAMPLE_RATE as i32, channels, &mut err) };
         assert!(!st.is_null() && err == unsafe_opus::OPUS_OK);
         let signal = voiced(FRAME * 60);
         let (mut real, mut guess) = (0f32, 0f32);
         for (i, f) in signal.chunks(FRAME).enumerate() {
             let mut pkt = vec![0u8; MAX_PACKET];
             let n = unsafe {
-                unsafe_opus::opus_encode_float(enc, f.as_ptr(), FRAME as i32, pkt.as_mut_ptr(), pkt.len() as i32)
+                unsafe_opus::opus_encode_float(
+                    enc,
+                    f.as_ptr(),
+                    FRAME as i32,
+                    pkt.as_mut_ptr(),
+                    pkt.len() as i32,
+                )
             };
             assert!(n > 0);
             pkt.truncate(n as usize);
@@ -284,19 +292,50 @@ mod tests {
         let variants = [
             Setup { lose: 9, ..base },
             Setup { lose: 40, ..base },
-            Setup { lose: 9, fec: 0, dtx: 0, ..base },
-            Setup { lose: 9, bandwidth: Some(1103), ..base },
-            Setup { lose: 9, bandwidth: Some(1101), ..base },
-            Setup { lose: 9, bitrate: 16_000, ..base },
-            Setup { lose: 9, bitrate: 64_000, ..base },
-            Setup { lose: 9, app: audio, ..base },
+            Setup {
+                lose: 9,
+                fec: 0,
+                dtx: 0,
+                ..base
+            },
+            Setup {
+                lose: 9,
+                bandwidth: Some(1103),
+                ..base
+            },
+            Setup {
+                lose: 9,
+                bandwidth: Some(1101),
+                ..base
+            },
+            Setup {
+                lose: 9,
+                bitrate: 16_000,
+                ..base
+            },
+            Setup {
+                lose: 9,
+                bitrate: 64_000,
+                ..base
+            },
+            Setup {
+                lose: 9,
+                app: audio,
+                ..base
+            },
         ];
         for (i, v) in variants.into_iter().enumerate() {
             let (real, guess) = conceal_ratio(2, v);
             // Frames after a loss come out of the same decoder: both the made-up
             // ones and the real ones stay near what the same packets give intact.
-            assert!(guess < clean * 2.0, "variant {i}: concealed {guess} vs {clean}");
-            assert!(real < clean * 2.0, "variant {i}: after a loss {real} vs {clean}");
+            assert!(
+                guess < clean * 2.0,
+                "variant {i}: concealed {guess} vs {clean}"
+            );
+            assert!(
+                real < clean * 2.0,
+                "variant {i}: after a loss {real} vs {clean}"
+            );
         }
     }
 

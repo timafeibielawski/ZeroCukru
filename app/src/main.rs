@@ -11,7 +11,7 @@ use eframe::egui;
 #[cfg(windows)]
 fn already_running() -> bool {
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     static INSTANCE: OnceLock<isize> = OnceLock::new();

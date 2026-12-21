@@ -180,6 +180,7 @@ impl RateControl {
         }
     }
 
+    #[cfg(test)]
     pub fn rate(&self) -> u32 {
         self.rate
     }
@@ -215,7 +216,8 @@ impl RateControl {
                         .clamp(Duration::from_millis(400), Duration::from_secs(2));
                     let bps = carried(span);
                     if bps > 0.0 {
-                        let target = ((bps * AIM / nominal_bps as f64 * 1000.0) as u32).max(self.min);
+                        let target =
+                            ((bps * AIM / nominal_bps as f64 * 1000.0) as u32).max(self.min);
                         self.limit = Some((target, now));
                         // Frames are late while what was already on its way
                         // drains, even at a bitrate the link carries: only
@@ -224,8 +226,8 @@ impl RateControl {
                         // draining: leave the link room to clear it. The
                         // limit stays where it was, so recovery climbs back
                         // to the aim once it is clear.
-                        let drain = ((bps * DRAIN_AIM / nominal_bps as f64 * 1000.0) as u32)
-                            .max(self.min);
+                        let drain =
+                            ((bps * DRAIN_AIM / nominal_bps as f64 * 1000.0) as u32).max(self.min);
                         if now - since >= DRAIN_AFTER && self.rate > drain {
                             self.rate = drain;
                         } else if self.rate > target + target / 20 {
@@ -369,7 +371,7 @@ mod tests {
     fn a_few_frames_held_up_by_retransmissions_do_not_cost_picture_quality() {
         // 1 frame in 5 comes back 300 ms late, as after a lost packet.
         let slow = |f: u32| {
-            if f % 5 == 0 {
+            if f.is_multiple_of(5) {
                 Duration::from_millis(300)
             } else {
                 Duration::ZERO
@@ -382,7 +384,13 @@ mod tests {
     #[test]
     fn a_link_that_drops_below_the_bitrate_is_followed_within_seconds() {
         // 20 Mbit/s, then 2.5 from the 5th second to the 25th, then back.
-        let cap = |t: f64| if (5.0..25.0).contains(&t) { 2.5e6 } else { 20e6 };
+        let cap = |t: f64| {
+            if (5.0..25.0).contains(&t) {
+                2.5e6
+            } else {
+                20e6
+            }
+        };
         let (rates, delays) = run(45, cap, 80, none, false);
         let (old_rates, old_delays) = run(45, cap, 80, none, true);
         println!("new rates a second: {rates:?}");

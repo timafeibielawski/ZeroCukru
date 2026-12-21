@@ -10,8 +10,8 @@ pub mod theme;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{Rect, 
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText,
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Rect, RichText,
     ScrollArea, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Vec2, pos2,
 };
 use zerocukru::Args;
@@ -124,6 +124,9 @@ const TICKER: &str = "\u{2605} zero sugar \u{00B7} all fizz \u{2605} no servers,
 no snooping \u{2605} talk \u{00B7} stream \u{00B7} share files \u{2605} straight from your PC to \
 your friends' \u{2605} best enjoyed ice cold \u{2605}";
 
+/// A decoded picture (width, height, RGBA) or why it failed.
+type PreviewResult = Result<(usize, usize, Vec<u8>), String>;
+
 pub struct Gui {
     backend: Handle,
     /// What the last click asked the backend to do, for tests.
@@ -174,6 +177,8 @@ pub struct Gui {
     player_rect: Rect,
     /// Voices we silenced in the mixer, with the volume to give back.
     peer_muted: std::collections::HashMap<[u8; 32], f32>,
+    /// Whose controls the mixer shows: a member's id; none means you.
+    mixer_pick: Option<String>,
     /// The remote's power: the player shows nothing until it is back on.
     tv_off: bool,
     /// The audio file playing in the player: its name, when we asked for
@@ -190,7 +195,7 @@ pub struct Gui {
     /// Our own stream, as the preview shows it.
     preview_tex: Option<(u64, TextureHandle)>,
     file_preview: Option<String>,
-    file_preview_rx: Option<std::sync::mpsc::Receiver<Result<(usize, usize, Vec<u8>), String>>>,
+    file_preview_rx: Option<std::sync::mpsc::Receiver<PreviewResult>>,
     file_preview_data: Option<(String, Vec<u8>)>,
     file_preview_tex: Option<TextureHandle>,
     file_preview_error: Option<String>,
@@ -201,6 +206,7 @@ pub struct Gui {
     file_video_error: Option<String>,
     file_video_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     file_video_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    file_video_progress: std::sync::Arc<VideoProgress>,
     fullscreen: bool,
     asked_name: bool,
     /// Account files found on this PC, for the sign-in screen.
@@ -339,7 +345,9 @@ impl Gui {
             remote_offset: Vec2::ZERO,
             player_rect: Rect::NOTHING,
             peer_muted: Default::default(),
-            tv_off: false,
+            mixer_pick: None,
+            // The TV starts in standby; the remote's ON key tunes the first stream.
+            tv_off: true,
             audio: None,
             pip: false,
             diagnostics: false,
@@ -359,6 +367,7 @@ impl Gui {
             file_video_error: None,
             file_video_stop: None,
             file_video_paused: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            file_video_progress: Default::default(),
             fullscreen: false,
             asked_name: false,
             found: Vec::new(),
@@ -425,12 +434,17 @@ impl Gui {
                 ctx.request_repaint_after(Duration::from_secs(5));
             }
         }
-        if matches!(self.update, Update::Idle | Update::UpToDate | Update::Failed(_))
-            && self.update_checked.elapsed() >= UPDATE_EVERY
+        if matches!(
+            self.update,
+            Update::Idle | Update::UpToDate | Update::Failed(_)
+        ) && self.update_checked.elapsed() >= UPDATE_EVERY
         {
             self.check_updates_now(ctx);
         }
-        if matches!(self.update, Update::UpToDate | Update::Failed(_) | Update::Idle) {
+        if matches!(
+            self.update,
+            Update::UpToDate | Update::Failed(_) | Update::Idle
+        ) {
             ctx.request_repaint_after(UPDATE_EVERY);
         }
         match &self.update {
@@ -509,6 +523,10 @@ impl Gui {
         #[cfg(test)]
         {
             self.last_command = Some(line.clone());
+        }
+        // Asking to watch something turns the TV on.
+        if line.starts_with("/watch ") {
+            self.tv_off = false;
         }
         self.backend.send(ToBackend::Command(line));
     }
@@ -1197,7 +1215,15 @@ impl Gui {
                                 .on_hover_text("Restart ZeroCukru")
                                 .clicked()
                             {
-                                match update::relaunch(None) {
+                                // In tests the "app" is the test runner: starting
+                                // it again would rerun the test, which clicks
+                                // Refresh again, without end.
+                                let restart = if cfg!(test) {
+                                    Ok(())
+                                } else {
+                                    update::relaunch(None)
+                                };
+                                match restart {
                                     Ok(()) => {
                                         self.quit_now = true;
                                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1371,10 +1397,7 @@ impl Gui {
                 continue;
             }
             r.context_menu(|ui| {
-                if ui
-                    .button(theme::with_icon(icon::EDIT, "Rename…"))
-                    .clicked()
-                {
+                if ui.button(theme::with_icon(icon::EDIT, "Rename…")).clicked() {
                     rename = Some((c.number, c.name.clone()));
                     ui.close();
                 }
@@ -1430,15 +1453,23 @@ impl Gui {
         if in_voice.is_empty() {
             ui.label(RichText::new("Nobody is in voice.").color(theme::MUTED));
         }
+        let picked = self.mixer_target().map(|m| m.id);
         for m in &in_voice {
-            ui.horizontal(|ui| {
+            let slot = ui.painter().add(egui::Shape::Noop);
+            let row = ui.horizontal(|ui| {
                 let talking = if m.me {
                     self.snapshot.in_call && !muted && mic > TALK_LEVEL
                 } else {
                     levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL)
                 };
                 theme::avatar(ui, &m.name, 24.0, talking);
-                ui.add(egui::Label::new(&m.name).truncate());
+                let name = RichText::new(&m.name);
+                let name = if talking {
+                    name.color(theme::TALKING)
+                } else {
+                    name
+                };
+                ui.add(egui::Label::new(name).truncate());
                 if !m.me
                     && let Some(link) = self.media.as_ref().and_then(|x| x.link(&m.key))
                 {
@@ -1467,6 +1498,34 @@ impl Gui {
                     }
                 }
             });
+            // Click a person to open their controls in the mixer.
+            let rect = row.response.rect.expand2(egui::vec2(4.0, 1.0));
+            let resp = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("voice-row", &m.id)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Show their controls in the mixer");
+            let selected = picked.as_deref() == Some(m.id.as_str());
+            if selected || resp.hovered() {
+                ui.painter().set(
+                    slot,
+                    egui::Shape::rect_filled(
+                        rect,
+                        4.0,
+                        if selected {
+                            theme::ACCENT_DEEP.gamma_multiply(0.55)
+                        } else {
+                            Color32::from_white_alpha(10)
+                        },
+                    ),
+                );
+            }
+            if resp.clicked() {
+                self.mixer_pick = Some(m.id.clone());
+            }
         }
         ui.add_space(8.0);
         if !self.snapshot.in_call {
@@ -1484,9 +1543,9 @@ impl Gui {
             }
             return;
         }
-        let Some(media) = self.media.clone() else {
+        if self.media.is_none() {
             return;
-        };
+        }
         let width = ui.available_width();
         theme::meter(ui, (mic * 6.0).min(1.0), width).on_hover_text("Your microphone");
         ui.add_space(4.0);
@@ -1497,13 +1556,6 @@ impl Gui {
             self.command("/voice off");
         }
         ui.add_space(4.0);
-        if let Some(v) = volume_slider(
-            ui,
-            RichText::new(theme::icon_or(icon::HEADPHONES, "voices")).color(theme::MUTED),
-            media.voice_volume(),
-        ) {
-            media.set_voice_volume(v);
-        }
         ui.label(
             RichText::new("Use headphones: echo cancellation is not in yet.")
                 .small()
@@ -1520,7 +1572,9 @@ impl Gui {
     fn main_layout(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         self.toolbar(ui);
         self.status_bar(ui);
-        let gutter = ((ui.available_width() - CONTENT_MAX) / 2.0).max(0.0).floor();
+        let gutter = ((ui.available_width() - CONTENT_MAX) / 2.0)
+            .max(0.0)
+            .floor();
         let empty = |ui: &mut egui::Ui, id: &'static str, right: bool| {
             let panel = if right {
                 egui::Panel::right(id)
@@ -1535,31 +1589,98 @@ impl Gui {
                 .show(ui, |_| {});
         };
         if gutter > 0.0 {
-            empty(ui, "gutter-right", true);
+            empty(ui, "gutter-left", false);
         }
         let stage = self.stage(ui, ui.available_width() - gutter);
         if gutter > 0.0 {
-            empty(ui, "gutter-left", false);
+            empty(ui, "gutter-right", true);
         }
         self.composer(ui);
         self.central(ui);
         self.remote(ui.ctx(), stage);
+        self.settings_overlay(ui.ctx());
         stage
     }
 
-    /// The right of the window: the art (with the call's mixer on it),
-    /// channels and voice, members, and under them the stream player.
+    /// Settings slide in from the right over the whole window, on a dimmed
+    /// backdrop. Esc, the close button or a click outside closes them.
+    fn settings_overlay(&mut self, ctx: &egui::Context) {
+        let open = self.tab == Tab::Settings;
+        let slide = ctx.animate_bool_with_time(egui::Id::unique("settings-slide"), open, 0.22);
+        if slide <= 0.0 {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let width = 460.0f32.min(screen.width());
+        let backdrop = egui::Area::new(egui::Id::unique("settings-backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha((170.0 * slide) as u8),
+                );
+                resp
+            });
+        let mut close = open && backdrop.inner.clicked();
+        let x = screen.right() - width * slide;
+        let panel = egui::Area::new(egui::Id::unique("settings-panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, screen.top()))
+            .show(ctx, |ui| {
+                theme::pin().show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(width - 26.0, screen.height() - 26.0));
+                    ui.set_max_size(Vec2::new(width - 26.0, screen.height() - 26.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Settings")
+                                .family(theme::serif())
+                                .size(20.0)
+                                .color(theme::HEADING),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button(theme::icon_or(icon::CLOSE, "Close"))
+                                .on_hover_text("Close settings (Esc)")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ScrollArea::vertical()
+                        .id_salt("settings")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.settings_page(ui));
+                });
+            });
+        // Above the floating remote, which is also a foreground layer.
+        ctx.move_to_top(backdrop.response.layer_id);
+        ctx.move_to_top(panel.response.layer_id);
+        if open && !self.fullscreen && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.tab = Tab::Chat;
+        }
+    }
+
+    /// The left of the window: members, channels and voice, the art (with
+    /// the call's mixer on it), and under them the stream player.
     /// Settings slide in over the top half.
     fn stage(&mut self, ui: &mut egui::Ui, total: f32) -> egui::Rect {
         let chat = (total * CHAT_SHARE).clamp(CHAT_MIN, CHAT_MAX);
         let width = (total - chat).max(360.0);
-        egui::Panel::right("stage")
+        egui::Panel::left("stage")
             .show_separator_line(false)
             .resizable(false)
             .exact_size(width)
             .frame(Frame::new().inner_margin(Margin {
-                left: 6,
-                right: 12,
+                left: 12,
+                right: 6,
                 top: 12,
                 bottom: 8,
             }))
@@ -1572,32 +1693,10 @@ impl Gui {
                 let top_h = (full.height() - player_h - 12.0)
                     .clamp(330.0, (full.height() - 220.0).max(330.0));
                 let top = Rect::from_min_size(full.min, Vec2::new(full.width(), top_h));
-                let bottom = Rect::from_min_max(
-                    egui::pos2(full.left(), top.bottom() + 12.0),
-                    full.max,
-                );
-                let slide = ui.ctx().animate_bool_with_time(
-                    egui::Id::unique("settings-slide"),
-                    self.tab == Tab::Settings,
-                    0.22,
-                );
-                if slide < 1.0 {
-                    let mut cols = ui.new_child(egui::UiBuilder::new().max_rect(top));
-                    self.stage_columns(&mut cols, top);
-                }
-                if slide > 0.0 {
-                    let at = egui::pos2(top.right() - top.width() * slide, top.top());
-                    let r = Rect::from_min_size(at, top.size());
-                    let mut s = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                    s.set_clip_rect(top);
-                    theme::pin().show(&mut s, |ui| {
-                        ui.set_min_size(r.size() - Vec2::splat(26.0));
-                        ScrollArea::vertical()
-                            .id_salt("settings")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.settings_page(ui));
-                    });
-                }
+                let bottom =
+                    Rect::from_min_max(egui::pos2(full.left(), top.bottom() + 12.0), full.max);
+                let mut cols = ui.new_child(egui::UiBuilder::new().max_rect(top));
+                self.stage_columns(&mut cols, top);
                 let mut p = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
                 self.player(&mut p, bottom);
                 ui.allocate_rect(full, Sense::hover());
@@ -1606,18 +1705,22 @@ impl Gui {
             .rect
     }
 
-    /// Art, channels and voice, members: three columns side by side.
+    /// Members, channels and voice, art: three columns side by side.
     fn stage_columns(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let gap = 10.0;
         let art_w = (rect.width() * 0.3).max(120.0);
         let rest = rect.width() - art_w - 2.0 * gap;
         let col_w = rest / 2.0;
-        let art = Rect::from_min_size(rect.min, Vec2::new(art_w, rect.height()));
+        // The members list is 22% slimmer than a plain column; the other
+        // two share what that frees.
+        let members_w = col_w * 0.78;
+        let freed = (col_w - members_w) / 2.0;
+        let members = Rect::from_min_size(rect.min, Vec2::new(members_w, rect.height()));
         let chans = Rect::from_min_size(
-            egui::pos2(art.right() + gap, rect.top()),
-            Vec2::new(col_w, rect.height()),
+            egui::pos2(members.right() + gap, rect.top()),
+            Vec2::new(col_w + freed, rect.height()),
         );
-        let members = Rect::from_min_max(egui::pos2(chans.right() + gap, rect.top()), rect.max);
+        let art = Rect::from_min_max(egui::pos2(chans.right() + gap, rect.top()), rect.max);
         self.art_column(ui, art);
         if self.snapshot.current.is_none() {
             return;
@@ -1659,7 +1762,13 @@ impl Gui {
     /// The eye and the rose; in a call, everyone's volume on top of it.
     fn art_column(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let p = ui.painter_at(rect);
-        theme::cover(&p, &theme::textures(ui.ctx()).eye, rect, Color32::WHITE, 0.2);
+        theme::cover(
+            &p,
+            &theme::textures(ui.ctx()).eye,
+            rect,
+            Color32::WHITE,
+            0.2,
+        );
         p.rect_stroke(
             rect,
             0.0,
@@ -1672,13 +1781,7 @@ impl Gui {
         let Some(media) = self.media.clone() else {
             return;
         };
-        let others: Vec<_> = self
-            .snapshot
-            .members
-            .iter()
-            .filter(|m| m.in_voice && !m.me)
-            .cloned()
-            .collect();
+        let target = self.mixer_target();
         let mixer = rect.shrink(10.0);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(mixer));
         Frame::new()
@@ -1689,88 +1792,126 @@ impl Gui {
                 ui.set_width(mixer.width() - 18.0);
                 ui.set_min_height(mixer.height() - 18.0);
                 theme::section(ui, "mixer");
-                // You: mute and deafen.
-                ui.horizontal(|ui| {
-                    let muted = media.muted();
-                    let glyph = if muted { icon::MIC_OFF } else { icon::MIC };
-                    if theme::toggle(ui, muted, theme::DANGER, &theme::icon_or(glyph, "mute"))
-                        .on_hover_text(if muted {
-                            "Unmute"
+                let Some(who) = target else {
+                    ui.label(
+                        RichText::new("Pick someone in voice.")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    return;
+                };
+                if who.me {
+                    // You: microphone, deafen and how loud everyone is.
+                    ui.label(
+                        RichText::new("You")
+                            .family(theme::semibold())
+                            .color(theme::HEADING),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let muted = media.muted();
+                        let glyph = if muted { icon::MIC_OFF } else { icon::MIC };
+                        if theme::toggle(ui, muted, theme::DANGER, &theme::icon_or(glyph, "mute"))
+                            .on_hover_text(if muted {
+                                "Unmute"
+                            } else {
+                                "Mute your microphone"
+                            })
+                            .clicked()
+                        {
+                            media.set_muted(!muted);
+                        }
+                        let deaf = media.deafened();
+                        let glyph = if deaf {
+                            icon::SPEAKER_OFF
                         } else {
-                            "Mute your microphone"
-                        })
-                        .clicked()
-                    {
-                        media.set_muted(!muted);
-                    }
-                    let deaf = media.deafened();
-                    let glyph = if deaf {
-                        icon::SPEAKER_OFF
-                    } else {
-                        icon::HEADPHONES
-                    };
-                    if theme::toggle(ui, deaf, theme::DANGER, &theme::icon_or(glyph, "deafen"))
-                        .on_hover_text(if deaf {
-                            "Hear everyone again"
-                        } else {
-                            "Deafen: hear nobody (and mute your mic)"
-                        })
-                        .clicked()
-                    {
-                        media.set_deafened(!deaf);
-                    }
-                    ui.label(RichText::new("you").small().color(theme::MUTED));
-                });
-                ui.add_space(6.0);
-                if others.is_empty() {
-                    ui.label(RichText::new("Just you so far.").small().color(theme::MUTED));
-                }
-                let levels = media.levels();
-                ScrollArea::vertical()
-                    .id_salt("mixer")
-                    .max_height(mixer.height() - 100.0)
-                    .show(ui, |ui| {
-                        for m in &others {
-                            let off = self.peer_muted.contains_key(&m.key);
-                            let talking = !off && levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL);
-                            ui.horizontal(|ui| {
-                                let glyph = if off { icon::SPEAKER_OFF } else { icon::SPEAKER };
-                                if theme::toggle(ui, off, theme::DANGER, &theme::icon_or(glyph, "mute"))
-                                    .on_hover_text(if off {
-                                        format!("Hear {} again", m.name)
-                                    } else {
-                                        format!("Mute {} (only for you)", m.name)
-                                    })
-                                    .clicked()
-                                {
-                                    match self.peer_muted.remove(&m.key) {
-                                        Some(v) => media.set_peer_voice_volume(m.key, v),
-                                        None => {
-                                            self.peer_muted
-                                                .insert(m.key, media.peer_voice_volume(&m.key));
-                                            media.set_peer_voice_volume(m.key, 0.0);
-                                        }
-                                    }
-                                }
-                                let name = RichText::new(&m.name).small();
-                                let name = if talking { name.color(theme::TALKING) } else { name };
-                                ui.add(egui::Label::new(name).truncate());
-                            });
-                            if !off
-                                && let Some(v) = volume_slider(
-                                    ui,
-                                    RichText::new(theme::icon_or(icon::SPEAKER, ""))
-                                        .small()
-                                        .color(theme::MUTED),
-                                    media.peer_voice_volume(&m.key),
-                                )
-                            {
-                                media.set_peer_voice_volume(m.key, v);
-                            }
-                            ui.add_space(4.0);
+                            icon::HEADPHONES
+                        };
+                        if theme::toggle(ui, deaf, theme::DANGER, &theme::icon_or(glyph, "deafen"))
+                            .on_hover_text(if deaf {
+                                "Hear everyone again"
+                            } else {
+                                "Deafen: hear nobody (and mute your mic)"
+                            })
+                            .clicked()
+                        {
+                            media.set_deafened(!deaf);
                         }
                     });
+                    ui.add_space(6.0);
+                    if let Some(v) = volume_slider(
+                        ui,
+                        RichText::new(theme::icon_or(icon::HEADPHONES, "voices"))
+                            .color(theme::MUTED),
+                        media.voice_volume(),
+                    ) {
+                        media.set_voice_volume(v);
+                    }
+                } else {
+                    let off = self.peer_muted.contains_key(&who.key);
+                    ui.horizontal(|ui| {
+                        theme::avatar(ui, &who.name, 24.0, false);
+                        let name = RichText::new(&who.name)
+                            .family(theme::semibold())
+                            .color(theme::HEADING);
+                        ui.add(egui::Label::new(name).truncate());
+                    });
+                    ui.add_space(4.0);
+                    let glyph = if off {
+                        icon::SPEAKER_OFF
+                    } else {
+                        icon::SPEAKER
+                    };
+                    if theme::toggle(
+                        ui,
+                        off,
+                        theme::DANGER,
+                        &theme::icon_or(glyph, "Mute for me"),
+                    )
+                    .on_hover_text(if off {
+                        format!("Hear {} again", who.name)
+                    } else {
+                        format!("Mute {} (only for you)", who.name)
+                    })
+                    .clicked()
+                    {
+                        match self.peer_muted.remove(&who.key) {
+                            Some(v) => media.set_peer_voice_volume(who.key, v),
+                            None => {
+                                self.peer_muted
+                                    .insert(who.key, media.peer_voice_volume(&who.key));
+                                media.set_peer_voice_volume(who.key, 0.0);
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if off { "Muted for you" } else { "Mute for me" })
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(6.0);
+                    if !off
+                        && let Some(v) = volume_slider(
+                            ui,
+                            RichText::new(theme::icon_or(icon::SPEAKER, "vol")).color(theme::MUTED),
+                            media.peer_voice_volume(&who.key),
+                        )
+                    {
+                        media.set_peer_voice_volume(who.key, v);
+                    }
+                }
             });
+    }
+
+    /// The person the mixer shows: the one picked in the voice list, or you
+    /// (also when the picked one has left voice).
+    fn mixer_target(&self) -> Option<zerocukru::app::MemberView> {
+        let in_voice = || self.snapshot.members.iter().filter(|m| m.in_voice);
+        self.mixer_pick
+            .as_ref()
+            .and_then(|id| in_voice().find(|m| &m.id == id))
+            .or_else(|| in_voice().find(|m| m.me))
+            .cloned()
     }
 
     /// The remote's power key. Off stops watching and closes any file;
@@ -1810,8 +1951,7 @@ impl Gui {
         if self.file_video.is_some() {
             self.stop_video_preview();
         }
-        if self.audio.take().is_some()
-            && self.media.as_ref().is_some_and(|m| m.local_previewing())
+        if self.audio.take().is_some() && self.media.as_ref().is_some_and(|m| m.local_previewing())
         {
             self.command("/preview stop");
         }
@@ -1848,7 +1988,7 @@ impl Gui {
         } else {
             self.audio.as_ref().map(|a| File::Audio(a.0.clone()))
         };
-        if file.is_some() || self.snapshot.watching.as_ref().map(|w| &w.1) != self.last_watch.as_ref() && self.snapshot.watching.is_some() {
+        if file.is_some() {
             self.tv_off = false;
         }
         let tv_off = self.tv_off;
@@ -1863,17 +2003,16 @@ impl Gui {
             (None, None) => None,
         };
         let (title, viewers) = match (&file, &watching, &sharing) {
-            (Some(File::Picture(t)), _, _) => (format!("Picture \u{2014} {}", shorten(t, 24)), None),
+            (Some(File::Picture(t)), _, _) => {
+                (format!("Picture \u{2014} {}", shorten(t, 24)), None)
+            }
             (Some(File::Video(t)), _, _) => (format!("Video \u{2014} {}", shorten(t, 24)), None),
             (Some(File::Audio(t)), _, _) => (format!("Audio \u{2014} {}", shorten(t, 24)), None),
             (None, Some((name, _)), _) => (
                 format!("Live \u{2014} {name}"),
                 streamer.as_ref().and_then(|m| m.viewers),
             ),
-            (None, None, Some((_, v))) => (
-                format!("Live \u{2014} {}", self.snapshot.me),
-                Some(*v),
-            ),
+            (None, None, Some((_, v))) => (format!("Live \u{2014} {}", self.snapshot.me), Some(*v)),
             (None, None, None) => ("Off air".to_string(), None),
         };
         let (title, viewers) = if tv_off && file.is_none() {
@@ -1899,7 +2038,11 @@ impl Gui {
             ui.painter().circle_filled(
                 dot.center(),
                 6.0,
-                if live { theme::ACCENT_HOT } else { theme::QUIET },
+                if live {
+                    theme::ACCENT_HOT
+                } else {
+                    theme::QUIET
+                },
             );
             ui.add(
                 egui::Label::new(
@@ -1934,7 +2077,11 @@ impl Gui {
                     self.set_fullscreen(ui.ctx(), true);
                 }
                 if let Some(v) = viewers {
-                    ui.label(RichText::new(v.to_string()).size(16.0).color(theme::HEADING));
+                    ui.label(
+                        RichText::new(v.to_string())
+                            .size(16.0)
+                            .color(theme::HEADING),
+                    );
                     theme::viewer_eye(ui, 14.0).on_hover_text(if v == 1 {
                         "1 person watching".to_string()
                     } else {
@@ -1944,13 +2091,14 @@ impl Gui {
             });
         });
         let line_y = ui.cursor().top() + 2.0;
-        ui.painter().hline(
-            inner.x_range(),
-            line_y,
-            Stroke::new(1.0, theme::NEON),
-        );
+        ui.painter()
+            .hline(inner.x_range(), line_y, Stroke::new(1.0, theme::NEON));
         ui.add_space(8.0);
-        let controls_h = if watching.is_some() || file.is_some() { 40.0 } else { 0.0 };
+        let controls_h = if watching.is_some() || file.is_some() {
+            40.0
+        } else {
+            0.0
+        };
         let room = Rect::from_min_max(
             egui::pos2(inner.left(), line_y + 8.0),
             egui::pos2(inner.right(), inner.bottom() - controls_h),
@@ -2100,6 +2248,13 @@ impl Gui {
                 {
                     m.set_radio_volume(v);
                 }
+                if matches!(f, File::Video(_)) {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let pos = self.file_video_progress.pos_ms.load(Relaxed);
+                    let len = self.file_video_progress.len_ms.load(Relaxed);
+                    theme::time_bar(ui, pos, len);
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
             });
             if close_file {
                 self.stop_files();
@@ -2135,10 +2290,7 @@ impl Gui {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button(theme::icon_or(icon::SETTINGS, "details"))
-                    .on_hover_text(format!(
-                        "{} fps. Click for the stream's numbers.",
-                        m.fps()
-                    ))
+                    .on_hover_text(format!("{} fps. Click for the stream's numbers.", m.fps()))
                     .clicked()
                 {
                     self.diagnostics = !self.diagnostics;
@@ -2170,14 +2322,15 @@ impl Gui {
     }
 
     /// Where the remote's bottom right corner starts: straddling the
-    /// player's top edge, under the members column, left of Invite.
+    /// player's top edge at the bottom right of the art column, just inside
+    /// the stage's right edge (the gap before the chat).
     fn remote_home(&self, stage: Rect) -> egui::Pos2 {
         let top = if self.player_rect.is_positive() {
             self.player_rect.top()
         } else {
             stage.center().y
         };
-        egui::pos2(stage.right() - 178.0, top + 100.0)
+        egui::pos2(stage.right() - 14.0, top + 100.0)
     }
 
     /// Each other member's channel number on the remote, from 1.
@@ -2201,14 +2354,16 @@ impl Gui {
             return;
         }
         let in_call = self.snapshot.in_call;
-        // Channels: the members you can watch now, in member order.
-        let live: Vec<zerocukru::app::MemberView> = self
+        // Channels: the members you can watch now, in the order they went on air.
+        let mut live: Vec<zerocukru::app::MemberView> = self
             .snapshot
             .members
             .iter()
             .filter(|m| !m.me && m.sharing.is_some() && (!m.sharing_private || in_call))
             .cloned()
             .collect();
+        // Earliest transmission first.
+        live.sort_by_key(|m| (m.live_since.is_none(), m.live_since));
         let watching = self.snapshot.watching.as_ref().map(|w| w.1.clone());
         let media = self.media.clone();
         let tv_off = self.tv_off;
@@ -2242,8 +2397,7 @@ impl Gui {
                 );
                 ui.multiply_opacity(0.3 + 0.7 * fade);
                 // The body first, so the keys on it win the clicks.
-                let (body, grip) =
-                    ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
+                let (body, grip) = ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
                 moved += grip.drag_delta();
                 if grip.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -2260,7 +2414,11 @@ impl Gui {
                     .as_shape(body, radius),
                 );
                 p.rect_filled(body, radius, Color32::from_rgb(38, 38, 41));
-                p.rect_filled(body.shrink(3.0), radius - 3.0, Color32::from_rgb(30, 30, 33));
+                p.rect_filled(
+                    body.shrink(3.0),
+                    radius - 3.0,
+                    Color32::from_rgb(30, 30, 33),
+                );
                 p.rect_stroke(
                     body,
                     radius,
@@ -2358,7 +2516,15 @@ impl Gui {
                     } else {
                         Color32::from_rgb(34, 34, 38)
                     };
-                    sector(&p, c, r0 + 2.0, r1, mid - quarter / 2.0 + 0.03, mid + quarter / 2.0 - 0.03, fill);
+                    sector(
+                        &p,
+                        c,
+                        r0 + 2.0,
+                        r1,
+                        mid - quarter / 2.0 + 0.03,
+                        mid + quarter / 2.0 - 0.03,
+                        fill,
+                    );
                     p.text(
                         c + Vec2::angled(*mid) * (r0 + r1) / 2.0,
                         egui::Align2::CENTER_CENTER,
@@ -2382,7 +2548,11 @@ impl Gui {
                 // The middle: MUTE.
                 let muted = media.as_ref().is_some_and(|m| m.stream_muted());
                 let speaker = theme::icon_or(
-                    if muted { icon::SPEAKER_OFF } else { icon::SPEAKER },
+                    if muted {
+                        icon::SPEAKER_OFF
+                    } else {
+                        icon::SPEAKER
+                    },
                     "MUTE",
                 );
                 if remote_key(
@@ -2418,6 +2588,14 @@ impl Gui {
         }
         if power {
             self.set_power(!tv_off);
+            // Switching on tunes the first transmission, if nothing is watched.
+            if tv_off
+                && watching.is_none()
+                && cmd.is_none()
+                && let Some(first) = live.first()
+            {
+                cmd = Some(format!("/watch {}", first.id));
+            }
         }
         if mute {
             match &media {
@@ -2428,10 +2606,12 @@ impl Gui {
         if volume != 0.0 {
             match &media {
                 // A chat file plays at the radio's level; a stream at its own.
-                Some(m) if file => {
-                    m.set_radio_volume((m.radio_volume() + volume).clamp(0.0, zerocukru::media::MAX_GAIN))
-                }
-                Some(m) => m.set_screen_volume((m.screen_volume() + volume).clamp(0.0, zerocukru::media::MAX_GAIN)),
+                Some(m) if file => m.set_radio_volume(
+                    (m.radio_volume() + volume).clamp(0.0, zerocukru::media::MAX_GAIN),
+                ),
+                Some(m) => m.set_screen_volume(
+                    (m.screen_volume() + volume).clamp(0.0, zerocukru::media::MAX_GAIN),
+                ),
                 None => {}
             }
         }
@@ -2659,14 +2839,13 @@ impl Gui {
             theme::section(ui, "members");
             ui.label(RichText::new(self.snapshot.members.len().to_string()).color(theme::MUTED));
         });
-        let levels = self.media.as_ref().map(|m| m.levels()).unwrap_or_default();
         let mut cmd = None;
         for m in &self.snapshot.members {
             // Right-click the avatar or name for the admin menu.
             let mut menu_on: Vec<egui::Response> = vec![];
             ui.horizontal(|ui| {
-                let talking = !m.me && levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL);
-                let face = theme::avatar(ui, &m.name, 30.0, talking);
+                // Only the voice list lights up for talking.
+                let face = theme::avatar(ui, &m.name, 30.0, false);
                 let tip = if m.sharing.is_some() {
                     theme::live_ring(ui.painter(), face.rect);
                     format!("Streaming now\n{}", m.id)
@@ -2710,8 +2889,7 @@ impl Gui {
                     } else {
                         ("Make admin", "on")
                     };
-                    if ui.button(format!("\u{2605} {word}")).clicked()
-                    {
+                    if ui.button(format!("\u{2605} {word}")).clicked() {
                         cmd = Some(format!("/admin {} {on}", m.id));
                         ui.close();
                     }
@@ -2850,22 +3028,23 @@ impl Gui {
         if let Some((title, data)) = self.file_preview_data.take() {
             self.open_image_preview_data(ctx, title, data);
         }
-        if let Some(result) = self.file_preview_rx.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("Could not load this image.".into()))
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-        }) {
+        if let Some(result) = self
+            .file_preview_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Could not load this image.".into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            })
+        {
             self.file_preview_rx = None;
             match result {
                 Ok((width, height, rgba)) => {
                     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    self.file_preview_tex = Some(ctx.load_texture(
-                        "file-preview",
-                        image,
-                        TextureOptions::LINEAR,
-                    ));
+                    self.file_preview_tex =
+                        Some(ctx.load_texture("file-preview", image, TextureOptions::LINEAR));
                 }
                 Err(error) => self.file_preview_error = Some(error),
             }
@@ -2912,6 +3091,8 @@ impl Gui {
         let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker_paused = paused.clone();
+        let progress = std::sync::Arc::new(VideoProgress::default());
+        let worker_progress = progress.clone();
         let repaint = ctx.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let extension = std::path::Path::new(&title)
@@ -2922,7 +3103,14 @@ impl Gui {
         let _ = std::thread::Builder::new()
             .name("zc-video-preview".into())
             .spawn(move || {
-                play_video_file(data, &extension, &worker_stop, &worker_paused, tx);
+                play_video_file(
+                    data,
+                    &extension,
+                    &worker_stop,
+                    &worker_paused,
+                    &worker_progress,
+                    tx,
+                );
                 repaint.request_repaint();
             });
         self.file_video = Some(title);
@@ -2932,6 +3120,7 @@ impl Gui {
         self.file_video_error = None;
         self.file_video_stop = Some(stop);
         self.file_video_paused = paused;
+        self.file_video_progress = progress;
     }
 
     fn stop_video_preview(&mut self) {
@@ -2971,10 +3160,8 @@ impl Gui {
             }
         }
         if let Some(frame) = last_frame {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width, frame.height],
-                &frame.rgba,
-            );
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
             // One texture, refilled each frame: a new one per frame would
             // allocate GPU memory 30 times a second.
             match &mut self.file_video_tex {
@@ -2982,11 +3169,8 @@ impl Gui {
                     tex.set(image, TextureOptions::LINEAR)
                 }
                 tex => {
-                    *tex = Some(ctx.load_texture(
-                        "file-video-preview",
-                        image,
-                        TextureOptions::LINEAR,
-                    ))
+                    *tex =
+                        Some(ctx.load_texture("file-video-preview", image, TextureOptions::LINEAR))
                 }
             }
         }
@@ -3073,14 +3257,15 @@ impl Gui {
                                             .color(theme::HEADING),
                                     )
                                     .right_text(
-                                        RichText::new(theme::icon_or(
-                                            icon::CHEVRON_DOWN,
-                                            "v",
-                                        ))
-                                        .size(14.0)
-                                        .color(theme::ACCENT_HOT),
+                                        RichText::new(theme::icon_or(icon::CHEVRON_DOWN, "v"))
+                                            .size(14.0)
+                                            .color(theme::ACCENT_HOT),
                                     )
-                                    .fill(if open { theme::MINE_FILL } else { theme::RAISED })
+                                    .fill(if open {
+                                        theme::MINE_FILL
+                                    } else {
+                                        theme::RAISED
+                                    })
                                     .stroke(Stroke::new(1.0, theme::NEON))
                                     .corner_radius(10),
                                 )
@@ -3151,7 +3336,10 @@ impl Gui {
                                 if selected
                                     && admin
                                     && ui
-                                        .button(theme::with_icon(icon::EDIT, "Rename group\u{2026}"))
+                                        .button(theme::with_icon(
+                                            icon::EDIT,
+                                            "Rename group\u{2026}",
+                                        ))
                                         .clicked()
                                 {
                                     rename = Some(g.name.clone());
@@ -3178,8 +3366,7 @@ impl Gui {
                     });
                 });
             });
-        let clicked_out = area.response.clicked_elsewhere()
-            && !ui.rect_contains_pointer(under);
+        let clicked_out = area.response.clicked_elsewhere() && !ui.rect_contains_pointer(under);
         if pick.is_some()
             || new_group
             || leave.is_some()
@@ -3368,11 +3555,11 @@ impl Gui {
                     let follow_up = previous == Some((m.author.as_str(), m.mine));
                     previous = Some((m.author.as_str(), m.mine));
                     ui.add_space(if follow_up { 2.0 } else { 8.0 });
-                    // Yours on the left, everyone else's on the right.
+                    // Yours on the right, everyone else's on the left.
                     let layout = if m.mine {
-                        Layout::left_to_right(Align::Min)
-                    } else {
                         Layout::right_to_left(Align::Min)
+                    } else {
+                        Layout::left_to_right(Align::Min)
                     };
                     ui.with_layout(layout, |ui| {
                         if !m.mine {
@@ -3392,15 +3579,15 @@ impl Gui {
                             CornerRadius {
                                 nw: 16,
                                 ne: 16,
-                                sw: 4,
-                                se: 16,
+                                sw: 16,
+                                se: 4,
                             }
                         } else {
                             CornerRadius {
                                 nw: 16,
                                 ne: 16,
-                                sw: 16,
-                                se: 4,
+                                sw: 4,
+                                se: 16,
                             }
                         };
                         Frame::new()
@@ -3577,11 +3764,17 @@ impl Gui {
         previewing_audio: bool,
     ) -> Option<MessageAction> {
         if is_previewable_image(&file.name) {
-            if ui.button(theme::with_icon(icon::VIEW, "View picture")).clicked() {
+            if ui
+                .button(theme::with_icon(icon::VIEW, "View picture"))
+                .clicked()
+            {
                 return Some(MessageAction::PreviewImageFile(file.id.clone()));
             }
         } else if is_previewable_video(&file.name) {
-            if ui.button(theme::with_icon(icon::PLAY, "Play video")).clicked() {
+            if ui
+                .button(theme::with_icon(icon::PLAY, "Play video"))
+                .clicked()
+            {
                 return Some(MessageAction::PreviewVideoFile(file.id.clone()));
             }
         } else if is_previewable_audio(&file.name)
@@ -3732,8 +3925,7 @@ impl Gui {
                             }
                             Dialog::NewGroup { name } => {
                                 ui.label(
-                                    RichText::new("Name (up to 10 characters)")
-                                        .color(theme::MUTED),
+                                    RichText::new("Name (up to 10 characters)").color(theme::MUTED),
                                 );
                                 let r = ui.add(
                                     TextEdit::singleline(name)
@@ -4083,7 +4275,6 @@ impl Gui {
     }
 }
 
-
 /// Gold trim on a picture: corner pieces, or a coin on top.
 fn pin_it(p: &egui::Painter, rect: egui::Rect, art: board::Art) {
     p.rect_stroke(
@@ -4231,11 +4422,22 @@ fn quiet(mut cmd: std::process::Command) -> std::process::Command {
     cmd
 }
 
+/// How far a previewed video has played, for the player's time bar. The
+/// decoder runs at the video's own speed and can't seek, so the bar only
+/// shows the position.
+#[derive(Default)]
+struct VideoProgress {
+    pos_ms: std::sync::atomic::AtomicU64,
+    /// 0 when the file doesn't say how long it is.
+    len_ms: std::sync::atomic::AtomicU64,
+}
+
 fn play_video_file(
     data: Vec<u8>,
     extension: &str,
     stop: &std::sync::atomic::AtomicBool,
     paused: &std::sync::atomic::AtomicBool,
+    progress: &VideoProgress,
     frames: std::sync::mpsc::SyncSender<Result<zc_video::Image, String>>,
 ) {
     use std::io::{Read, Write};
@@ -4253,7 +4455,7 @@ fn play_video_file(
 
         let probe = quiet(Command::new("ffprobe"))
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-            .arg("stream=width,height,r_frame_rate")
+            .arg("stream=width,height,r_frame_rate:format=duration")
             .args(["-of", "json"])
             .arg(file.path())
             .output()
@@ -4296,9 +4498,17 @@ fn play_video_file(
                 (d > 0.0).then_some((n / d).clamp(1.0, 60.0))
             })
             .unwrap_or(30.0);
-        let scale = (1280.0 / width as f64)
-            .min(720.0 / height as f64)
-            .min(1.0);
+        let len = metadata
+            .get("format")
+            .and_then(|f| f.get("duration"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|d| d.parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        progress
+            .len_ms
+            .store((len * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
+        let scale = (1280.0 / width as f64).min(720.0 / height as f64).min(1.0);
         let frame_width = ((width as f64 * scale).round() as u32).max(2) & !1;
         let frame_height = ((height as f64 * scale).round() as u32).max(2) & !1;
         let frame_len = (frame_width as usize)
@@ -4307,7 +4517,14 @@ fn play_video_file(
             .ok_or_else(|| "Video frame is too large to preview.".to_string())?;
 
         let mut child = quiet(Command::new("ffmpeg"))
-            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-re", "-i"])
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-re",
+                "-i",
+            ])
             .arg(file.path())
             .args(["-an", "-vf"])
             .arg(format!("scale={frame_width}:{frame_height}"))
@@ -4357,6 +4574,10 @@ fn play_video_file(
                 break;
             }
             frame_count += 1;
+            progress.pos_ms.store(
+                (frame_count as f64 / fps * 1000.0) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let image = zc_video::Image {
                 width: frame_width as usize,
                 height: frame_height as usize,
@@ -4599,10 +4820,23 @@ mod tests {
 
     #[test]
     fn preview_actions_accept_common_attachment_formats() {
-        for path in ["art.BMP", "photo.jpg", "photo.jpeg", "screen.PNG", "scan.tiff"] {
+        for path in [
+            "art.BMP",
+            "photo.jpg",
+            "photo.jpeg",
+            "screen.PNG",
+            "scan.tiff",
+        ] {
             assert!(is_previewable_image(path), "{path}");
         }
-        for path in ["song.mp3", "song.ogg", "song.flac", "song.wav", "song.m4a", "song.aac"] {
+        for path in [
+            "song.mp3",
+            "song.ogg",
+            "song.flac",
+            "song.wav",
+            "song.m4a",
+            "song.aac",
+        ] {
             assert!(is_previewable_audio(path), "{path}");
         }
         for path in ["clip.mp4", "clip.mov", "clip.mkv", "clip.webm", "clip.avi"] {
@@ -4668,9 +4902,18 @@ mod tests {
             action
         }
 
-        assert!(matches!(click("picture.png"), Some(MessageAction::PreviewImageFile(_))));
-        assert!(matches!(click("sound.wav"), Some(MessageAction::PreviewAudioFile(..))));
-        assert!(matches!(click("clip.mov"), Some(MessageAction::PreviewVideoFile(_))));
+        assert!(matches!(
+            click("picture.png"),
+            Some(MessageAction::PreviewImageFile(_))
+        ));
+        assert!(matches!(
+            click("sound.wav"),
+            Some(MessageAction::PreviewAudioFile(..))
+        ));
+        assert!(matches!(
+            click("clip.mov"),
+            Some(MessageAction::PreviewVideoFile(_))
+        ));
     }
 
     #[test]
@@ -4686,7 +4929,9 @@ mod tests {
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
             .arg("color=c=red:s=64x48:r=5")
-            .args(["-t", "0.6", "-an", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y"])
+            .args([
+                "-t", "0.6", "-an", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-y",
+            ])
             .arg(&path)
             .status()
             .unwrap();
@@ -4699,7 +4944,14 @@ mod tests {
         let worker_paused = paused.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let worker = std::thread::spawn(move || {
-            play_video_file(data, "mp4", &worker_stop, &worker_paused, tx)
+            play_video_file(
+                data,
+                "mp4",
+                &worker_stop,
+                &worker_paused,
+                &VideoProgress::default(),
+                tx,
+            )
         });
         let frame = rx
             .recv_timeout(Duration::from_secs(8))
@@ -4741,9 +4993,8 @@ mod tests {
             viewers: None,
             sharing_private: false,
             admin: false,
-            live_since: (!me).then(|| {
-                std::time::Instant::now() - std::time::Duration::from_secs(754)
-            }),
+            live_since: (!me)
+                .then(|| std::time::Instant::now() - std::time::Duration::from_secs(754)),
         }
     }
 
@@ -4802,7 +5053,11 @@ mod tests {
                         },
                     ],
                     current: Some(0),
-                    members: vec![timmy, member("Cago", false), { let mut w = member("Walen", false); w.sharing = None; w }],
+                    members: vec![timmy, member("Cago", false), {
+                        let mut w = member("Walen", false);
+                        w.sharing = None;
+                        w
+                    }],
                     channels: vec![
                         zerocukru::app::ChannelView {
                             name: "general".into(),
@@ -4817,8 +5072,18 @@ mod tests {
                     ],
                     in_call: self.call,
                     messages: vec![
-                        msg("Timmy", true, "Zrzut ekranu 2026-12-16 122125.png (431.9 KB)", file("shot.png", "aa")),
-                        msg("Timmy", true, "HoLMM.mov (70.5 MB)", file("HoLMM.mov", "bb")),
+                        msg(
+                            "Timmy",
+                            true,
+                            "Zrzut ekranu 2026-12-16 122125.png (431.9 KB)",
+                            file("shot.png", "aa"),
+                        ),
+                        msg(
+                            "Timmy",
+                            true,
+                            "HoLMM.mov (70.5 MB)",
+                            file("HoLMM.mov", "bb"),
+                        ),
                         msg("Timmy", true, "эра вайба", None),
                         msg("Cago", false, "https://youtu.be/p0AbgaYpLTA", None),
                     ],
@@ -4831,22 +5096,23 @@ mod tests {
                 if self.frames == 40 {
                     let out = self.out.clone();
                     let done = self.done.clone();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                        egui::ScreenshotCallback::new(move |img| {
-                            let [w, h] = img.resolution();
-                            let bytes: Vec<u8> =
-                                img.pixels().iter().flat_map(|c| c.to_array()).collect();
-                            image::save_buffer(
-                                &out,
-                                &bytes,
-                                w as u32,
-                                h as u32,
-                                image::ExtendedColorType::Rgba8,
-                            )
-                            .unwrap();
-                            done.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }),
-                    ));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::ScreenshotCallback::new(move |img| {
+                                let [w, h] = img.resolution();
+                                let bytes: Vec<u8> =
+                                    img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                                image::save_buffer(
+                                    &out,
+                                    &bytes,
+                                    w as u32,
+                                    h as u32,
+                                    image::ExtendedColorType::Rgba8,
+                                )
+                                .unwrap();
+                                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }),
+                        ));
                 }
                 if self.done.load(std::sync::atomic::Ordering::Relaxed) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -4854,7 +5120,13 @@ mod tests {
                 ui.ctx().request_repaint();
             }
         }
-        let name = if settings { "settings" } else if call { "call" } else { "main" };
+        let name = if settings {
+            "settings"
+        } else if call {
+            "call"
+        } else {
+            "main"
+        };
         let path = out.join(format!("design-{name}.png"));
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default().with_inner_size([996.0, 880.0]),
@@ -4881,6 +5153,129 @@ mod tests {
                     out: path,
                     call,
                     settings,
+                    done: Default::default(),
+                }))
+            }),
+        )
+        .unwrap();
+    }
+
+    /// Renders the icon's can (`theme::paint_icon_can`) at each icon size, on
+    /// black and on white, and writes the transparent result as raw RGBA to
+    /// `icon-<size>.rgba` in ZC_ICON_DIR. `app/assets/make_can_icon.py` packs
+    /// those into the icon files.
+    /// `cargo test --release -p zerocukru --bin zerocukru icon_shot -- --ignored`
+    #[test]
+    #[ignore]
+    fn icon_shot() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        const SIZES: [u32; 7] = [256, 128, 64, 48, 32, 24, 16];
+        const PAD: u32 = 8;
+        const ROW2: u32 = 256 + 2 * PAD;
+        let out = std::path::PathBuf::from(std::env::var("ZC_ICON_DIR").unwrap());
+        struct Shot {
+            frames: u32,
+            out: std::path::PathBuf,
+            done: Arc<std::sync::atomic::AtomicBool>,
+        }
+        // Where each size sits, in pixels: (x, y of the black copy, size).
+        fn cells() -> Vec<(u32, u32, u32)> {
+            let mut x = PAD;
+            SIZES
+                .iter()
+                .map(|&s| {
+                    let c = (x, PAD, s);
+                    x += s + PAD;
+                    c
+                })
+                .collect()
+        }
+        impl eframe::App for Shot {
+            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                let ppp = ui.ctx().pixels_per_point();
+                let px = |v: u32| v as f32 / ppp;
+                let all = ui.ctx().content_rect();
+                for (y, bg) in [(0, Color32::BLACK), (ROW2, Color32::WHITE)] {
+                    let band = egui::Rect::from_min_size(
+                        egui::pos2(0.0, px(y)),
+                        Vec2::new(all.width(), px(256 + 2 * PAD)),
+                    );
+                    ui.painter().rect_filled(band, 0.0, bg);
+                    for (x, _, s) in cells() {
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(px(x), px(y + PAD)),
+                            Vec2::splat(px(s)),
+                        );
+                        theme::paint_icon_can(ui.painter(), r);
+                    }
+                }
+                self.frames += 1;
+                if self.frames == 20 {
+                    let out = self.out.clone();
+                    let done = self.done.clone();
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::ScreenshotCallback::new(move |img| {
+                                let [w, _] = img.resolution();
+                                let at = |x: u32, y: u32| img.pixels()[y as usize * w + x as usize];
+                                for (x, _, s) in cells() {
+                                    let mut rgba = Vec::new();
+                                    for j in 0..s {
+                                        for i in 0..s {
+                                            let b = at(x + i, PAD + j);
+                                            let wh = at(x + i, ROW2 + PAD + j);
+                                            // Over black a pixel is a*C, over white
+                                            // a*C + (1-a)*255: that gives a and C.
+                                            let d = (0..3)
+                                                .map(|k| {
+                                                    wh.to_array()[k] as f32 - b.to_array()[k] as f32
+                                                })
+                                                .sum::<f32>()
+                                                / 3.0;
+                                            let a = (1.0 - d / 255.0).clamp(0.0, 1.0);
+                                            let un = |k: usize| {
+                                                if a > 0.0 {
+                                                    (b.to_array()[k] as f32 / a).min(255.0) as u8
+                                                } else {
+                                                    0
+                                                }
+                                            };
+                                            rgba.extend([
+                                                un(0),
+                                                un(1),
+                                                un(2),
+                                                (a * 255.0).round() as u8,
+                                            ]);
+                                        }
+                                    }
+                                    std::fs::write(out.join(format!("icon-{s}.rgba")), rgba)
+                                        .unwrap();
+                                }
+                                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }),
+                        ));
+                }
+                if self.done.load(std::sync::atomic::Ordering::Relaxed) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([700.0, 600.0]),
+            event_loop_builder: Some(Box::new(|b| {
+                b.with_any_thread(true);
+            })),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "ZeroCukru icon",
+            options,
+            Box::new(move |cc| {
+                theme::apply(&cc.egui_ctx);
+                Ok(Box::new(Shot {
+                    frames: 0,
+                    out,
                     done: Default::default(),
                 }))
             }),
@@ -5017,18 +5412,29 @@ mod tests {
         assert!(gui.diagnostics, "INFO did nothing");
         // CH up: the stream after this one (alice's again, she is the only one).
         gui.last_command = None;
-        click(&mut gui, egui::pos2(r.center().x, top + 13.0 + 16.0 + 56.0 - 39.0));
+        click(
+            &mut gui,
+            egui::pos2(r.center().x, top + 13.0 + 16.0 + 56.0 - 39.0),
+        );
         assert_eq!(gui.last_command.as_deref(), Some("/watch alice-id"));
         // OFF, top left: powers off and stops watching.
         gui.last_command = None;
         click(&mut gui, egui::pos2(r.center().x - 28.0, top));
         assert!(gui.tv_off, "OFF did nothing");
         assert_eq!(gui.last_command.as_deref(), Some("/unwatch"));
+        // ON with nothing watched tunes the first transmission.
+        gui.snapshot.watching = None;
+        gui.last_command = None;
+        click(&mut gui, egui::pos2(r.center().x - 28.0, top));
+        assert!(!gui.tv_off, "ON did nothing");
+        assert_eq!(gui.last_command.as_deref(), Some("/watch alice-id"));
         // The group's name opens the group list.
         assert!(!gui.groups_open);
         let mut opened = false;
-        'name: for y in (0..160).step_by(6) {
-            for x in (0..300).step_by(10) {
+        // The chat, and its header, is on the right. Stay below the
+        // toolbar: Refresh there would restart the test runner.
+        'name: for y in (70..160).step_by(6) {
+            for x in (880..1270).step_by(10) {
                 click(&mut gui, egui::pos2(x as f32, y as f32));
                 if gui.groups_open {
                     opened = true;
@@ -5234,12 +5640,22 @@ fn remote_key(
     enabled: bool,
     shape: KeyShape,
 ) -> egui::Response {
-    let id = ui.scope_id().with(("remote-key", rect.min.x as i32, rect.min.y as i32));
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let id = ui
+        .scope_id()
+        .with(("remote-key", rect.min.x as i32, rect.min.y as i32));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let r = ui.interact(rect, id, sense);
     let p = ui.painter();
     let down = enabled && r.is_pointer_button_down_on();
-    let rect = if down { rect.translate(Vec2::new(0.0, 1.0)) } else { rect };
+    let rect = if down {
+        rect.translate(Vec2::new(0.0, 1.0))
+    } else {
+        rect
+    };
     let radius = rect.height() / 2.0;
     let fill = match shape {
         KeyShape::Power if enabled => Color32::from_rgb(160, 28, 40),

@@ -517,8 +517,6 @@ fn downloads_dir() -> PathBuf {
     dir
 }
 
-/// Decided votes kept in a snapshot.
-
 fn describe(action: &Action) -> String {
     match action {
         Action::Invite { .. } => "invite a new member".into(),
@@ -2499,7 +2497,10 @@ impl App {
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if !matches!(ext.as_str(), "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff") {
+        if !matches!(
+            ext.as_str(),
+            "bmp" | "jpg" | "jpeg" | "png" | "tif" | "tiff"
+        ) {
             return Err("I can preview BMP, JPEG, PNG and TIFF images.".into());
         }
         Ok((name, data))
@@ -2745,7 +2746,11 @@ impl App {
             }
             Signal::StateQuery => self.send_state(g, sender)?,
             Signal::ScreenSince { secs } => {
-                if self.screens.get(&g).is_some_and(|s| s.contains_key(&sender)) {
+                if self
+                    .screens
+                    .get(&g)
+                    .is_some_and(|s| s.contains_key(&sender))
+                {
                     let at = std::time::Instant::now()
                         .checked_sub(std::time::Duration::from_secs(secs))
                         .unwrap_or_else(std::time::Instant::now);

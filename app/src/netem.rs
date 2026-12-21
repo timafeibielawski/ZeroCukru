@@ -116,7 +116,8 @@ impl Pipe {
         self.counters
             .bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
-        st.due.push_back((start + sent + self.shape.delay, out, dest, data));
+        st.due
+            .push_back((start + sent + self.shape.delay, out, dest, data));
         self.wake.notify_one();
     }
 
@@ -173,7 +174,8 @@ impl Link {
         let sock = |addr: &str| {
             let s = UdpSocket::bind(addr).unwrap();
             // Short waits, so the threads notice `stop`.
-            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
             Arc::new(s)
         };
         // Facing A (on its family) and facing B (on its).

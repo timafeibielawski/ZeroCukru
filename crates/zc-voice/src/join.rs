@@ -51,7 +51,8 @@ impl Join {
                 if jump.abs() > TIMES * self.rough[c].max(next_rough) {
                     for i in 0..RAMP {
                         // Raised cosine, 1 down to 0.
-                        let w = 0.5 + 0.5 * (std::f32::consts::PI * (i + 1) as f32 / RAMP as f32).cos();
+                        let w =
+                            0.5 + 0.5 * (std::f32::consts::PI * (i + 1) as f32 / RAMP as f32).cos();
                         pcm[i * 2 + c] -= jump * w;
                     }
                 }
@@ -88,7 +89,7 @@ mod tests {
     fn through(signal: &[f32], dropped: &[usize]) -> (Vec<f32>, Vec<f32>) {
         let mut j = Join::new();
         let (mut before, mut after) = (vec![], vec![]);
-        for (i, f) in signal.chunks_exact(FRAME).enumerate() {
+        for (i, f) in signal.as_chunks::<FRAME>().0.iter().enumerate() {
             if dropped.contains(&i) {
                 continue;
             }

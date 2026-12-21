@@ -259,7 +259,10 @@ pub enum Internal {
         pieces: Vec<u32>,
     },
     /// Screen sharing stopped by itself (say, the window was closed).
-    ShareEnded { id: u64, reason: String },
+    ShareEnded {
+        id: u64,
+        reason: String,
+    },
 }
 
 /// What the window reads many times a second, without going through the
@@ -727,9 +730,7 @@ impl MediaShared {
                     }
                     Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
                     Some((k, v)) if k.starts_with("peer_") => {
-                        if let (Some(peer), Ok(volume)) =
-                            (decode_peer(&k[5..]), v.parse::<f32>())
-                        {
+                        if let (Some(peer), Ok(volume)) = (decode_peer(&k[5..]), v.parse::<f32>()) {
                             self.peer_voice_volumes
                                 .lock()
                                 .unwrap()
@@ -1009,7 +1010,10 @@ async fn pace_share(
         for viewer in viewers.lock().unwrap().values() {
             backed_up |= VIEWER_QUEUE - viewer.tx.capacity() > QUEUE_BACKOFF;
             let standing = viewer.flight.standing(now);
-            if worst.as_ref().is_none_or(|(w, _)| standing.oldest > w.oldest) {
+            if worst
+                .as_ref()
+                .is_none_or(|(w, _)| standing.oldest > w.oldest)
+            {
                 worst = Some((standing, viewer.flight.clone()));
             }
         }

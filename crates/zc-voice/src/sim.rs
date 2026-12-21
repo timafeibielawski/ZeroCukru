@@ -397,10 +397,7 @@ pub fn play_out_traced(
             continue;
         }
         let jitter_ms = -link.jitter_ms * (1.0 - rng.next()).ln();
-        arrivals.push((
-            *seq as f64 * FRAME_MS + link.base_ms + jitter_ms + spike,
-            i,
-        ));
+        arrivals.push((*seq as f64 * FRAME_MS + link.base_ms + jitter_ms + spike, i));
     }
     arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut jb = JitterBuffer::with_config(jitter).expect("decoder");
@@ -467,7 +464,9 @@ pub fn clicks(x: &[f32], min_size: f32) -> Vec<Click> {
     if x.len() < 2 * REACH + 8 {
         return vec![];
     }
-    let d2: Vec<f32> = (2..x.len()).map(|i| x[i] - 2.0 * x[i - 1] + x[i - 2]).collect();
+    let d2: Vec<f32> = (2..x.len())
+        .map(|i| x[i] - 2.0 * x[i - 1] + x[i - 2])
+        .collect();
     let mut pre = Vec::with_capacity(d2.len() + 1);
     pre.push(0f64);
     for v in &d2 {
