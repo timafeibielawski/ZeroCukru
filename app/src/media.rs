@@ -857,6 +857,27 @@ impl MediaShared {
         self.with_mixer(|m| m.radio_volume = v);
     }
 
+    /// The short cue for someone joining (or leaving) the call.
+    pub fn chime(&self, join: bool) {
+        static CUES: std::sync::OnceLock<[Option<Arc<Vec<f32>>>; 2]> = std::sync::OnceLock::new();
+        let cues = CUES.get_or_init(|| {
+            let load = |name: &str, bytes: &[u8]| match zc_voice::wav::decode_stereo_48k(bytes) {
+                Ok(samples) => Some(Arc::new(samples)),
+                Err(e) => {
+                    eprintln!("call sound {name} can't be played: {e}");
+                    None
+                }
+            };
+            [
+                load("join.wav", include_bytes!("../assets/sounds/join.wav")),
+                load("leave.wav", include_bytes!("../assets/sounds/leave.wav")),
+            ]
+        });
+        if let Some(cue) = &cues[usize::from(!join)] {
+            self.with_mixer(|m| m.chime(cue.clone()));
+        }
+    }
+
     fn with_mixer(&self, f: impl FnOnce(&mut Mixer)) {
         if let Some(m) = &*self.mixer.lock().unwrap() {
             f(&mut m.lock().unwrap());

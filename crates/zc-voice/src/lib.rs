@@ -17,6 +17,7 @@ pub mod opus;
 pub mod resample;
 #[doc(hidden)]
 pub mod sim;
+pub mod wav;
 
 pub use device::{
     Audio, AudioSettings, DeviceChoice, DeviceInfo, VoiceEffects, input_devices, output_devices,

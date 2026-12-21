@@ -4,7 +4,7 @@
 //! Every chat message is signed by its author, so it can be relayed by any
 //! member (to someone who was offline) and still be verified.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use zc_core::governance::{Proposal, Vote};
@@ -96,6 +96,10 @@ pub struct ChannelLog {
     /// Display order: (lamport, author, id) is the same on every peer.
     order: BTreeSet<(u64, PeerId, MessageId)>,
     lamport: u64,
+    /// Texts their authors replaced. The signed message stays as it was.
+    edits: HashMap<MessageId, String>,
+    /// Messages their authors deleted; kept so a sync cannot bring them back.
+    deleted: HashSet<MessageId>,
 }
 
 impl ChannelLog {
@@ -141,13 +145,82 @@ impl ChannelLog {
             return Err(Error::FromTheFuture);
         }
         let id = message_id(&msg)?;
-        if self.messages.contains_key(&id) {
+        if self.messages.contains_key(&id) || self.deleted.contains(&id) {
             return Ok(false);
         }
         self.lamport = self.lamport.max(body.lamport);
         self.order.insert((body.lamport, msg.author, id));
         self.messages.insert(id, msg);
         Ok(true)
+    }
+
+    /// Messages in display order, with their ids.
+    pub fn entries(&self) -> impl Iterator<Item = (MessageId, &Message)> {
+        self.order
+            .iter()
+            .map(|(_, _, id)| (*id, &self.messages[id]))
+    }
+
+    pub fn get(&self, id: &MessageId) -> Option<&Message> {
+        self.messages.get(id)
+    }
+
+    /// Replaces the shown text of a text message, if `author` wrote it.
+    /// Returns whether it was applied.
+    pub fn edit(&mut self, id: MessageId, author: &PeerId, text: String) -> bool {
+        let ok = self.messages.get(&id).is_some_and(|m| {
+            m.author == *author
+                && matches!(m.body.content, Content::Text(_))
+                && !text.is_empty()
+                && text.chars().count() <= MAX_TEXT_CHARS
+        });
+        if ok {
+            self.edits.insert(id, text);
+        }
+        ok
+    }
+
+    /// Removes a message, if `author` wrote it, and remembers it is gone.
+    pub fn delete(&mut self, id: MessageId, author: &PeerId) -> bool {
+        let Some(m) = self.messages.get(&id) else {
+            return false;
+        };
+        if m.author != *author {
+            return false;
+        }
+        self.order.remove(&(m.body.lamport, m.author, id));
+        self.messages.remove(&id);
+        self.edits.remove(&id);
+        self.deleted.insert(id);
+        true
+    }
+
+    /// The edited text of a message, if it was edited.
+    pub fn edited(&self, id: &MessageId) -> Option<&str> {
+        self.edits.get(id).map(String::as_str)
+    }
+
+    /// What must be kept besides the messages: edits and deletions.
+    pub fn annotations(&self) -> (Vec<(MessageId, String)>, Vec<MessageId>) {
+        (
+            self.edits.iter().map(|(i, t)| (*i, t.clone())).collect(),
+            self.deleted.iter().copied().collect(),
+        )
+    }
+
+    /// Puts back what [`annotations`](Self::annotations) gave.
+    pub fn restore(&mut self, edits: Vec<(MessageId, String)>, deleted: Vec<MessageId>) {
+        for id in deleted {
+            if let Some(m) = self.messages.remove(&id) {
+                self.order.remove(&(m.body.lamport, m.author, id));
+            }
+            self.deleted.insert(id);
+        }
+        for (id, text) in edits {
+            if self.messages.contains_key(&id) && text.chars().count() <= MAX_TEXT_CHARS {
+                self.edits.insert(id, text);
+            }
+        }
     }
 
     /// Messages in display order.
@@ -209,6 +282,7 @@ impl ChannelLog {
         for key in &old {
             self.order.remove(key);
             self.messages.remove(&key.2);
+            self.edits.remove(&key.2);
         }
         old.len()
     }
@@ -289,6 +363,26 @@ mod tests {
         assert!(!got.contains(&early));
         // Same second as the join: it may be from before, so it is withheld.
         assert!(full.missing_for(0, &[], NOW).iter().all(|m| m != &early));
+    }
+
+    #[test]
+    fn only_the_author_edits_or_deletes() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut log = ChannelLog::new(CH);
+        let m = log.compose(&a, text("hello"), NOW).unwrap();
+        let id = message_id(&m).unwrap();
+        assert!(!log.edit(id, &b.peer_id(), "hacked".into()));
+        assert!(!log.delete(id, &b.peer_id()));
+        assert!(log.edit(id, &a.peer_id(), "hello!".into()));
+        assert_eq!(log.edited(&id), Some("hello!"));
+        let (edits, deleted) = log.annotations();
+        let mut again = ChannelLog::new(CH);
+        again.insert(m.clone(), NOW).unwrap();
+        again.restore(edits, deleted);
+        assert_eq!(again.edited(&id), Some("hello!"));
+        assert!(log.delete(id, &a.peer_id()));
+        assert_eq!(log.len(), 0);
+        assert!(!log.insert(m, NOW).unwrap(), "a sync cannot bring it back");
     }
 
     #[test]

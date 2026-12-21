@@ -656,3 +656,140 @@ async fn viewer_fps() {
         below(25),
     );
 }
+
+/// Authors edit and delete their own messages; nobody else can; it all
+/// survives a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn authors_edit_and_delete_their_own_messages() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create edits").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"edits\"").await;
+
+    alice.cmd("frist").await;
+    alice.cmd("second").await;
+    bob.until("bob sees both", |s| s.messages.len() == 2).await;
+    let id_of = |s: &crate::app::Snapshot, text: &str| {
+        s.messages
+            .iter()
+            .find(|m| m.text == text)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let first = id_of(&bob.app.lock().await.snapshot(), "frist");
+
+    // Bob can't touch Alice's message, here or on Alice's side.
+    let err = bob.cmd_err(&format!("/edit {first} hacked")).await;
+    assert!(err.contains("your own"), "{err}");
+    let err = bob.cmd_err(&format!("/delete {first}")).await;
+    assert!(err.contains("your own"), "{err}");
+
+    alice.cmd(&format!("/edit {first} first")).await;
+    bob.until("bob sees the edit", |s| {
+        s.messages.iter().any(|m| m.text == "first" && m.edited)
+    })
+    .await;
+
+    // A forged edit from Bob's side of the wire is refused on arrival:
+    // the check is on who sent it.
+    bob.app
+        .lock()
+        .await
+        .test_forge_edit(hex_id(&first), "forged");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        alice
+            .app
+            .lock()
+            .await
+            .snapshot()
+            .messages
+            .iter()
+            .all(|m| m.text != "forged")
+    );
+
+    let second = id_of(&alice.app.lock().await.snapshot(), "second");
+    alice.cmd(&format!("/delete {second}")).await;
+    bob.until("bob no longer sees it", |s| {
+        s.messages.len() == 1 && s.messages[0].text == "first"
+    })
+    .await;
+
+    // Restart: the edit and the deletion are kept.
+    alice.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alice = reopen(alice).await;
+    alice
+        .until("alice's edits kept", |s| {
+            s.messages.len() == 1 && s.messages[0].text == "first" && s.messages[0].edited
+        })
+        .await;
+}
+
+fn hex_id(s: &str) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    id
+}
+
+/// A profile picture reaches the group, and removing it does too.
+#[tokio::test(flavor = "multi_thread")]
+async fn bob_sees_alices_picture() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create faces").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"faces\"").await;
+
+    let file = alice.dir.path().join("me.png");
+    let img = image::RgbaImage::from_fn(200, 120, |x, y| image::Rgba([x as u8, y as u8, 90, 255]));
+    img.save(&file).unwrap();
+    alice.cmd(&format!("/picture {}", file.display())).await;
+    let alice_id = alice.app.lock().await.peer_id().to_string();
+    bob.until("bob has the picture", |s| {
+        s.pictures
+            .iter()
+            .any(|(id, img)| *id == alice_id && !img.is_empty())
+    })
+    .await;
+    let mine = alice.app.lock().await.snapshot();
+    let got = bob.app.lock().await.snapshot();
+    let find = |s: &crate::app::Snapshot| {
+        s.pictures
+            .iter()
+            .find(|(id, _)| *id == alice_id)
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert_eq!(find(&mine), find(&got), "the same small square");
+    let decoded = image::load_from_memory(&find(&got)).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (128, 128));
+
+    alice.cmd("/picture remove").await;
+    bob.until("picture gone", |s| {
+        s.pictures.iter().all(|(id, _)| *id != alice_id)
+    })
+    .await;
+}
+
+/// The call sounds shipped in the app decode, and stay short and quiet.
+#[test]
+fn call_sounds_decode() {
+    for (name, bytes) in [
+        ("join", &include_bytes!("../assets/sounds/join.wav")[..]),
+        ("leave", &include_bytes!("../assets/sounds/leave.wav")[..]),
+    ] {
+        let s = zc_voice::wav::decode_stereo_48k(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let secs = s.len() as f32 / 2.0 / 48_000.0;
+        let peak = s.iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!((0.1..2.0).contains(&secs), "{name}: {secs}s");
+        assert!(peak > 0.01 && peak < 0.5, "{name}: peak {peak}");
+    }
+}

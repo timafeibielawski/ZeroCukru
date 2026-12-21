@@ -45,6 +45,10 @@ pub struct Mixer {
     pub screen_muted: bool,
     /// Silences voices and the radio, not a watched stream.
     pub deafened: bool,
+    /// A cue (someone joined or left the call) still to be played:
+    /// interleaved stereo samples and how far in we are.
+    chime: std::sync::Arc<Vec<f32>>,
+    chime_at: usize,
     limiter: Limiter,
 }
 
@@ -136,6 +140,8 @@ impl Default for Mixer {
             screen_volume: 1.0,
             screen_muted: false,
             deafened: false,
+            chime: Default::default(),
+            chime_at: 0,
             limiter: Limiter::default(),
         }
     }
@@ -249,6 +255,16 @@ impl Mixer {
         for (o, v) in out.iter_mut().zip(voices) {
             *o += v;
         }
+        if self.deafened {
+            self.chime_at = self.chime.len();
+        }
+        for o in out.iter_mut() {
+            let Some(s) = self.chime.get(self.chime_at) else {
+                break;
+            };
+            *o += s;
+            self.chime_at += 1;
+        }
         self.limit_peaks(&mut out);
         out
     }
@@ -288,6 +304,16 @@ impl Mixer {
         self.tracks.iter().map(|(k, t)| (*k, t.level)).collect()
     }
 
+    /// Plays a cue (interleaved stereo, 48 kHz) once, unless deafened.
+    pub fn chime(&mut self, cue: std::sync::Arc<Vec<f32>>) {
+        // A burst of joins is one cue, not a stutter.
+        if self.deafened || self.chime_at < self.chime.len() {
+            return;
+        }
+        self.chime = cue;
+        self.chime_at = 0;
+    }
+
     pub fn clear(&mut self) {
         self.tracks.clear();
     }
@@ -322,6 +348,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_cue_plays_once_and_not_when_deafened() {
+        let cue = std::sync::Arc::new(vec![0.1f32; 48_000 / 10 * 2]);
+        let mut m = Mixer::default();
+        m.chime(cue.clone());
+        let loud: f32 = (0..10)
+            .flat_map(|_| m.mix())
+            .fold(0.0, |a, s| a.max(s.abs()));
+        assert!(loud > 0.05, "{loud}");
+        assert!(m.mix().iter().all(|s| s.abs() < 1e-3), "plays once");
+        m.deafened = true;
+        m.chime(cue);
+        assert!(m.mix().iter().all(|s| *s == 0.0));
+    }
 
     #[test]
     fn voice_volume_can_be_changed_per_sender() {

@@ -102,7 +102,6 @@ pub mod icon {
     pub const ADD_FRIEND: char = '\u{E8FA}';
     pub const EDIT: char = '\u{E70F}';
     pub const SEND: char = '\u{E724}';
-    pub const VIEW: char = '\u{E890}';
     pub const EXPORT: char = '\u{EDE1}';
     pub const CONTACT: char = '\u{E77B}';
     pub const DOCUMENT: char = '\u{E8A5}';
@@ -986,12 +985,76 @@ pub fn person_color(name: &str) -> Color32 {
 /// A round picture with the first letter of the name, cut out like a
 /// sticker; a green ring while they talk.
 pub fn avatar(ui: &mut Ui, name: &str, size: f32, talking: bool) -> Response {
+    avatar_of(ui, name, None, size, talking)
+}
+
+/// Pictures people chose, as textures by member id (set by the window).
+static FACES: std::sync::Mutex<Vec<(String, egui::TextureId)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_faces(faces: Vec<(String, egui::TextureId)>) {
+    if let Ok(mut f) = FACES.lock() {
+        *f = faces;
+    }
+}
+
+fn face_of(id: &str) -> Option<egui::TextureId> {
+    FACES
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(i, _)| i == id)
+        .map(|(_, t)| *t)
+}
+
+/// A member's avatar: their picture when they have one (`id` is their
+/// full id), else the coloured letter.
+pub fn avatar_of(ui: &mut Ui, name: &str, id: Option<&str>, size: f32, talking: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
-    let c = rect.center();
+    paint_avatar(p, rect.center(), size, name, id, 1.0);
+    if talking {
+        p.circle_stroke(rect.center(), size / 2.0 + 2.0, Stroke::new(2.5, TALKING));
+    }
+    resp
+}
+
+/// Draws an avatar without allocating room for it; `opacity` fades it.
+pub fn paint_avatar(
+    p: &egui::Painter,
+    c: Pos2,
+    size: f32,
+    name: &str,
+    id: Option<&str>,
+    opacity: f32,
+) {
     let r = size / 2.0;
-    p.circle_filled(c, r, PAPER);
-    p.circle_filled(c, r - 1.5, person_color(name));
+    p.circle_filled(c, r, PAPER.gamma_multiply(opacity));
+    if let Some(tex) = id.and_then(face_of) {
+        let mut mesh = egui::Mesh::with_texture(tex);
+        let tint = Color32::WHITE.gamma_multiply(opacity);
+        let steps = 48;
+        let ring = r - 1.5;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: c,
+            uv: pos2(0.5, 0.5),
+            color: tint,
+        });
+        for i in 0..=steps {
+            let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+            let d = vec2(a.cos(), a.sin());
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: c + d * ring,
+                uv: pos2(0.5, 0.5) + d * 0.5,
+                color: tint,
+            });
+        }
+        for i in 0..steps {
+            mesh.indices.extend([0, i + 1, i + 2]);
+        }
+        p.add(egui::Shape::mesh(mesh));
+        return;
+    }
+    p.circle_filled(c, r - 1.5, person_color(name).gamma_multiply(opacity));
     let initial: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
@@ -1003,12 +1066,8 @@ pub fn avatar(ui: &mut Ui, name: &str, size: f32, talking: bool) -> Response {
         Align2::CENTER_CENTER,
         initial,
         FontId::new(size * 0.52, serif()),
-        Color32::WHITE,
+        Color32::WHITE.gamma_multiply(opacity),
     );
-    if talking {
-        p.circle_stroke(c, r + 2.0, Stroke::new(2.5, TALKING));
-    }
-    resp
 }
 
 /// The red ring around a member who is streaming.
@@ -1547,6 +1606,57 @@ pub fn time_bar(ui: &mut Ui, pos_ms: u64, len_ms: u64) {
         filled.set_width(track.width() * done);
         p.rect_filled(filled, 4.0, ACCENT_HOT);
     }
+}
+
+/// A TV with nothing tuned in: full-screen static, a bright band rolling
+/// down it and scanlines.
+pub fn interference(p: &egui::Painter, rect: Rect, time: f64) {
+    p.rect_filled(rect, 0.0, Color32::from_gray(30));
+    // Chunky grain, kept to a few thousand cells however big the screen.
+    let cell = (rect.width() * rect.height() / 7000.0).sqrt().max(3.0);
+    let cols = (rect.width() / cell).ceil() as u32;
+    let rows = (rect.height() / cell).ceil() as u32;
+    let frame = (time * 30.0) as u32;
+    for row in 0..rows {
+        for col in 0..cols {
+            let v = (rand01(frame ^ (row * 7919), col * 104_729 + row) * 215.0) as u8 + 10;
+            let at = rect.min + vec2(col as f32 * cell, row as f32 * cell);
+            p.rect_filled(
+                Rect::from_min_size(at, Vec2::splat(cell)).intersect(rect),
+                0.0,
+                Color32::from_gray(v),
+            );
+        }
+    }
+    // The rolling band.
+    let band_h = rect.height() * 0.18;
+    let y = rect.top() + ((time * 0.22).fract() as f32) * (rect.height() + band_h) - band_h;
+    let band =
+        Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h)).intersect(rect);
+    if band.is_positive() {
+        p.rect_filled(band, 0.0, Color32::from_white_alpha(46));
+        p.hline(
+            rect.x_range(),
+            band.top(),
+            Stroke::new(2.0, Color32::from_white_alpha(70)),
+        );
+    }
+    let mut sy = rect.top();
+    while sy < rect.bottom() {
+        p.hline(
+            rect.x_range(),
+            sy,
+            Stroke::new(1.0, Color32::from_black_alpha(55)),
+        );
+        sy += 3.0;
+    }
+    osd(
+        p,
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "NO SIGNAL",
+        18.0,
+    );
 }
 
 /// The idle screen's tape and tube: snow, scanlines, a rolling tracking

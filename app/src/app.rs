@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use zc_chat::{ChannelId, ChannelLog, Content, GroupPayload, Message};
+use zc_chat::{ChannelId, ChannelLog, Content, GroupPayload, Message, MessageId};
 use zc_core::crypto::SymmetricKey;
 use zc_core::governance::{self, Action, Outcome, Proposal, Vote, decide};
 use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
@@ -251,6 +251,48 @@ enum Signal {
     ScreenSince {
         secs: u64,
     },
+    /// The author replaces the text of a message of theirs. Older versions
+    /// ignore it.
+    EditMessage {
+        id: [u8; 32],
+        text: String,
+    },
+    /// The author deletes a message of theirs. Older versions ignore it.
+    DeleteMessage {
+        id: [u8; 32],
+    },
+    /// My profile picture (a small PNG or JPEG), empty when I have none.
+    /// Older versions ignore it.
+    Picture {
+        image: Vec<u8>,
+    },
+}
+
+/// What is kept besides the account state: edits, deletions and the
+/// pictures of the people we know (`extras.zc`, sealed like the state).
+#[derive(Serialize, Deserialize, Default)]
+struct Extras {
+    notes: Vec<Note>,
+    pictures: Vec<(PeerId, Vec<u8>)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Note {
+    group: GroupId,
+    channel: ChannelId,
+    edits: Vec<(MessageId, String)>,
+    deleted: Vec<MessageId>,
+}
+
+/// Something new in a chat, for the window to turn into a notification.
+#[derive(Clone, Debug)]
+pub struct ChatNotice {
+    pub group: String,
+    pub author: String,
+    /// The text, or the file's name.
+    pub preview: String,
+    /// It landed in the chat the window shows right now.
+    pub in_view: bool,
 }
 
 /// The radio as others see it.
@@ -334,6 +376,12 @@ pub struct App {
     radio_host: Option<RadioHost>,
     downloads: HashMap<FileId, FileState>,
     internal: tokio::sync::mpsc::UnboundedSender<Internal>,
+    /// Profile pictures by member, ours included.
+    pictures: BTreeMap<PeerId, Arc<Vec<u8>>>,
+    /// New messages from others, until the window takes them.
+    notices: Vec<ChatNotice>,
+    /// Edits, deletions or pictures changed since `extras.zc` was written.
+    extras_dirty: bool,
 }
 
 /// Plain data for a front end to draw; no references into `App`.
@@ -365,6 +413,8 @@ pub struct Snapshot {
     pub admin: bool,
     /// Archived messages are shown (older than three months).
     pub showing_archive: bool,
+    /// Profile pictures by full id: ours and the current group's members'.
+    pub pictures: Vec<(String, Arc<Vec<u8>>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -422,6 +472,12 @@ pub struct GroupView {
 
 #[derive(Clone, Debug)]
 pub struct MessageView {
+    /// Hex id, as `/edit` and `/delete` take it.
+    pub id: String,
+    /// The author's full id.
+    pub author_id: String,
+    /// Its text was replaced by its author.
+    pub edited: bool,
     pub author: String,
     pub mine: bool,
     pub text: String,
@@ -649,7 +705,11 @@ impl App {
             radio_host: None,
             downloads: HashMap::new(),
             internal,
+            pictures: BTreeMap::new(),
+            notices: Vec::new(),
+            extras_dirty: false,
         };
+        app.load_extras();
         app.refresh_allowlist();
         // Housekeeping on every start; trouble here mustn't stop the app.
         // (It is retried on the next start.)
@@ -725,9 +785,9 @@ impl App {
             .map(|(_, q, n)| (q.label(), n));
         snap.sharing_private = snap.sharing.is_some() && self.share_private;
         let ch = self.chan(g);
-        let view = |m: &Message, archived: bool| {
+        let view = |m: &Message, archived: bool, id: MessageId, edit: Option<&str>| {
             let (text, file) = match &m.body.content {
-                Content::Text(t) => (t.clone(), None),
+                Content::Text(t) => (edit.unwrap_or(t).to_string(), None),
                 Content::File { id, name, size } => (
                     format!("{name} ({})", human_size(*size)),
                     Some(FileView {
@@ -742,6 +802,9 @@ impl App {
                 ),
             };
             MessageView {
+                id: hex(&id.0),
+                author_id: m.author.to_string(),
+                edited: edit.is_some(),
                 author: self.name_of(&m.author),
                 mine: m.author == me,
                 text,
@@ -754,12 +817,18 @@ impl App {
                 .unwrap_or_default()
                 .iter()
                 .filter(|m| m.body.channel == ch)
-                .map(|m| view(m, true))
+                .map(|m| {
+                    let id = zc_chat::message_id(m).unwrap_or(MessageId([0; 32]));
+                    view(m, true, id, None)
+                })
                 .collect();
         }
         snap.showing_archive = self.show_archive;
         if let Some(log) = self.logs.get(&(g, ch)) {
-            snap.messages.extend(log.messages().map(|m| view(m, false)));
+            snap.messages.extend(
+                log.entries()
+                    .map(|(id, m)| view(m, false, id, log.edited(&id))),
+            );
         }
         snap.channels = self
             .channel_order(g)
@@ -770,6 +839,11 @@ impl App {
                 number: i + 1,
                 current: c == ch,
             })
+            .collect();
+        snap.pictures = self
+            .pictures
+            .iter()
+            .map(|(p, img)| (p.to_string(), img.clone()))
             .collect();
         let voice = self.voice.get(&g);
         let screens = self.screens.get(&g);
@@ -873,7 +947,170 @@ impl App {
         }
         let sealed = crypto::seal(&self.key, b"zc-app-state", &zeroize::Zeroizing::new(bytes?))?;
         self.saver.put(self.dir.join(store::STATE_FILE), sealed)?;
+        if self.extras_dirty {
+            self.extras_dirty = false;
+            let extras = Extras {
+                notes: self
+                    .logs
+                    .iter()
+                    .filter_map(|((g, ch), log)| {
+                        let (edits, deleted) = log.annotations();
+                        (!edits.is_empty() || !deleted.is_empty()).then_some(Note {
+                            group: *g,
+                            channel: *ch,
+                            edits,
+                            deleted,
+                        })
+                    })
+                    .collect(),
+                pictures: self
+                    .pictures
+                    .iter()
+                    .map(|(p, img)| (*p, img.as_ref().clone()))
+                    .collect(),
+            };
+            let sealed = crypto::seal(
+                &self.key,
+                b"zc-app-extras",
+                &zeroize::Zeroizing::new(postcard::to_allocvec(&extras)?),
+            )?;
+            self.saver.put(self.dir.join(store::EXTRAS_FILE), sealed)?;
+        }
         Ok(())
+    }
+
+    /// Puts back edits, deletions and pictures kept from earlier runs.
+    fn load_extras(&mut self) {
+        let Ok(sealed) = std::fs::read(self.dir.join(store::EXTRAS_FILE)) else {
+            return;
+        };
+        let Ok(plain) = crypto::open(&self.key, b"zc-app-extras", &sealed) else {
+            return;
+        };
+        let Ok(extras) = postcard::from_bytes::<Extras>(&plain) else {
+            return;
+        };
+        for n in extras.notes {
+            if let Some(log) = self.logs.get_mut(&(n.group, n.channel)) {
+                log.restore(n.edits, n.deleted);
+            }
+        }
+        for (p, img) in extras.pictures {
+            self.pictures.insert(p, Arc::new(img));
+        }
+    }
+
+    /// The channel of the current group's message `id`, if it is there.
+    fn channel_of_message(&self, g: GroupId, id: &MessageId) -> Option<ChannelId> {
+        self.logs
+            .iter()
+            .find(|((lg, _), log)| *lg == g && log.get(id).is_some())
+            .map(|((_, ch), _)| *ch)
+    }
+
+    fn parse_message_id(arg: &str) -> AppResult<MessageId> {
+        let bytes = (arg.len() == 64)
+            .then(|| {
+                (0..32)
+                    .map(|i| u8::from_str_radix(&arg[i * 2..i * 2 + 2], 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+            })
+            .flatten()
+            .ok_or("that is not a message id")?;
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&bytes);
+        Ok(MessageId(id))
+    }
+
+    /// `/edit <id> <text>`: replaces the text of a message of ours.
+    fn edit_message(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let (id, text) = arg.split_once(' ').ok_or("usage: /edit <id> <text>")?;
+        let id = Self::parse_message_id(id)?;
+        let text = text.trim().to_string();
+        let me = self.peer_id();
+        let ch = self.channel_of_message(g, &id).ok_or("no such message")?;
+        if !self.log_mut(g, ch).edit(id, &me, text.clone()) {
+            return Err("you can only edit your own text messages".into());
+        }
+        self.extras_dirty = true;
+        self.send_signal(g, &Signal::EditMessage { id: id.0, text }, None)?;
+        Ok(vec![])
+    }
+
+    /// `/delete <id>`: takes a message of ours away for everyone.
+    fn delete_message(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        let id = Self::parse_message_id(arg.trim())?;
+        let me = self.peer_id();
+        let ch = self.channel_of_message(g, &id).ok_or("no such message")?;
+        if !self.log_mut(g, ch).delete(id, &me) {
+            return Err("you can only delete your own messages".into());
+        }
+        self.extras_dirty = true;
+        self.send_signal(g, &Signal::DeleteMessage { id: id.0 }, None)?;
+        Ok(vec![])
+    }
+
+    /// `/picture <file>` or `/picture remove`: our profile picture.
+    fn set_picture(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        if arg == "remove" {
+            self.pictures.remove(&self.peer_id());
+            return self.share_picture(true);
+        }
+        let bytes = std::fs::read(arg.trim_matches('"'))?;
+        self.set_picture_bytes(&bytes)
+    }
+
+    /// Our picture from an image's bytes (a file, or what the crop box made).
+    pub fn set_picture_bytes(&mut self, bytes: &[u8]) -> AppResult<Vec<String>> {
+        let me = self.peer_id();
+        self.pictures
+            .insert(me, Arc::new(crate::picture::from_file(bytes)?));
+        let out = self.share_picture(false)?;
+        self.save()?;
+        Ok(out)
+    }
+
+    fn share_picture(&mut self, removed: bool) -> AppResult<Vec<String>> {
+        self.extras_dirty = true;
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        for g in groups {
+            self.send_picture(g, None)?;
+        }
+        Ok(vec![if removed {
+            "Your picture is gone.".into()
+        } else {
+            "Others now see your new picture.".into()
+        }])
+    }
+
+    fn send_picture(&mut self, g: GroupId, to: Option<PeerId>) -> AppResult<()> {
+        let image = self
+            .pictures
+            .get(&self.peer_id())
+            .map(|p| p.as_ref().clone())
+            .unwrap_or_default();
+        self.send_signal(g, &Signal::Picture { image }, to)
+    }
+
+    /// For tests: sends an edit for any message id, as a cheater would.
+    #[cfg(test)]
+    pub(crate) fn test_forge_edit(&mut self, id: [u8; 32], text: &str) {
+        let g = self.current.unwrap();
+        let _ = self.send_signal(
+            g,
+            &Signal::EditMessage {
+                id,
+                text: text.into(),
+            },
+            None,
+        );
+    }
+
+    /// New messages from others since the window last asked.
+    pub fn take_notices(&mut self) -> Vec<ChatNotice> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Only members of our groups may connect (DESIGN §3).
@@ -1168,6 +1405,9 @@ impl App {
             }
             "join" => self.join(rest).await?,
             "file" => self.share_file(rest)?,
+            "edit" => self.edit_message(rest)?,
+            "delete" => self.delete_message(rest)?,
+            "picture" => self.set_picture(rest)?,
             "download" => self.download(rest)?,
             "save" => self.save_file(rest)?,
             "preview" if rest == "stop" => {
@@ -1443,6 +1683,9 @@ impl App {
     /// Tells `to` what we are doing: name, call, screen share, radio.
     fn send_state(&mut self, g: GroupId, to: PeerId) -> AppResult<()> {
         self.send_profile(g, Some(to), true)?;
+        if self.pictures.contains_key(&self.peer_id()) {
+            self.send_picture(g, Some(to))?;
+        }
         if self.media.call_group() == Some(g) {
             self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
         }
@@ -2039,6 +2282,17 @@ impl App {
                 let ch = msg.body.channel;
                 if self.log_mut(g, ch).insert(msg.clone(), now())? {
                     out.push(self.render(g, &msg));
+                    if msg.author != self.peer_id() {
+                        self.notices.push(ChatNotice {
+                            group: self.group_label(g),
+                            author: self.name_of(&msg.author),
+                            preview: match &msg.body.content {
+                                Content::Text(t) => t.clone(),
+                                Content::File { name, .. } => name.clone(),
+                            },
+                            in_view: self.current == Some(g) && self.chan(g) == ch,
+                        });
+                    }
                 }
             }
             GroupPayload::SyncResponse { messages } => {
@@ -2260,6 +2514,7 @@ impl App {
             self.voice.entry(g).or_default().remove(&me);
             return Err(format!("can't start voice: {e}").into());
         }
+        self.media.shared.chime(true);
         self.send_signal(g, &Signal::Voice { on: true }, None)?;
         Ok(vec![format!(
             "Joined voice in \"{}\". Use headphones: echo cancellation is not in yet.",
@@ -2745,6 +3000,32 @@ impl App {
                 }
             }
             Signal::StateQuery => self.send_state(g, sender)?,
+            Signal::EditMessage { id, text } => {
+                // Only the author may: judged by who sent it, not by what
+                // the message claims.
+                if let Some(ch) = self.channel_of_message(g, &MessageId(id))
+                    && self.log_mut(g, ch).edit(MessageId(id), &sender, text)
+                {
+                    self.extras_dirty = true;
+                }
+            }
+            Signal::DeleteMessage { id } => {
+                if let Some(ch) = self.channel_of_message(g, &MessageId(id))
+                    && self.log_mut(g, ch).delete(MessageId(id), &sender)
+                {
+                    self.extras_dirty = true;
+                }
+            }
+            Signal::Picture { image } => {
+                if sender != me {
+                    if image.is_empty() {
+                        self.extras_dirty |= self.pictures.remove(&sender).is_some();
+                    } else if let Ok(img) = crate::picture::from_peer(&image) {
+                        self.pictures.insert(sender, Arc::new(img));
+                        self.extras_dirty = true;
+                    }
+                }
+            }
             Signal::ScreenSince { secs } => {
                 if self
                     .screens
@@ -2776,6 +3057,9 @@ impl App {
                 if changed {
                     let what = if on { "joined" } else { "left" };
                     out.push(format!("{} {what} voice.", self.name_of(&sender)));
+                    if self.media.call_group() == Some(g) && sender != me {
+                        self.media.shared.chime(on);
+                    }
                     // A newcomer learns that we are here too.
                     if on && self.media.call_group() == Some(g) {
                         self.send_signal(g, &Signal::Voice { on: true }, Some(sender))?;

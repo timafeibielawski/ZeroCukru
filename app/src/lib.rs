@@ -7,6 +7,7 @@ mod flight;
 pub mod media;
 #[cfg(test)]
 mod netem;
+mod picture;
 pub mod store;
 #[cfg(test)]
 mod tests;

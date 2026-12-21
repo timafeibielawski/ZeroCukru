@@ -186,7 +186,7 @@ app (egui UI, worn old-web "zero sugar" theme)
 ## 8. Voice
 
 - Opus 1.5+ (internally 48 kHz). The tuning knob is **bitrate**, not sample rate.
-- Fullband speech at **20–28 kbps** by default; adaptive range **12–32 kbps**
+- Fullband speech at **40 kbps** by default; adaptive range **12–40 kbps**
   based on measured loss. Opus 1.5 neural enhancement (NoLACE) keeps 9–12 kbps
   usable on bad links.
 - **DRED + in-band FEC** recover lost packets without retransmission.
@@ -506,7 +506,7 @@ extra layer. Who is in voice, who shares a screen, the radio queue and display
 names are signalled inside MLS group messages (`GroupPayload::Signal`).
 
 - **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
-  32 kbit/s with in-band FEC planned for 20% loss, DTX and VBR: steadiness
+  40 kbit/s with in-band FEC planned for 20% loss, DTX and VBR: steadiness
   before richness. RNNoise suppression and its voice activity detection,
   plus what sound survives suppression, gate the mic, with 100 ms pre-roll
   and 600 ms hangover; adaptive jitter

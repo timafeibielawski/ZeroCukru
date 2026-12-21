@@ -13,10 +13,11 @@ use crate::opus::{Encoder, FRAME, Mode, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::{Error, Result};
 
-/// Voice bitrate: 32 kbps keeps speech clear (Opus is transparent for
-/// voice around there) and leaves room for the redundancy that rebuilds
-/// lost packets; steadiness comes before richness (DESIGN §8).
-pub const VOICE_BITRATE: i32 = 32_000;
+/// Voice bitrate: 40 kbps gives consonants a little more clarity and
+/// headroom while still leaving room for the redundancy that rebuilds
+/// lost packets (DESIGN §8). Opus decoders take any bitrate, so older
+/// peers are unaffected.
+pub const VOICE_BITRATE: i32 = 40_000;
 /// Keep sending this many frames after speech stops, so word endings and
 /// short pauses inside a sentence are not cut off.
 const HANGOVER_FRAMES: u32 = 30;
@@ -1167,7 +1168,7 @@ mod tests {
     fn talk_spurt_edges_end_to_end() {
         use crate::jitter::JitterBuffer;
         use std::time::{Duration, Instant};
-        let mut enc = Encoder::new(Mode::Voice, 1, 32_000).unwrap();
+        let mut enc = Encoder::new(Mode::Voice, 1, VOICE_BITRATE).unwrap();
         let mut jb = JitterBuffer::new().unwrap();
         let mut gate = SoftGate::new(GATE);
         let mut mixer = crate::mixer::Mixer::default();

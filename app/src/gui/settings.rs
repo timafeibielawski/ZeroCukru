@@ -918,6 +918,15 @@ impl Gui {
             );
         }
 
+        let mut notify = self.notify;
+        if tick(ui, &mut notify, "Notify me about new messages", 62).clicked() {
+            self.set_notify(notify);
+        }
+        note(
+            ui,
+            "a note by the tray can when someone writes while you're away or in another chat",
+        );
+
         ui.add_space(16.0);
         self.updates_notes(ui);
 

@@ -25,6 +25,8 @@ use crate::AppResult;
 const KEY_FILE: &str = "identity.zc";
 const DEVICE_FILE: &str = "device.zc";
 pub const STATE_FILE: &str = "state.zc";
+/// Edits, deletions and profile pictures, sealed with the storage key.
+pub const EXTRAS_FILE: &str = "extras.zc";
 /// The name shown on the sign-in screen: the one thing kept unencrypted,
 /// like the user name on a PC's own sign-in screen.
 const NAME_FILE: &str = "name.txt";
@@ -154,6 +156,7 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
         KEY_FILE,
         DEVICE_FILE,
         STATE_FILE,
+        EXTRAS_FILE,
         NAME_FILE,
         HINT_FILE,
         "audio.prefs",

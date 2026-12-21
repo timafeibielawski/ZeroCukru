@@ -8,7 +8,7 @@ use std::sync::mpsc as std_mpsc;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, MissedTickBehavior};
 use zc_core::Identity;
-use zerocukru::app::{App, Snapshot, Streams, is_chat_line};
+use zerocukru::app::{App, ChatNotice, Snapshot, Streams, is_chat_line};
 use zerocukru::media::MediaShared;
 use zerocukru::{AppResult, Args, store};
 
@@ -37,9 +37,12 @@ pub enum ToBackend {
     Say(String),
     /// Preview an encrypted file directly from the local vault.
     PreviewAudioFile(String),
+    /// The bytes of a picture in the vault, for its thumbnail in the chat.
     PreviewImageFile(String),
     PreviewVideoFile(String),
     PausePreview(bool),
+    /// Our profile picture, from the crop box (PNG bytes).
+    Picture(Vec<u8>),
     StopVideoPreview,
     ExportAccount {
         path: String,
@@ -63,10 +66,13 @@ pub enum ToUi {
     /// Delete stopped partway; the text says what is left.
     DeleteFailed(String),
     Snapshot(Box<Snapshot>),
+    /// A picture from the vault (or why it can't be shown), by file id.
     ImagePreview {
-        title: String,
-        data: Vec<u8>,
+        id: String,
+        data: Result<Vec<u8>, String>,
     },
+    /// Someone wrote in a chat.
+    Chat(ChatNotice),
     VideoPreview {
         title: String,
         data: Vec<u8>,
@@ -319,14 +325,18 @@ async fn run_session(
                 Some(ToBackend::PreviewAudioFile(id)) => {
                     ui.deliver(app.preview_audio_from_vault(&id));
                 }
-                Some(ToBackend::PreviewImageFile(id)) => match app.preview_image_from_vault(&id) {
-                    Ok((title, data)) => ui.send(ToUi::ImagePreview { title, data }),
-                    Err(e) => ui.send(ToUi::Error(e.to_string())),
-                },
+                Some(ToBackend::PreviewImageFile(id)) => {
+                    let data = app
+                        .preview_image_from_vault(&id)
+                        .map(|(_, data)| data)
+                        .map_err(|e| e.to_string());
+                    ui.send(ToUi::ImagePreview { id, data });
+                }
                 Some(ToBackend::PreviewVideoFile(id)) => match app.video_from_vault(&id) {
                     Ok((title, data)) => ui.send(ToUi::VideoPreview { title, data }),
                     Err(e) => ui.send(ToUi::Error(e.to_string())),
                 },
+                Some(ToBackend::Picture(bytes)) => ui.deliver(app.set_picture_bytes(&bytes)),
                 Some(ToBackend::StopVideoPreview) => {
                     ui.deliver(app.command("/preview stop").await);
                 }
@@ -386,6 +396,9 @@ async fn run_session(
                 app.media_event(m);
                 continue;
             }
+        }
+        for notice in app.take_notices() {
+            ui.send(ToUi::Chat(notice));
         }
         publish(&app);
     }
