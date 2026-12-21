@@ -327,6 +327,24 @@ impl MlsClient {
             .collect()
     }
 
+    /// Who created the group: the member at the first leaf, where MLS puts
+    /// the creator. `None` once they have left (the slot stays empty).
+    pub fn creator(&self, id: GroupId) -> Result<Option<PeerId>> {
+        let group = self.groups.get(&id).ok_or(Error::UnknownGroup)?;
+        group
+            .members()
+            .find(|m| m.index.u32() == 0)
+            .map(|m| {
+                Ok(PeerId(
+                    m.credential
+                        .serialized_content()
+                        .try_into()
+                        .map_err(|_| Error::Format)?,
+                ))
+            })
+            .transpose()
+    }
+
     /// A secret shared by all current members, for deriving media keys.
     pub fn export_secret(&mut self, id: GroupId, label: &str, len: usize) -> Result<Vec<u8>> {
         let crypto = self.provider.crypto();

@@ -7,20 +7,29 @@ license.workspace = true
 [dependencies]
 # OpenGL renderer and bundled fonts only: wgpu and system font loading
 # roughly triple memory use for no gain in a chat window.
+miniz_oxide = "0.8.9"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 postcard = { version = "1.2.0", features = ["alloc"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
-zc-chat = { version = "0.1.0", path = "../crates/zc-chat" }
-zc-core = { version = "0.1.0", path = "../crates/zc-core" }
-zc-files = { version = "0.1.0", path = "../crates/zc-files" }
-zc-net = { version = "0.1.0", path = "../crates/zc-net" }
-zc-platform = { version = "0.1.0", path = "../crates/zc-platform" }
-zc-radio = { version = "0.1.0", path = "../crates/zc-radio" }
-zc-video = { version = "0.1.0", path = "../crates/zc-video" }
-zc-voice = { version = "0.1.0", path = "../crates/zc-voice" }
+zc-chat = { version = "1.0.11", path = "../crates/zc-chat" }
+zc-core = { version = "1.0.11", path = "../crates/zc-core" }
+zc-files = { version = "1.0.11", path = "../crates/zc-files" }
+zc-net = { version = "1.0.11", path = "../crates/zc-net" }
+zc-platform = { version = "1.0.11", path = "../crates/zc-platform" }
+zc-radio = { version = "1.0.11", path = "../crates/zc-radio" }
+zc-video = { version = "1.0.11", path = "../crates/zc-video" }
+zc-voice = { version = "1.0.11", path = "../crates/zc-voice" }
 zeroize = "1.9.2"
-
-[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "tiff"] }
 tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+# Only so the design screenshot test can open a window off the main thread;
+# the same winit eframe uses.
+winit = "0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }

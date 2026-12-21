@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 
 use tokio::sync::mpsc;
+use tokio::time::{Duration, MissedTickBehavior};
 use zc_core::Identity;
 use zerocukru::app::{App, Snapshot, Streams, is_chat_line};
 use zerocukru::media::MediaShared;
@@ -21,6 +22,8 @@ pub enum ToBackend {
     Create {
         name: String,
         passphrase: String,
+        /// A reminder shown on the sign-in screen; may be empty.
+        hint: String,
         remember: bool,
     },
     /// Set up this PC with an account file from another one.
@@ -32,12 +35,22 @@ pub enum ToBackend {
     Command(String),
     /// A chat message, sent as typed.
     Say(String),
+    /// Preview an encrypted file directly from the local vault.
+    PreviewAudioFile(String),
+    PreviewImageFile(String),
+    PreviewVideoFile(String),
+    PausePreview(bool),
+    StopVideoPreview,
     ExportAccount {
         path: String,
         passphrase: String,
     },
     /// Closes the account; this PC asks for the passphrase next time.
     SignOut,
+    /// Removes the account from this PC for good.
+    DeleteAccount {
+        passphrase: String,
+    },
 }
 
 pub enum ToUi {
@@ -45,7 +58,13 @@ pub enum ToUi {
     Opened(Arc<MediaShared>),
     /// Back to the sign-in screen.
     SignedOut,
+    /// The account is gone from this PC; back to "create your account".
+    Deleted,
+    /// Delete stopped partway; the text says what is left.
+    DeleteFailed(String),
     Snapshot(Box<Snapshot>),
+    ImagePreview { title: String, data: Vec<u8> },
+    VideoPreview { title: String, data: Vec<u8> },
     Notice(String),
     Error(String),
     /// An approved invite ticket to show with a Copy button.
@@ -112,7 +131,7 @@ fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocke
         return Err("Choose a username.".into());
     }
     if passphrase.chars().count() < 8 {
-        return Err("Use at least 8 characters for the passphrase.".into());
+        return Err("Use at least 8 characters for the password.".into());
     }
     store::create(&args.data, passphrase, Identity::generate()?)
 }
@@ -121,6 +140,9 @@ fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocke
 enum End {
     Quit,
     SignedOut,
+    Deleted,
+    /// Delete was asked for but files are left; the text says which.
+    DeleteFailed(String),
 }
 
 type Opened = (App, Streams, Option<String>);
@@ -146,6 +168,8 @@ async fn run(
         match run_session(&ui, &args, &mut rx, session).await {
             End::Quit => return,
             End::SignedOut => ui.send(ToUi::SignedOut),
+            End::Deleted => ui.send(ToUi::Deleted),
+            End::DeleteFailed(e) => ui.send(ToUi::DeleteFailed(e)),
         }
     }
 }
@@ -153,6 +177,7 @@ async fn run(
 fn config(args: &Args) -> zc_net::Config {
     zc_net::Config {
         use_relays: !args.local,
+        ..Default::default()
     }
 }
 
@@ -162,7 +187,7 @@ async fn open_remembered(ui: &Ui, args: &Args) -> Option<Opened> {
     }
     let Some(unlocked) = store::unlock_remembered(&args.data) else {
         ui.send(ToUi::Error(
-            "This PC can't sign you in by itself any more. Enter your passphrase.".into(),
+            "This PC can't sign you in by itself any more. Enter your password.".into(),
         ));
         return None;
     };
@@ -188,15 +213,26 @@ async fn sign_in(
                 remember,
             } => (
                 store::unlock(&args.data, &passphrase)
-                    .map_err(|_| "That passphrase isn't right.".into()),
+                    .map_err(|_| "That password isn't right.".into()),
                 remember,
                 None,
             ),
             ToBackend::Create {
                 name,
                 passphrase,
+                hint,
                 remember,
-            } => (create(args, &name, &passphrase), remember, Some(name)),
+            } => {
+                let made = create(args, &name, &passphrase);
+                if made.is_ok()
+                    && let Err(e) = store::save_hint(&args.data, &hint)
+                {
+                    ui.send(ToUi::Notice(format!(
+                        "Couldn't keep the password hint: {e}"
+                    )));
+                }
+                (made, remember, Some(name))
+            }
             ToBackend::Import {
                 path,
                 passphrase,
@@ -263,14 +299,34 @@ async fn run_session(
         ui.send(ToUi::Snapshot(Box::new(snap)));
     };
     publish(&app);
+    let mut presence_tick = tokio::time::interval(Duration::from_secs(5));
+    presence_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    presence_tick.tick().await;
 
     loop {
         tokio::select! {
+            _ = presence_tick.tick() => {},
             msg = rx.recv() => match msg {
                 None => break,
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),
                 Some(ToBackend::Say(text)) => ui.deliver(app.send_text(&text)),
+                Some(ToBackend::PreviewAudioFile(id)) => {
+                    ui.deliver(app.preview_audio_from_vault(&id));
+                }
+                Some(ToBackend::PreviewImageFile(id)) => match app.preview_image_from_vault(&id) {
+                    Ok((title, data)) => ui.send(ToUi::ImagePreview { title, data }),
+                    Err(e) => ui.send(ToUi::Error(e.to_string())),
+                },
+                Some(ToBackend::PreviewVideoFile(id)) => match app.video_from_vault(&id) {
+                    Ok((title, data)) => ui.send(ToUi::VideoPreview { title, data }),
+                    Err(e) => ui.send(ToUi::Error(e.to_string())),
+                },
+                Some(ToBackend::StopVideoPreview) => {
+                    ui.deliver(app.command("/preview stop").await);
+                }
+                Some(ToBackend::PausePreview(paused)) => app.pause_local_preview(paused),
                 Some(ToBackend::ExportAccount { path, passphrase }) => {
+                    app.flush_saves();
                     let dir = args.data.clone();
                     // Argon2 takes a moment; keep the network loop running.
                     let done = tokio::task::spawn_blocking(move || {
@@ -289,6 +345,31 @@ async fn run_session(
                     let _ = store::forget(&args.data);
                     app.shutdown().await;
                     return End::SignedOut;
+                }
+                Some(ToBackend::DeleteAccount { passphrase }) => {
+                    let dir = args.data.clone();
+                    let check = passphrase.clone();
+                    let ok = tokio::task::spawn_blocking(move || store::unlock(&dir, &check).is_ok())
+                        .await
+                        .unwrap_or(false);
+                    if !ok {
+                        ui.send(ToUi::Error("That password isn't right.".into()));
+                        continue;
+                    }
+                    // Close everything first, so nothing writes the account
+                    // back while it is being removed.
+                    app.shutdown().await;
+                    drop(app);
+                    let dir = args.data.clone();
+                    let done = tokio::task::spawn_blocking(move || {
+                        store::delete_account(&dir, &passphrase).map_err(|e| e.to_string())
+                    })
+                    .await;
+                    return match done {
+                        Ok(Ok(())) => End::Deleted,
+                        Ok(Err(e)) => End::DeleteFailed(e),
+                        Err(e) => End::DeleteFailed(e.to_string()),
+                    };
                 }
                 Some(ToBackend::SignIn { .. } | ToBackend::Create { .. } | ToBackend::Import { .. }) => {}
             },

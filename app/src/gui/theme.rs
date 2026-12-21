@@ -1,11 +1,12 @@
-//! The "mood board" theme (DESIGN §14): black lace with rounded pins on it,
-//! as on a Pinterest board, in black, ivory, crimson and berry. Headings are
-//! set in a magazine serif; paper tape and push pins hold things in place.
+//! The "zero sugar" theme (DESIGN §14): a home page from the golden age of
+//! the web, left in a cellar for twenty years. Worn black with a faded
+//! folk-shawl rose print, square boxes with hard shadows and gold trim,
+//! title strips, coins and fringe, a ticker and little badges, in black,
+//! ivory, crimson, berry and gold. Every picture is drawn here in code.
 //!
-//! Fonts come from the system: Segoe UI and its icons, Georgia, Times New
-//! Roman for the masthead and Yu Gothic for the katakana. Where they are
-//! missing (Linux), egui's own fonts are used and icons and katakana are left
-//! out.
+//! Fonts come from Windows: Verdana for text, Times New Roman for headings
+//! and the masthead, Georgia italic, Segoe icons and Yu Gothic for the
+//! katakana. Where one is missing, egui's own fonts stand in.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +22,9 @@ use egui::{
 };
 
 /// Behind everything.
-pub const INK: Color32 = Color32::from_rgb(11, 10, 12);
+pub const INK: Color32 = Color32::from_rgb(8, 7, 8);
 /// A pin on the board: cards, panels' contents.
-pub const PIN: Color32 = Color32::from_rgb(23, 21, 25);
+pub const PIN: Color32 = Color32::from_rgb(16, 14, 16);
 pub const RAISED: Color32 = Color32::from_rgb(38, 34, 40);
 pub const DIALOG: Color32 = Color32::from_rgb(25, 22, 27);
 pub const LINE: Color32 = Color32::from_rgb(54, 48, 56);
@@ -32,27 +33,32 @@ pub const HEADING: Color32 = Color32::from_rgb(251, 247, 241);
 pub const MUTED: Color32 = Color32::from_rgb(158, 148, 154);
 /// Ivory paper.
 pub const PAPER: Color32 = Color32::from_rgb(243, 237, 228);
-/// Pomegranate red.
-pub const ACCENT: Color32 = Color32::from_rgb(208, 22, 60);
-pub const ACCENT_HOT: Color32 = Color32::from_rgb(232, 46, 82);
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(160, 14, 44);
+/// Neon magenta.
+pub const ACCENT: Color32 = Color32::from_rgb(150, 18, 138);
+pub const ACCENT_HOT: Color32 = Color32::from_rgb(207, 55, 182);
+pub const ACCENT_DEEP: Color32 = Color32::from_rgb(110, 20, 98);
 pub const ON_ACCENT: Color32 = Color32::WHITE;
-/// Red that reads as text on black: links, small accents.
-pub const ROSE: Color32 = Color32::from_rgb(255, 118, 146);
+/// Magenta that reads as text on black: links, small accents.
+pub const ROSE: Color32 = Color32::from_rgb(226, 120, 214);
 pub const PLUM: Color32 = Color32::from_rgb(48, 16, 38);
 pub const GOLD: Color32 = Color32::from_rgb(210, 172, 96);
 /// Selected rows and selected text: dark enough for white text.
-pub const SELECTED: Color32 = Color32::from_rgb(112, 18, 44);
+pub const SELECTED: Color32 = Color32::from_rgb(96, 20, 86);
 pub const ERROR: Color32 = Color32::from_rgb(255, 110, 124);
-pub const DANGER: Color32 = Color32::from_rgb(150, 16, 42);
+pub const DANGER: Color32 = Color32::from_rgb(150, 16, 70);
 pub const TALKING: Color32 = Color32::from_rgb(98, 214, 140);
 pub const QUIET: Color32 = Color32::from_rgb(72, 64, 72);
-pub const MINE_FILL: Color32 = Color32::from_rgb(76, 18, 40);
+pub const MINE_FILL: Color32 = Color32::from_rgb(57, 18, 39);
 
 /// Corner radius of pins.
-pub const PIN_RADIUS: u8 = 18;
-/// Buttons and text boxes: half their height, so they are pills.
-const PILL: u8 = 15;
+/// Boxes are nearly square, as web pages were.
+pub const PIN_RADIUS: u8 = 3;
+/// Buttons and text boxes.
+pub const PILL: u8 = 3;
+/// The thin light line around boxes and buttons.
+pub const TRIM: Color32 = Color32::from_rgb(120, 100, 114);
+/// The neon line around the stream player and along the bars.
+pub const NEON: Color32 = Color32::from_rgb(200, 104, 198);
 
 /// Jewel tones for people; bright enough for a name on black and dark enough
 /// for a white initial.
@@ -79,11 +85,11 @@ pub mod icon {
     pub const MIC_OFF: char = '\u{EC54}';
     pub const HEADPHONES: char = '\u{E7F6}';
     pub const SPEAKER_OFF: char = '\u{E74F}';
+    pub const SPEAKER: char = '\u{E767}';
     pub const HANG_UP: char = '\u{E778}';
     pub const SCREEN: char = '\u{E7F4}';
     pub const STOP: char = '\u{E71A}';
     pub const COPY: char = '\u{E8C8}';
-    pub const CHECK: char = '\u{E73E}';
     pub const CLOSE: char = '\u{E711}';
     pub const LOCK: char = '\u{E72E}';
     pub const FULL_SCREEN: char = '\u{E740}';
@@ -98,6 +104,13 @@ pub mod icon {
     pub const CONTACT: char = '\u{E77B}';
     pub const DOCUMENT: char = '\u{E8A5}';
     pub const APP: char = '\u{ECAA}';
+    pub const ATTACH: char = '\u{E723}';
+    pub const DOWNLOAD: char = '\u{E896}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const SAVE: char = '\u{E74E}';
+    pub const FOLDER: char = '\u{E838}';
+    pub const DELETE: char = '\u{E74D}';
+    pub const SETTINGS: char = '\u{E713}';
 }
 
 const SERIF: &str = "serif";
@@ -105,6 +118,7 @@ const SERIF_ITALIC: &str = "serif-italic";
 const MASTHEAD: &str = "masthead";
 const POSTER: &str = "poster";
 const SEMIBOLD: &str = "semibold";
+const HAND: &str = "hand";
 static HAVE_ICONS: AtomicBool = AtomicBool::new(false);
 static HAVE_KANA: AtomicBool = AtomicBool::new(false);
 
@@ -127,6 +141,11 @@ pub fn poster() -> FontFamily {
     FontFamily::Name(POSTER.into())
 }
 
+/// Scrawly handwriting (Ink Free, else Comic Sans), for the notepad.
+pub fn hand() -> FontFamily {
+    FontFamily::Name(HAND.into())
+}
+
 pub fn semibold() -> FontFamily {
     FontFamily::Name(SEMIBOLD.into())
 }
@@ -147,20 +166,15 @@ pub fn apply(ctx: &egui::Context) {
     v.override_text_color = None;
     v.panel_fill = INK;
     v.window_fill = DIALOG;
-    v.window_stroke = Stroke::new(1.0, LINE);
-    v.window_corner_radius = CornerRadius::same(20);
-    v.menu_corner_radius = CornerRadius::same(14);
-    v.window_shadow = Shadow {
-        offset: [0, 14],
-        blur: 40,
-        spread: 0,
-        color: Color32::from_black_alpha(200),
-    };
+    v.window_stroke = Stroke::new(1.0, TRIM);
+    v.window_corner_radius = CornerRadius::same(4);
+    v.menu_corner_radius = CornerRadius::same(3);
+    v.window_shadow = HARD_SHADOW;
     v.popup_shadow = Shadow {
-        offset: [0, 6],
-        blur: 18,
+        offset: [4, 4],
+        blur: 0,
         spread: 0,
-        color: Color32::from_black_alpha(170),
+        color: Color32::from_black_alpha(220),
     };
     v.extreme_bg_color = Color32::from_rgb(8, 7, 9);
     v.text_edit_bg_color = Some(Color32::from_rgb(14, 12, 15));
@@ -183,12 +197,12 @@ pub fn apply(ctx: &egui::Context) {
     w.noninteractive.corner_radius = pill;
     w.inactive.weak_bg_fill = RAISED;
     w.inactive.bg_fill = Color32::from_rgb(52, 46, 54);
-    w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(66, 58, 68));
+    w.inactive.bg_stroke = Stroke::new(1.0, TRIM);
     w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     w.inactive.corner_radius = pill;
     w.hovered.weak_bg_fill = Color32::from_rgb(54, 47, 56);
     w.hovered.bg_fill = Color32::from_rgb(66, 58, 68);
-    w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(214, 204, 200));
+    w.hovered.bg_stroke = Stroke::new(1.0, GOLD);
     w.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
     w.hovered.corner_radius = pill;
     w.hovered.expansion = 0.0;
@@ -209,20 +223,20 @@ pub fn apply(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(8.0, 6.0);
-        s.spacing.button_padding = vec2(14.0, 6.0);
-        s.spacing.interact_size.y = 30.0;
+        s.spacing.button_padding = vec2(12.0, 5.0);
+        s.spacing.interact_size.y = 28.0;
         s.spacing.menu_margin = Margin::same(8);
         s.text_styles = [
             (
                 TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
+                FontId::new(11.0, FontFamily::Proportional),
             ),
-            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
+                FontId::new(13.0, FontFamily::Proportional),
             ),
-            (TextStyle::Heading, FontId::new(26.0, serif())),
+            (TextStyle::Heading, FontId::new(26.0, masthead())),
             (
                 TextStyle::Monospace,
                 FontId::new(13.0, FontFamily::Monospace),
@@ -259,7 +273,9 @@ fn add_font(fonts: &mut FontDefinitions, key: &str, files: &[&str]) -> bool {
 
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let regular = add_font(&mut fonts, "segoe", &["segoeui.ttf"]);
+    // Verdana: the face of the early web. Segoe UI fills its gaps.
+    let regular = add_font(&mut fonts, "verdana", &["verdana.ttf"]);
+    let segoe = add_font(&mut fonts, "segoe", &["segoeui.ttf"]);
     let named = [
         (SEMIBOLD, add_font(&mut fonts, SEMIBOLD, &["seguisb.ttf"])),
         (
@@ -272,11 +288,19 @@ fn load_fonts(ctx: &egui::Context) {
         ),
         (
             MASTHEAD,
-            add_font(&mut fonts, MASTHEAD, &["times.ttf", "georgia.ttf"]),
+            add_font(
+                &mut fonts,
+                MASTHEAD,
+                &["timesbd.ttf", "times.ttf", "georgia.ttf"],
+            ),
         ),
         (
             POSTER,
             add_font(&mut fonts, POSTER, &["seguibl.ttf", "ariblk.ttf"]),
+        ),
+        (
+            HAND,
+            add_font(&mut fonts, HAND, &["Inkfree.ttf", "comic.ttf"]),
         ),
     ];
     let icons = add_font(
@@ -291,8 +315,11 @@ fn load_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    if regular {
+    if segoe {
         prop.insert(0, "segoe".into());
+    }
+    if regular {
+        prop.insert(0, "verdana".into());
     }
     if icons {
         prop.push("segoe-icons".into());
@@ -339,14 +366,19 @@ pub fn icon_or(icon: char, fallback: &str) -> String {
 
 #[derive(Clone)]
 pub struct Textures {
-    pub lace: TextureHandle,
     /// The app icon: a zero-sugar soda can.
     pub can: TextureHandle,
+    /// The eye and rose of the art column.
+    pub eye: TextureHandle,
 }
 
-const LACE_PX: usize = 256;
-/// How big one lace tile is on screen, in points.
-const LACE_TILE: f32 = 230.0;
+/// Old-web boxes cast a hard shadow, down and to the right.
+pub const HARD_SHADOW: Shadow = Shadow {
+    offset: [5, 5],
+    blur: 0,
+    spread: 0,
+    color: Color32::from_black_alpha(210),
+};
 
 /// The theme's textures, made on first use.
 pub fn textures(ctx: &egui::Context) -> Textures {
@@ -354,14 +386,6 @@ pub fn textures(ctx: &egui::Context) -> Textures {
     if let Some(t) = ctx.data(|d| d.get_temp::<Textures>(id)) {
         return t;
     }
-    let lace = ctx.load_texture(
-        "lace",
-        lace_image(),
-        TextureOptions {
-            wrap_mode: egui::TextureWrapMode::Repeat,
-            ..TextureOptions::LINEAR
-        },
-    );
     let can = ctx.load_texture(
         "can",
         ColorImage::from_rgba_unmultiplied(
@@ -370,88 +394,16 @@ pub fn textures(ctx: &egui::Context) -> Textures {
         ),
         TextureOptions::LINEAR,
     );
-    let t = Textures { lace, can };
+    let eye = image::load_from_memory(include_bytes!("../../assets/eye.png"))
+        .map(|i| {
+            let i = i.to_rgba8();
+            ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i)
+        })
+        .unwrap_or_else(|_| ColorImage::filled([1, 1], PIN));
+    let eye = ctx.load_texture("eye", eye, TextureOptions::LINEAR);
+    let t = Textures { can, eye };
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
-}
-
-fn coverage(distance: f32, half_width: f32) -> f32 {
-    (half_width + 0.5 - distance).clamp(0.0, 1.0)
-}
-
-/// One seamless tile of lace: rosettes on a diamond net.
-fn lace_image() -> ColorImage {
-    use std::f32::consts::{FRAC_PI_8, TAU};
-    let n = LACE_PX as f32;
-    let big = [
-        pos2(0.0, 0.0),
-        pos2(n, 0.0),
-        pos2(0.0, n),
-        pos2(n, n),
-        pos2(n / 2.0, n / 2.0),
-    ];
-    let small = [
-        pos2(n / 2.0, 0.0),
-        pos2(n / 2.0, n),
-        pos2(0.0, n / 2.0),
-        pos2(n, n / 2.0),
-    ];
-    let mut pixels = Vec::with_capacity(LACE_PX * LACE_PX);
-    for y in 0..LACE_PX {
-        for x in 0..LACE_PX {
-            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
-            // The net: two families of diagonals, 8 px apart, so it tiles.
-            let a = ((p.x + p.y) / 8.0).fract();
-            let b = ((p.x - p.y + n) / 8.0).fract();
-            let net = (a.min(1.0 - a)).min(b.min(1.0 - b)) * 8.0 / std::f32::consts::SQRT_2;
-            let mut v: f32 = coverage(net, 0.35) * 0.32;
-            for c in big {
-                let d = p - c;
-                let r = d.length();
-                if r > 70.0 {
-                    continue;
-                }
-                let t = d.y.atan2(d.x);
-                let petal = 56.0 * (0.6 + 0.4 * (4.0 * t).cos().abs());
-                let inner = 30.0 * (0.72 + 0.28 * (4.0 * t + FRAC_PI_8 * 2.0).cos().abs());
-                let scallop = 64.0 + 3.5 * (16.0 * t).cos();
-                let mut m = coverage((r - petal).abs(), 1.1)
-                    .max(coverage((r - inner).abs(), 0.9))
-                    .max(coverage((r - 12.0).abs(), 0.9))
-                    .max(coverage(r - 4.0, 0.0))
-                    .max(coverage((r - scallop).abs(), 0.7) * 0.8);
-                // A ring of beads between the petals.
-                for k in 0..8 {
-                    let ang = k as f32 * TAU / 8.0 + FRAC_PI_8;
-                    let bead = c + vec2(ang.cos(), ang.sin()) * 44.0;
-                    m = m.max(coverage((p - bead).length() - 2.4, 0.0));
-                }
-                // Solid lace inside the rosette hides the net.
-                if r < petal {
-                    v *= 0.3;
-                }
-                v = v.max(m);
-            }
-            for c in small {
-                let d = p - c;
-                let r = d.length();
-                if r > 30.0 {
-                    continue;
-                }
-                let t = d.y.atan2(d.x);
-                let petal = 24.0 * (0.45 + 0.55 * (2.0 * t + FRAC_PI_8 * 4.0).cos().abs());
-                let m = coverage((r - petal).abs(), 0.9)
-                    .max(coverage(r - 3.0, 0.0))
-                    .max(coverage((r - 27.0).abs(), 0.6) * 0.7);
-                if r < petal {
-                    v *= 0.3;
-                }
-                v = v.max(m);
-            }
-            pixels.push(Color32::from_white_alpha((v.clamp(0.0, 1.0) * 255.0) as u8));
-        }
-    }
-    ColorImage::new([LACE_PX, LACE_PX], pixels)
 }
 
 // ---- painting ---------------------------------------------------------------
@@ -474,64 +426,39 @@ pub fn glow(center: Pos2, radius: f32, color: Color32) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// The board: black, a little berry light, and lace. Lace is laid out from
-/// the screen origin, so it stays put when panels move.
-pub fn backdrop(ctx: &egui::Context, painter: &Painter, rect: Rect) {
+/// The page: black, a little berry light, and the worn shawl print, laid
+/// out from the screen origin so it stays put when panels move.
+pub fn backdrop(_ctx: &egui::Context, painter: &Painter, rect: Rect) {
     painter.rect_filled(rect, 0.0, INK);
     let size = rect.width().max(rect.height());
     painter.add(glow(
-        rect.right_bottom() + vec2(-rect.width() * 0.15, 0.0),
-        size * 0.7,
-        Color32::from_rgba_unmultiplied(110, 18, 66, 70),
+        rect.right_bottom() + vec2(-rect.width() * 0.2, 0.0),
+        size * 0.6,
+        Color32::from_rgba_unmultiplied(110, 18, 100, 40),
     ));
-    painter.add(glow(
-        rect.left_top() + vec2(rect.width() * 0.1, rect.height() * 0.15),
-        size * 0.45,
-        Color32::from_rgba_unmultiplied(140, 14, 40, 34),
-    ));
-    let lace = textures(ctx).lace;
-    let mut mesh = Mesh::with_texture(lace.id());
-    let uv = Rect::from_min_max(
-        (rect.min.to_vec2() / LACE_TILE).to_pos2(),
-        (rect.max.to_vec2() / LACE_TILE).to_pos2(),
-    );
-    mesh.add_rect_with_uv(rect, uv, Color32::from_rgb(70, 58, 74));
-    painter.add(Shape::mesh(mesh));
 }
 
-/// The shadow a pin casts on the board.
+/// The hard shadow a box casts on the page; further when lifted.
 pub fn pin_shadow(rect: Rect, lifted: bool) -> Shape {
     let shadow = if lifted {
         Shadow {
-            offset: [0, 12],
-            blur: 28,
-            spread: 0,
-            color: Color32::from_black_alpha(210),
+            offset: [8, 8],
+            ..HARD_SHADOW
         }
     } else {
-        Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(160),
-        }
+        HARD_SHADOW
     };
     shadow.as_shape(rect, CornerRadius::same(PIN_RADIUS)).into()
 }
 
-/// A pin to lay things out in.
+/// A box to lay things out in: square, gold-trimmed, hard shadow.
 pub fn pin() -> Frame {
     Frame::new()
         .fill(PIN)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(40, 35, 42)))
+        .stroke(Stroke::new(1.0, TRIM))
         .corner_radius(PIN_RADIUS)
-        .inner_margin(Margin::same(14))
-        .shadow(Shadow {
-            offset: [0, 6],
-            blur: 18,
-            spread: 0,
-            color: Color32::from_black_alpha(160),
-        })
+        .inner_margin(Margin::same(12))
+        .shadow(HARD_SHADOW)
 }
 
 /// Fills a polygon that every point of can be seen from its first point,
@@ -549,51 +476,84 @@ pub fn fan(points: &[Pos2], center: Pos2, color: Color32) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// A strip of paper tape, `length` long, turned by `angle` radians.
-pub fn tape(center: Pos2, length: f32, angle: f32) -> Shape {
-    let along = Vec2::angled(angle);
-    let across = along.rot90();
-    let (half, hw) = (length / 2.0, 9.0);
-    let at = |u: f32, v: f32| center + along * u + across * v;
-    let teeth = 5;
-    let mut pts = vec![at(-half, -hw), at(half, -hw)];
-    for k in 1..teeth {
-        let v = -hw + 2.0 * hw * k as f32 / teeth as f32;
-        pts.push(at(half - if k % 2 == 1 { 2.5 } else { 0.0 }, v));
-    }
-    pts.push(at(half, hw));
-    pts.push(at(-half, hw));
-    for k in (1..teeth).rev() {
-        let v = -hw + 2.0 * hw * k as f32 / teeth as f32;
-        pts.push(at(-half + if k % 2 == 1 { 2.5 } else { 0.0 }, v));
-    }
-    fan(
-        &pts,
-        center,
-        Color32::from_rgba_unmultiplied(236, 224, 200, 150),
-    )
-}
-
-/// Tape over two top corners of `rect`.
-pub fn tape_corners(rect: Rect) -> Vec<Shape> {
+/// A gold coin with a hole and a rim, as sewn on a coin scarf.
+pub fn coin(at: Pos2, r: f32) -> Vec<Shape> {
     vec![
-        tape(rect.left_top() + vec2(14.0, 6.0), 64.0, -0.7),
-        tape(rect.right_top() + vec2(-14.0, 6.0), 64.0, 0.7),
-    ]
-}
-
-/// A red push pin, stuck in at `at`.
-pub fn push_pin(at: Pos2) -> Vec<Shape> {
-    vec![
-        Shape::circle_filled(at + vec2(3.0, 4.0), 6.5, Color32::from_black_alpha(130)),
-        Shape::circle_filled(at, 6.5, ACCENT),
-        Shape::circle_stroke(at, 6.5, Stroke::new(1.0, Color32::from_rgb(90, 6, 24))),
+        Shape::circle_filled(at + vec2(2.0, 2.0), r, Color32::from_black_alpha(150)),
+        Shape::circle_filled(at, r, GOLD),
+        Shape::circle_stroke(
+            at,
+            r - 0.5,
+            Stroke::new(1.0, Color32::from_rgb(120, 88, 36)),
+        ),
+        Shape::circle_stroke(
+            at,
+            r * 0.62,
+            Stroke::new(0.8, Color32::from_rgb(150, 116, 52)),
+        ),
+        Shape::circle_filled(at, r * 0.22, INK),
         Shape::circle_filled(
-            at + vec2(-2.0, -2.2),
-            2.2,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+            at + vec2(-r * 0.4, -r * 0.45),
+            r * 0.22,
+            Color32::from_rgba_unmultiplied(255, 246, 214, 200),
         ),
     ]
+}
+
+/// Gold corner pieces on all four corners of `rect`: an L of trim, a
+/// diamond and a coin.
+pub fn ornament_corners(rect: Rect) -> Vec<Shape> {
+    let mut out = Vec::new();
+    let arm = 18.0;
+    let inset = 5.0;
+    let stroke = Stroke::new(1.5, GOLD);
+    for (corner, sx, sy) in [
+        (rect.left_top(), 1.0, 1.0),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+    ] {
+        let c = corner + vec2(sx * inset, sy * inset);
+        out.push(Shape::line(
+            vec![c + vec2(sx * arm, 0.0), c, c + vec2(0.0, sy * arm)],
+            stroke,
+        ));
+        let d = c + vec2(sx * 7.0, sy * 7.0);
+        out.push(Shape::convex_polygon(
+            vec![
+                d + vec2(0.0, -3.5),
+                d + vec2(3.5, 0.0),
+                d + vec2(0.0, 3.5),
+                d + vec2(-3.5, 0.0),
+            ],
+            ACCENT,
+            Stroke::new(1.0, GOLD),
+        ));
+        out.extend(coin(corner, 4.5));
+    }
+    out
+}
+
+/// Shawl fringe hanging from the bottom of `rect`: knotted tassels in gold
+/// and crimson.
+pub fn fringe(rect: Rect, length: f32) -> Vec<Shape> {
+    let mut out = Vec::new();
+    let step = 7.0;
+    let count = ((rect.width() - 12.0) / step).floor().max(0.0) as usize;
+    let x0 = rect.center().x - count as f32 * step / 2.0;
+    for i in 0..=count {
+        let x = x0 + i as f32 * step;
+        let color = if i % 3 == 1 { ACCENT } else { GOLD };
+        let sway = if i % 2 == 0 { 0.8 } else { -0.8 };
+        let top = pos2(x, rect.bottom());
+        let len = length * (0.85 + 0.15 * ((i * 7 % 5) as f32 / 4.0));
+        out.push(Shape::line_segment(
+            [top, top + vec2(sway, len)],
+            Stroke::new(1.4, color),
+        ));
+        out.push(Shape::circle_filled(top + vec2(0.0, 2.5), 1.8, color));
+    }
+    out
 }
 
 /// Text with extra space between letters, as on a magazine cover.
@@ -680,6 +640,16 @@ pub fn bar<R>(
             rect.bottom() - 1.5,
             Stroke::new(3.0, ACCENT),
         ));
+        // A row of coins along the rule, like the edge of a coin scarf.
+        let mut x = rect.left() + 10.0;
+        while x < rect.right() - 6.0 {
+            shapes.push(Shape::circle_filled(
+                pos2(x, rect.bottom() - 1.5),
+                2.2,
+                GOLD,
+            ));
+            x += 16.0;
+        }
     } else {
         shapes.push(Shape::hline(
             rect.x_range(),
@@ -693,13 +663,54 @@ pub fn bar<R>(
 
 // ---- widgets ----------------------------------------------------------------
 
-/// A section heading: serif italic, as in a magazine.
+/// A section heading on a title strip, as on an old portal page: gold
+/// small capitals between two flourishes on a crimson-to-plum band. The band
+/// runs the width of the row, so buttons on the right sit on it.
 pub fn section(ui: &mut Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .family(serif_italic())
-            .size(20.0)
-            .color(HEADING),
+    let slot = ui.painter().add(Shape::Noop);
+    let galley = tracked(
+        ui.painter(),
+        &title.to_uppercase(),
+        FontId::new(13.0, masthead()),
+        GOLD,
+        2.0,
+    );
+    // Room for a little diamond either side of the title.
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(34.0, 8.0), Sense::hover());
+    let text_left = rect.left() + 17.0;
+    let text_right = text_left + galley.size().x;
+    ui.painter()
+        .galley(pos2(text_left, rect.top() + 4.0), galley, GOLD);
+    for x in [rect.left() + 8.0, text_right + 9.0] {
+        let c = pos2(x, rect.center().y);
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                c + vec2(0.0, -4.0),
+                c + vec2(4.0, 0.0),
+                c + vec2(0.0, 4.0),
+                c + vec2(-4.0, 0.0),
+            ],
+            ACCENT_HOT,
+            Stroke::new(1.0, GOLD),
+        ));
+    }
+    let band =
+        Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(vec2(0.0, 2.0));
+    let mut mesh = Mesh::default();
+    let i = mesh.vertices.len() as u32;
+    mesh.colored_vertex(band.left_top(), ACCENT_DEEP);
+    mesh.colored_vertex(band.right_top(), PLUM);
+    mesh.colored_vertex(band.right_bottom(), Color32::from_rgb(26, 8, 20));
+    mesh.colored_vertex(band.left_bottom(), Color32::from_rgb(70, 6, 24));
+    mesh.add_triangle(i, i + 1, i + 2);
+    mesh.add_triangle(i, i + 2, i + 3);
+    ui.painter().set(
+        slot,
+        Shape::Vec(vec![
+            Shape::mesh(mesh),
+            Shape::hline(band.x_range(), band.top() + 0.5, Stroke::new(1.0, TRIM)),
+            Shape::hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, TRIM)),
+        ]),
     );
 }
 
@@ -728,8 +739,24 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
     let kana = kana && have_kana();
     let kana_size = (size * 0.34).max(9.0);
     let height = galley.size().y + if kana { kana_size + 2.0 } else { 0.0 };
-    let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x, height), Sense::hover());
+    let depth = (size * 0.12).clamp(2.0, 5.0);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(galley.size().x + depth, height + depth),
+        Sense::hover(),
+    );
     let p = ui.painter();
+    // Extruded, as headline art was: crimson going down to plum, a gold
+    // edge, then the ivory face.
+    let steps = depth.ceil() as usize;
+    for k in (1..=steps).rev() {
+        let t = k as f32 / steps as f32;
+        p.galley(
+            rect.min + vec2(k as f32, k as f32),
+            galley.clone(),
+            lerp_color(ACCENT, PLUM, t),
+        );
+    }
+    p.galley(rect.min + vec2(0.6, 0.6), galley.clone(), GOLD);
     p.galley(rect.min, galley.clone(), HEADING);
     if kana {
         let k = tracked(
@@ -829,42 +856,13 @@ pub fn stop_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     .inner
 }
 
-/// A small red tag with a dot, such as LIVE.
-pub fn live_tag(ui: &mut Ui, text: &str) {
-    let galley = WidgetText::from(
-        RichText::new(text.to_uppercase())
-            .family(semibold())
-            .size(11.0)
-            .extra_letter_spacing(1.5),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    let size = galley.size() + vec2(30.0, 8.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(PILL), ACCENT);
-    p.circle_filled(
-        pos2(rect.left() + 11.0, rect.center().y),
-        3.0,
-        Color32::WHITE,
-    );
-    p.galley(
-        pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        Color32::WHITE,
-    );
-}
 
 /// A round button, filled with `on_fill` while switched on.
 pub fn toggle(ui: &mut Ui, on: bool, on_fill: Color32, text: &str) -> Response {
     let color = if on { Color32::WHITE } else { TEXT };
     let button = egui::Button::new(RichText::new(text).size(16.0).color(color))
-        .min_size(vec2(36.0, 36.0))
-        .corner_radius(18);
+        .min_size(vec2(34.0, 34.0))
+        .corner_radius(PILL);
     let button = if on { button.fill(on_fill) } else { button };
     ui.add(button)
 }
@@ -891,17 +889,16 @@ pub fn switch(ui: &mut Ui, on: &mut bool, text: &str) -> Response {
     let p = ui.painter();
     let track_rect = Rect::from_min_size(pos2(rect.left(), rect.center().y - track.y / 2.0), track);
     let fill = lerp_color(Color32::from_rgb(60, 54, 62), ACCENT, t);
-    p.rect_filled(track_rect, CornerRadius::same(10), fill);
-    if resp.hovered() {
-        p.rect_stroke(
-            track_rect,
-            CornerRadius::same(10),
-            Stroke::new(1.0, PAPER),
-            StrokeKind::Outside,
-        );
-    }
+    p.rect_filled(track_rect, CornerRadius::same(2), fill);
+    p.rect_stroke(
+        track_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, if resp.hovered() { GOLD } else { TRIM }),
+        StrokeKind::Outside,
+    );
+    // The knob is a coin.
     let x = egui::lerp(track_rect.left() + 10.0..=track_rect.right() - 10.0, t);
-    p.circle_filled(pos2(x, track_rect.center().y), 7.5, Color32::WHITE);
+    p.extend(coin(pos2(x, track_rect.center().y), 7.0));
     p.galley(
         pos2(
             track_rect.right() + 10.0,
@@ -922,7 +919,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn meter(ui: &mut Ui, level: f32, width: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), RAISED);
+    p.rect_filled(rect, CornerRadius::same(1), RAISED);
     let level = level.clamp(0.0, 1.0);
     if level > 0.0 {
         let color = if level > 0.85 {
@@ -933,7 +930,356 @@ pub fn meter(ui: &mut Ui, level: f32, width: f32) -> Response {
             TALKING
         };
         let filled = Rect::from_min_size(rect.min, vec2((width * level).max(8.0), rect.height()));
-        p.rect_filled(filled, CornerRadius::same(4), color);
+        p.rect_filled(filled, CornerRadius::same(1), color);
+        // LED segments, as on an old stereo.
+        let mut x = rect.left() + 6.0;
+        while x < filled.right() {
+            p.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.5, Color32::from_black_alpha(140)),
+            );
+            x += 6.0;
+        }
     }
     resp
+}
+
+/// Text scrolling right to left in a strip `width` wide, as a marquee did.
+/// It moves only while the window has focus.
+pub fn marquee(ui: &mut Ui, text: &str, width: f32) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), FontId::new(11.0, masthead()), GOLD);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 4.0), Sense::hover());
+    let focused = ui.input(|i| i.focused);
+    let time = ui.input(|i| i.time) as f32;
+    let span = galley.size().x + width;
+    let offset = if focused {
+        (time * 45.0) % span
+    } else {
+        width * 0.5
+    };
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    p.rect_filled(rect, 1, Color32::from_rgb(16, 6, 12));
+    p.galley(pos2(rect.right() - offset, rect.top() + 2.0), galley, GOLD);
+    if focused {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+    }
+    resp
+}
+
+/// A tiny two-part badge, as web pages wore in their footers.
+pub fn badge(ui: &mut Ui, left: &str, right: &str, right_fill: Color32) -> Response {
+    let font = FontId::new(9.0, FontFamily::Proportional);
+    let a = ui
+        .painter()
+        .layout_no_wrap(left.to_string(), font.clone(), Color32::WHITE);
+    let b = ui.painter().layout_no_wrap(right.to_string(), font, INK);
+    let h = 15.0;
+    let wa = a.size().x + 8.0;
+    let wb = b.size().x + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(wa + wb + 2.0, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 0, Color32::from_gray(150));
+    let inner = rect.shrink(1.0);
+    let left_rect = Rect::from_min_size(inner.min, vec2(wa, inner.height()));
+    let right_rect = Rect::from_min_max(pos2(left_rect.right(), inner.top()), inner.max);
+    p.rect_filled(left_rect, 0, Color32::from_rgb(40, 34, 38));
+    p.rect_filled(right_rect, 0, right_fill);
+    p.galley(
+        pos2(
+            left_rect.left() + 4.0,
+            left_rect.center().y - a.size().y / 2.0,
+        ),
+        a,
+        Color32::WHITE,
+    );
+    p.galley(
+        pos2(
+            right_rect.left() + 4.0,
+            right_rect.center().y - b.size().y / 2.0,
+        ),
+        b,
+        INK,
+    );
+    resp
+}
+
+/// Signal-strength bars (0-3 lit), like an old phone's, for a link.
+pub fn signal_bars(ui: &mut Ui, lit: u8) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 12.0), Sense::hover());
+    let colour = match lit {
+        3 => TALKING,
+        2 => GOLD,
+        _ => ERROR,
+    };
+    let painter = ui.painter();
+    for i in 0..3u8 {
+        let h = 4.0 + 4.0 * i as f32;
+        let x = rect.left() + i as f32 * 5.0;
+        let bar = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - h),
+            Pos2::new(x + 3.0, rect.bottom()),
+        );
+        painter.rect_filled(bar, 0.0, if i < lit.max(1) { colour } else { QUIET });
+    }
+    resp
+}
+
+/// A counter in little odometer boxes.
+pub fn counter(ui: &mut Ui, value: usize, digits: usize) -> Response {
+    let text = format!("{value:0digits$}");
+    let cell = vec2(10.0, 15.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(cell.x * text.len() as f32 + 2.0, cell.y),
+        Sense::hover(),
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, 0, Color32::from_gray(120));
+    for (i, ch) in text.chars().enumerate() {
+        let r = Rect::from_min_size(
+            rect.min + vec2(1.0 + i as f32 * cell.x, 1.0),
+            vec2(cell.x - 1.0, cell.y - 2.0),
+        );
+        p.rect_filled(r, 0, Color32::from_rgb(8, 6, 8));
+        p.hline(
+            r.x_range(),
+            r.center().y,
+            Stroke::new(0.5, Color32::from_gray(40)),
+        );
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            ch,
+            FontId::monospace(11.0),
+            Color32::from_rgb(120, 230, 140),
+        );
+    }
+    resp
+}
+
+// ---- 1.1 design pieces ------------------------------------------------------
+
+/// Draws `tex` over `rect`, cropped to fill it without stretching.
+/// `focus_y` says which part stays when the top or bottom must be cut:
+/// 0 keeps the top, 0.5 the middle, 1 the bottom.
+pub fn cover(painter: &Painter, tex: &TextureHandle, rect: Rect, tint: Color32, focus_y: f32) {
+    let [w, h] = tex.resolution();
+    let (tw, th) = (w as f32, h as f32);
+    let scale = (rect.width() / tw).max(rect.height() / th);
+    let (uw, uh) = (rect.width() / (tw * scale), rect.height() / (th * scale));
+    let top = (1.0 - uh) * focus_y;
+    let uv = Rect::from_min_max(
+        pos2((1.0 - uw) / 2.0, top),
+        pos2((1.0 + uw) / 2.0, top + uh),
+    );
+    painter.image(tex.id(), rect, uv, tint);
+}
+
+/// The viewer eye: an almond with the zero-sugar "0" for a pupil.
+pub fn viewer_eye(ui: &mut Ui, height: f32) -> Response {
+    let size = vec2(height * 1.9, height);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let (hw, hh) = (rect.width() / 2.0, rect.height() / 2.0);
+    let n = 24;
+    let mut lid: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::PI;
+            pos2(c.x - hw * t.cos(), c.y - hh * t.sin().powf(0.8))
+        })
+        .collect();
+    lid.extend((1..n).map(|i| {
+        let t = i as f32 / n as f32 * std::f32::consts::PI;
+        pos2(c.x + hw * t.cos(), c.y + hh * t.sin().powf(0.8))
+    }));
+    p.add(Shape::convex_polygon(lid, PAPER, Stroke::new(1.5, Color32::BLACK)));
+    p.circle_filled(c, hh * 0.78, Color32::BLACK);
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        "0",
+        FontId::new(hh * 1.25, masthead()),
+        PAPER,
+    );
+    resp
+}
+
+/// Viewfinder brackets in the corners of `rect`.
+pub fn brackets(painter: &Painter, rect: Rect, len: f32, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    let r = rect.shrink(10.0);
+    for (corner, dx, dy) in [
+        (r.left_top(), 1.0, 1.0),
+        (r.right_top(), -1.0, 1.0),
+        (r.left_bottom(), 1.0, -1.0),
+        (r.right_bottom(), -1.0, -1.0),
+    ] {
+        painter.line_segment([corner, corner + vec2(len * dx, 0.0)], s);
+        painter.line_segment([corner, corner + vec2(0.0, len * dy)], s);
+    }
+}
+
+/// The logo and name drifting about and bouncing off the edges, like an
+/// old DVD player waiting for a disc. `state` is (position, velocity).
+pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let size = vec2(150.0, 44.0).min(rect.size());
+    let (pos, vel) = state;
+    if *vel == Vec2::ZERO {
+        *pos = rect.min + (rect.size() - size) * vec2(0.3, 0.6);
+        *vel = vec2(62.0, 44.0);
+    }
+    *pos += *vel * dt;
+    let max = rect.max - size;
+    if pos.x <= rect.min.x || pos.x >= max.x {
+        vel.x = -vel.x;
+    }
+    if pos.y <= rect.min.y || pos.y >= max.y {
+        vel.y = -vel.y;
+    }
+    *pos = pos.clamp(rect.min, max.max(rect.min));
+    let at = Rect::from_min_size(*pos, size);
+    let p = ui.painter_at(rect);
+    let can = textures(ui.ctx()).can;
+    let time = ui.input(|i| i.time);
+    // A bad tape smears the colours apart, more during a tracking glitch.
+    let glitch = (time * 0.7).fract() < 0.04;
+    let split = if glitch { 5.0 } else { 2.0 } + (time * 9.0).sin() as f32 * 0.6;
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let font = FontId::new(20.0, masthead());
+    for (off, tint) in [
+        (-split, Color32::from_rgba_unmultiplied(255, 0, 70, 120)),
+        (split, Color32::from_rgba_unmultiplied(0, 220, 255, 110)),
+        (0.0, Color32::WHITE),
+    ] {
+        let icon = Rect::from_min_size(at.min + vec2(off, 0.0), Vec2::splat(size.y));
+        p.image(can.id(), icon, uv, tint);
+        let color = if off == 0.0 { NEON } else { tint };
+        p.text(
+            pos2(icon.right() + 6.0, at.center().y),
+            egui::Align2::LEFT_CENTER,
+            "ZEROCUKRU",
+            font.clone(),
+            color,
+        );
+    }
+    ui.ctx().request_repaint();
+}
+
+// ---- old TV and VHS --------------------------------------------------------
+
+/// A cheap repeatable random number in 0..1.
+fn rand01(a: u32, b: u32) -> f32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+/// TV snow over `rect`, `strength` 0..1, new every frame.
+pub fn snow(p: &egui::Painter, rect: Rect, time: f64, strength: f32) {
+    let frame = (time * 30.0) as u32;
+    let cell = 3.0;
+    let cols = (rect.width() / cell) as u32;
+    let rows = (rect.height() / cell) as u32;
+    let count = ((cols * rows) as f32 * 0.12 * strength.max(0.05)) as u32;
+    for i in 0..count.min(6000) {
+        let x = (rand01(frame, i * 2) * cols as f32).floor() * cell;
+        let y = (rand01(frame, i * 2 + 1) * rows as f32).floor() * cell;
+        let v = (rand01(i, frame ^ 0xA5) * 255.0) as u8;
+        let a = (strength * 255.0) as u8;
+        p.rect_filled(
+            Rect::from_min_size(rect.min + vec2(x, y), Vec2::splat(cell)),
+            0.0,
+            Color32::from_rgba_unmultiplied(v, v, v, a),
+        );
+    }
+}
+
+/// Text the way a VCR puts it on screen: blocky, pale green, with a hard
+/// shadow.
+pub fn osd(p: &egui::Painter, at: Pos2, align: egui::Align2, text: &str, size: f32) {
+    let font = FontId::monospace(size);
+    p.text(at + vec2(2.0, 2.0), align, text, font.clone(), Color32::from_black_alpha(200));
+    p.text(at, align, text, font, Color32::from_rgb(170, 255, 170));
+}
+
+/// The idle screen's tape and tube: snow, scanlines, a rolling tracking
+/// band with colour fringes, a dark vignette and the VCR's readout.
+pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
+    snow(p, rect, time, 0.18);
+    // The tracking band rolls down the picture.
+    let band_h = 22.0;
+    let y = rect.top() + ((time * 0.18).fract() as f32) * (rect.height() + band_h) - band_h;
+    let band = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h))
+        .intersect(rect);
+    if band.is_positive() {
+        p.rect_filled(band, 0.0, Color32::from_white_alpha(10));
+        snow(p, band, time + 0.5, 0.6);
+        for (dy, c) in [
+            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 70)),
+            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 50)),
+            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 70)),
+        ] {
+            let ly = band.top() + dy;
+            if ly < rect.bottom() {
+                p.hline(rect.x_range(), ly, Stroke::new(1.0, c));
+            }
+        }
+    }
+    // Scanlines.
+    let mut sy = rect.top();
+    while sy < rect.bottom() {
+        p.hline(rect.x_range(), sy, Stroke::new(1.0, Color32::from_black_alpha(90)));
+        sy += 3.0;
+    }
+    // The tube's dark corners.
+    for i in 0..14 {
+        let inset = i as f32 * 3.0;
+        p.rect_stroke(
+            rect.shrink(inset),
+            18.0,
+            Stroke::new(3.0, Color32::from_black_alpha((70 - i * 5) as u8)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let secs = time as u64;
+    if (time * 1.2).fract() < 0.6 {
+        let tri = rect.min + vec2(36.0, 36.0);
+        p.add(egui::Shape::convex_polygon(
+            vec![tri, tri + vec2(0.0, 16.0), tri + vec2(13.0, 8.0)],
+            Color32::from_rgb(170, 255, 170),
+            Stroke::NONE,
+        ));
+    }
+    osd(p, rect.min + vec2(56.0, 44.0), egui::Align2::LEFT_CENTER, "PLAY", 18.0);
+    osd(
+        p,
+        pos2(rect.left() + 36.0, rect.bottom() - 36.0),
+        egui::Align2::LEFT_CENTER,
+        &format!("SP  {}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
+        16.0,
+    );
+}
+
+/// The picture rolling over as a set changes channel: snow that clears,
+/// and at the very start a bright line where the picture collapses.
+pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
+    let left = 1.0 - age / 0.6;
+    if left <= 0.0 {
+        return;
+    }
+    p.rect_filled(rect, 0.0, Color32::from_black_alpha((left * 200.0) as u8));
+    snow(p, rect, time, left);
+    if age < 0.15 {
+        let w = rect.width() * (1.0 - age / 0.15);
+        let line = Rect::from_center_size(rect.center(), vec2(w, 3.0));
+        p.rect_filled(line, 0.0, Color32::WHITE);
+        p.rect_filled(line.expand2(vec2(0.0, 4.0)), 0.0, Color32::from_white_alpha(40));
+    }
 }

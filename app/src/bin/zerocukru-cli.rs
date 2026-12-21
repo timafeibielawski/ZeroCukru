@@ -12,9 +12,9 @@ fn passphrase(prompt: &str) -> AppResult<String> {
 }
 
 fn new_passphrase() -> AppResult<String> {
-    let p = passphrase("Choose a passphrase for this profile: ")?;
+    let p = passphrase("Choose a password for this profile: ")?;
     if p != passphrase("Repeat it: ")? {
-        return Err("passphrases do not match".into());
+        return Err("passwords do not match".into());
     }
     if p.chars().count() < 8 {
         return Err("use at least 8 characters".into());
@@ -27,10 +27,10 @@ fn unlock(args: &Args) -> AppResult<store::Unlocked> {
         if args.restore.is_some() {
             return Err(format!("a profile already exists in {}", args.data.display()).into());
         }
-        return store::unlock(&args.data, &passphrase("Passphrase: ")?);
+        return store::unlock(&args.data, &passphrase("Password: ")?);
     }
     if let Some(file) = &args.restore {
-        return store::import_account(&args.data, file, &passphrase("Passphrase: ")?);
+        return store::import_account(&args.data, file, &passphrase("Password: ")?);
     }
     println!("Creating a new account in {}", args.data.display());
     let unlocked = store::create(&args.data, &new_passphrase()?, Identity::generate()?)?;
@@ -51,6 +51,7 @@ async fn run() -> AppResult<()> {
     let unlocked = unlock(&args)?;
     let config = zc_net::Config {
         use_relays: !args.local,
+        ..Default::default()
     };
     let (mut app, streams) = App::open(&args.data, unlocked, config).await?;
     let zerocukru::app::Streams {
@@ -77,9 +78,9 @@ async fn run() -> AppResult<()> {
                 }
                 let result = match trimmed.strip_prefix("/export") {
                     Some(path) if !path.trim().is_empty() => {
-                        passphrase("Passphrase: ")
+                        passphrase("Password: ")
                             .and_then(|p| store::export_account(&args.data, &p, path.trim().as_ref()))
-                            .map(|_| vec!["Account saved. Open it on the other PC with your passphrase.".to_string()])
+                            .map(|_| vec!["Account saved. Open it on the other PC with your password.".to_string()])
                     }
                     _ => app.command(trimmed).await,
                 };

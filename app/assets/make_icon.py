@@ -1,4 +1,4 @@
-"""Draws the ZeroCukru icon: a zero-sugar pomegranate soda can.
+"""Draws the ZeroCukru icon: a realistic zero-sugar cherry-cola soda can.
 
 Writes, next to this script:
   icon.png        256 px preview
@@ -58,45 +58,80 @@ def cover(d):
     return clamp(0.5 - d)
 
 
-BERRY_DARK = hexc("#2c0414")
-BERRY = hexc("#7d0f33")
-BERRY_LIGHT = hexc("#c4245a")
-SILVER_DARK = hexc("#5e5a60")
-SILVER = hexc("#b9b4b8")
-SILVER_LIGHT = hexc("#f1eef0")
+# A 12 oz can in deep cherry-cola maroon paint (the look of a classic
+# dark-cherry soda can), drawn with perspective: the lid and base are
+# ellipses, so every ring around the can bows the same way.
+PAINT_DARK = hexc("#22030c")
+PAINT = hexc("#6a0d22")
+PAINT_LIGHT = hexc("#b51f45")
+ALU_DARK = hexc("#4a474c")
+ALU = hexc("#a7a2a8")
+ALU_LIGHT = hexc("#f4f2f4")
 CREAM = hexc("#fbf1e6")
-SEED = hexc("#ff3d6e")
-OUTLINE = hexc("#14040b")
+OUTLINE = hexc("#12030a")
 
 CX = 384
-LEFT, RIGHT = 214, 554
-TOP, BOTTOM = 178, 702
+R = 150            # body half width
+LID_Y, LID_R = 118, 124
+SHOULDER = 214     # where the neck meets the full body
+BASE_TOP, BASE_Y, BASE_R = 648, 688, 132
+TILT = 0.2         # ellipse height / width: how much we look down on it
 
 
-def cylinder(u, dark, mid, light):
-    """Shading across a can: dark edges, a highlight a third of the way in."""
-    c = mix(dark, mid, smooth(0.0, 0.22, u))
-    c = mix(c, light, math.exp(-((u - 0.3) / 0.075) ** 2) * 0.85)
-    return mix(c, dark, smooth(0.62, 1.0, u) * 0.8)
-
-
-def neck_half_width(y):
-    # Tapers from the body up to the lid.
-    return 140 + 30 * smooth(112, 182, y)
+def half_width(y):
+    """The can's silhouette, top to bottom."""
+    if y < SHOULDER:
+        return LID_R + 4 + (R - LID_R - 4) * smooth(LID_Y + 10, SHOULDER, y)
+    if y > BASE_TOP:
+        return R - (R - BASE_R) * smooth(BASE_TOP, BASE_Y, y)
+    return R
 
 
 def sd_can(x, y):
-    body = sd_round_rect(x, y, CX, (TOP + BOTTOM) / 2, 170, (BOTTOM - TOP) / 2, 46)
-    if 104 <= y <= 186:
-        neck = abs(x - CX) - neck_half_width(y)
-    else:
-        neck = 1e9
-    lid = sd_ellipse(x, y, CX, 112, 140, 30)
-    return min(body, neck, lid)
+    d = 1e9
+    if LID_Y <= y <= BASE_Y:
+        d = abs(x - CX) - half_width(y)
+    d = min(d, sd_ellipse(x, y, CX, LID_Y, LID_R + 4, (LID_R + 4) * TILT))
+    if y >= BASE_Y - 1:
+        d = min(d, sd_ellipse(x, y, CX, BASE_Y, BASE_R, BASE_R * TILT))
+    return d
 
 
-SEEDS = [(262, 612, 19), (300, 650, 15), (250, 660, 12), (496, 600, 16), (520, 640, 11)]
-BUBBLES = [(486, 236, 13), (512, 282, 9), (478, 318, 6)]
+def metal(u, dark, mid, light, gloss=1.0):
+    """Shiny cylinder lit from the front left: a sharp window reflection,
+    a soft second one on the right, dark edges and a thin rim light."""
+    u = clamp(u, -1.0, 1.0)
+    theta = math.asin(u)
+    diffuse = 0.25 + 0.75 * max(0.0, math.cos(theta + 0.45))
+    c = mix(dark, mid, clamp(diffuse))
+    c = mix(c, light, gloss * 0.95 * math.exp(-((u + 0.46) / 0.065) ** 2))
+    c = mix(c, light, gloss * 0.45 * math.exp(-((u + 0.30) / 0.03) ** 2))
+    c = mix(c, light, gloss * 0.32 * math.exp(-((u - 0.6) / 0.13) ** 2))
+    c = mix(c, dark, smooth(0.78, 1.0, abs(u)) * 0.75)
+    return mix(c, mid, smooth(0.93, 1.0, u) * 0.5)
+
+
+def bow(x, y):
+    """Distance below the front of a ring through (x, y): rings round the
+    can dip in the middle because we look down at them."""
+    hw = half_width(y)
+    u = clamp((x - CX) / hw, -1.0, 1.0)
+    return y - TILT * hw * math.sqrt(1 - u * u)
+
+
+def rand(i, k):
+    v = math.sin(i * 12.9898 + k * 78.233) * 43758.5453
+    return v - math.floor(v)
+
+
+# Condensation: (x, y, r) on the body, stretched a little downwards.
+DROPS = []
+for i in range(42):
+    dx = CX + (rand(i, 1) * 2 - 1) * (R - 22)
+    dy = 240 + rand(i, 2) * 390
+    dr = 3 + rand(i, 3) ** 2 * 9
+    DROPS.append((dx, dy, dr))
+STREAKS = [(300, 300, 470), (452, 360, 560), (338, 470, 600)]
 
 
 def pixel(x, y):
@@ -112,53 +147,103 @@ def pixel(x, y):
         alpha = a + alpha * (1 - a)
 
     d_can = sd_can(x, y)
-    over(OUTLINE, cover(d_can - 11))
+    over(OUTLINE, cover(d_can - 7))
     if d_can > 1:
         return col, alpha
-    u = clamp((x - LEFT) / (RIGHT - LEFT))
-    in_can = cover(d_can)
-    # Body, or the silver neck and bottom rim.
-    if y < 186:
-        over(cylinder(u, SILVER_DARK, SILVER, SILVER_LIGHT), in_can)
+    inside = cover(d_can)
+    hw = half_width(min(max(y, LID_Y), BASE_Y))
+    u = (x - CX) / hw
+    ring_y = bow(x, y)
+
+    # Paint on the body; bare aluminium on the neck and the base.
+    if ring_y < SHOULDER - 18:
+        c = metal(u, ALU_DARK, ALU, ALU_LIGHT)
+        # The neck's ridges.
+        if ring_y < SHOULDER - 40:
+            c = mix(c, ALU_DARK, 0.18 * (0.5 + 0.5 * math.sin(ring_y * 0.9)))
+        over(c, inside)
+    elif ring_y > BASE_TOP - 8:
+        over(metal(u, ALU_DARK, ALU, ALU_LIGHT, 0.8), inside)
     else:
-        over(cylinder(u, BERRY_DARK, BERRY, BERRY_LIGHT), in_can)
-        rim = cover(-(y - 668))
-        over(cylinder(u, SILVER_DARK, SILVER, SILVER_LIGHT), in_can * rim)
-        # A thin dark line where the rim meets the body.
-        over(OUTLINE, in_can * cover(abs(y - 668) - 2.5) * 0.7)
-    # The lid, its well and the tab.
-    over(SILVER_LIGHT, cover(sd_ellipse(x, y, CX, 112, 140, 30)))
-    over(SILVER, cover(sd_ellipse(x, y, CX, 115, 118, 22)))
-    over(SILVER_DARK, cover(abs(sd_ellipse(x, y, CX, 115, 118, 22)) - 2))
-    tab = sd_round_rect(x, y, CX, 108, 36, 12, 11)
-    over(SILVER_LIGHT, cover(tab))
-    over(SILVER_DARK, cover(sd_ellipse(x, y, CX + 12, 108, 10, 5)))
-    # The big slanted zero.
-    if y > 186:
-        sx = x - CX + 0.2 * (y - 432)
+        over(metal(u, PAINT_DARK, PAINT, PAINT_LIGHT), inside)
+        # Thin cream bands under the shoulder and above the base.
+        for band in (SHOULDER + 6, BASE_TOP - 26):
+            b = cover(abs(ring_y - band) - 3.5)
+            over(metal(u, mix(CREAM, PAINT_DARK, 0.6), CREAM, (1, 1, 1), 0.5), b * inside)
+        # Seams between paint and metal.
+        for seam in (SHOULDER - 18, BASE_TOP - 8):
+            over(OUTLINE, cover(abs(ring_y - seam) - 1.6) * inside * 0.55)
+
+        # The slanted zero, wrapped round the can.
+        sx = math.asin(clamp(u, -0.999, 0.999)) * hw
         sy = y - 432
-        outer = sd_ellipse(sx, sy, 0, 0, 112, 168)
-        inner = sd_ellipse(sx, sy, 0, 0, 58, 114)
-        ring = max(outer, -inner)
-        shade = 0.82 + 0.18 * (1 - abs(u - 0.35) * 1.4)
-        over(tuple(c * shade for c in CREAM), cover(ring) * in_can)
-    # Pomegranate seeds and fizz.
-    for sx, sy, r in SEEDS:
-        d = sd_circle(x, y, sx, sy, r)
-        if d < 2:
-            over(OUTLINE, cover(d - 3) * in_can)
-            over(SEED, cover(d) * in_can)
-            over((1, 1, 1), cover(sd_circle(x, y, sx - r * 0.35, sy - r * 0.35, r * 0.28)) * in_can)
-    for bx, by, r in BUBBLES:
-        over(CREAM, cover(abs(sd_circle(x, y, bx, by, r)) - 2.2) * in_can)
+        lx = sx + 0.2 * sy
+        if abs(u) < 0.92:
+            outer = sd_ellipse(lx, sy, 0, 0, 104, 160)
+            inner = sd_ellipse(lx, sy, 0, 0, 52, 106)
+            ring = max(outer, -inner)
+            # Drop shadow, then the letter in the same light as the can.
+            sh_outer = sd_ellipse(lx - 9, sy - 9, 0, 0, 104, 160)
+            sh_inner = sd_ellipse(lx - 9, sy - 9, 0, 0, 52, 106)
+            over(PAINT_DARK, cover(max(sh_outer, -sh_inner)) * inside * 0.75)
+            letter = metal(u, mix(CREAM, PAINT_DARK, 0.45), CREAM, (1, 1, 1), 0.7)
+            over(letter, cover(ring) * inside)
+            over(OUTLINE, cover(abs(ring) - 1.2) * inside * 0.35)
+
+        # Condensation drops and a few trickles.
+        for i, (dx, dy, dr) in enumerate(DROPS):
+            ex, ey = (x - dx) / dr, (y - dy) / (dr * 1.25)
+            k = ex * ex + ey * ey
+            if k < 1.4:
+                a = cover((math.sqrt(k) - 1) * dr) * inside
+                # Water lifts the paint's colour; a darker lower lip.
+                body = mix(metal(u, PAINT_DARK, PAINT, PAINT_LIGHT), PAINT_LIGHT, 0.25)
+                over(body, a * 0.45)
+                over(PAINT_DARK, a * clamp(ey) * 0.35)
+                hl = cover(sd_circle(x, y, dx - dr * 0.35, dy - dr * 0.45, dr * 0.3))
+                over((1, 1, 1), hl * inside * 0.9)
+        for sx0, y0, y1 in STREAKS:
+            if y0 < y < y1:
+                wob = 3 * math.sin(y * 0.05 + sx0)
+                w = 3.2 * (1 - (y - y0) / (y1 - y0) * 0.4)
+                a = cover(abs(x - sx0 - wob) - w) * inside
+                over(mix(metal(u, PAINT_DARK, PAINT, PAINT_LIGHT), PAINT_DARK, 0.3), a * 0.6)
+                over((1, 1, 1), cover(abs(x - sx0 - wob + w * 0.5) - 0.8) * a * 0.7)
+
+    # The base: a dark curved underside.
+    if y > BASE_Y - 2:
+        under = cover(sd_ellipse(x, y, CX, BASE_Y, BASE_R, BASE_R * TILT))
+        if y > BASE_Y:
+            over(mix(ALU_DARK, OUTLINE, 0.4), under * 0.6)
+
+    # The lid: rolled rim, recessed panel, ring pull.
+    rim = sd_ellipse(x, y, CX, LID_Y, LID_R + 4, (LID_R + 4) * TILT)
+    if rim < 1:
+        lu = (x - CX) / (LID_R + 4)
+        over(metal(lu, ALU_DARK, ALU, ALU_LIGHT), cover(rim))
+        panel = sd_ellipse(x, y, CX, LID_Y + 3, LID_R - 14, (LID_R - 14) * TILT)
+        depth = clamp((y - (LID_Y - 22)) / 44)
+        over(mix(ALU_DARK, ALU, 0.45 + 0.4 * depth), cover(panel))
+        over(ALU_LIGHT, cover(abs(panel) - 1.6) * 0.8)
+        # Mouth score line, then the ring pull lying over it: a flat
+        # rounded plate with a finger hole and a small rivet.
+        mouth = sd_ellipse(x, y, CX - 30, LID_Y + 7, 30, 7)
+        over(ALU_DARK, cover(abs(mouth) - 1.0) * 0.45)
+        tab = sd_round_rect(x, y, CX + 12, LID_Y + 2, 46, 9, 8)
+        hole = sd_round_rect(x, y, CX + 34, LID_Y + 2, 16, 4, 4)
+        loop = max(tab, -hole)
+        over(ALU_DARK, cover(loop - 1.2) * 0.35)
+        over(metal((x - CX - 12) / 46, ALU, ALU_LIGHT, (1, 1, 1), 0.5), cover(loop))
+        over(ALU, cover(sd_ellipse(x, y, CX - 14, LID_Y + 2, 5, 2.5)))
+        over(ALU_LIGHT, cover(sd_ellipse(x, y, CX - 15, LID_Y + 1, 2.5, 1.2)))
     return col, alpha
 
 
 def render():
     img = [[(0.0, 0.0, 0.0, 0.0)] * N for _ in range(N)]
-    for y in range(60, 730):
+    for y in range(70, 735):
         row = img[y]
-        for x in range(190, 580):
+        for x in range(215, 555):
             c, a = pixel(x + 0.5, y + 0.5)
             # Premultiplied, so averaging down keeps edges clean.
             row[x] = (c[0] * a, c[1] * a, c[2] * a, a)

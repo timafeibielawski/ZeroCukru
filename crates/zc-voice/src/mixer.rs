@@ -10,6 +10,10 @@ use crate::opus::{Decoder, FRAME};
 pub enum TrackKind {
     Voice,
     Radio,
+    /// Audio preview played only on this device.
+    Preview,
+    /// The sound of a screen share being watched.
+    Screen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,20 +33,113 @@ const TRACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Mixer {
     tracks: HashMap<TrackKey, Track>,
+    /// Per-listener volume for each voice sender (1.0 = unchanged).
+    pub peer_voice_volume: HashMap<[u8; 32], f32>,
     pub voice_volume: f32,
     pub radio_volume: f32,
+    /// The sound of a watched screen share, apart from voices.
+    pub screen_volume: f32,
+    /// The stream has its own mute; deafen leaves it playing.
+    pub screen_muted: bool,
+    /// Silences voices and the radio, not a watched stream.
     pub deafened: bool,
+    limiter: Limiter,
+}
+
+/// Peaks are held under this; leaves room for resampling overshoot.
+const CEILING: f32 = 0.89;
+/// How fast the limiter lets go once it is loud no more (about 150 ms).
+const RELEASE: f32 = 1.0 / (0.15 * 48_000.0);
+/// The limiter hears this far ahead (5 ms), so it can glide the gain down
+/// before a loud start instead of snapping it on the first loud sample
+/// (that snap clicked at the start of words with the volume up).
+const LOOKAHEAD: usize = 240;
+
+/// A look-ahead peak limiter: the target gain of each sample is held as a
+/// minimum over the look-ahead window, then averaged over the same window,
+/// so the gain ramps down smoothly and is already low enough when the
+/// peak, delayed by the window, comes out. It lets go slowly.
+struct Limiter {
+    /// Delayed stereo samples.
+    delay: std::collections::VecDeque<[f32; 2]>,
+    /// Sliding minimum of the target gains: (index, gain).
+    mins: std::collections::VecDeque<(u64, f32)>,
+    /// The last LOOKAHEAD held minimums and their sum.
+    held: std::collections::VecDeque<f32>,
+    sum: f64,
+    index: u64,
+    gain: f32,
+}
+
+impl Default for Limiter {
+    fn default() -> Self {
+        Self {
+            delay: std::iter::repeat_n([0.0; 2], LOOKAHEAD - 1).collect(),
+            mins: Default::default(),
+            held: std::iter::repeat_n(1.0, LOOKAHEAD).collect(),
+            sum: LOOKAHEAD as f64,
+            index: 0,
+            gain: 1.0,
+        }
+    }
+}
+
+impl Limiter {
+    fn process(&mut self, out: &mut [f32]) {
+        for pair in out.chunks_mut(2) {
+            let (l, r) = (pair[0], pair.get(1).copied().unwrap_or(pair[0]));
+            let peak = l.abs().max(r.abs());
+            let target = if peak > CEILING { CEILING / peak } else { 1.0 };
+            // Sliding minimum over the last LOOKAHEAD targets.
+            while self.mins.back().is_some_and(|m| m.1 >= target) {
+                self.mins.pop_back();
+            }
+            self.mins.push_back((self.index, target));
+            while self
+                .mins
+                .front()
+                .is_some_and(|m| m.0 + LOOKAHEAD as u64 <= self.index)
+            {
+                self.mins.pop_front();
+            }
+            let low = self.mins.front().map_or(1.0, |m| m.1);
+            // ...averaged over the same window: a straight ramp down.
+            self.sum += low as f64 - self.held.pop_front().unwrap_or(1.0) as f64;
+            self.held.push_back(low);
+            let smooth = (self.sum / LOOKAHEAD as f64) as f32;
+            self.gain = if smooth < self.gain {
+                smooth
+            } else {
+                self.gain + (smooth - self.gain) * RELEASE * 4.0
+            };
+            self.index += 1;
+            self.delay.push_back([l, r]);
+            let [dl, dr] = self.delay.pop_front().unwrap_or([0.0; 2]);
+            pair[0] = (dl * self.gain).clamp(-1.0, 1.0);
+            if let Some(s) = pair.get_mut(1) {
+                *s = (dr * self.gain).clamp(-1.0, 1.0);
+            }
+        }
+    }
 }
 
 impl Default for Mixer {
     fn default() -> Self {
         Self {
             tracks: HashMap::new(),
+            peer_voice_volume: HashMap::new(),
             voice_volume: 1.0,
             radio_volume: 0.6,
+            screen_volume: 1.0,
+            screen_muted: false,
             deafened: false,
+            limiter: Limiter::default(),
         }
     }
+}
+
+fn voice_gain(base: f32, per_peer: &HashMap<[u8; 32], f32>, peer: &[u8; 32]) -> f32 {
+    base * per_peer.get(peer).copied().unwrap_or(1.0)
 }
 
 impl Mixer {
@@ -65,18 +162,32 @@ impl Mixer {
     /// The next 20 ms: `FRAME * 2` interleaved stereo samples.
     pub fn mix(&mut self) -> Vec<f32> {
         let mut out = vec![0f32; FRAME * Decoder::CHANNELS];
+        let mut voices = vec![0f32; FRAME * Decoder::CHANNELS];
+        let voice_volume = self.voice_volume;
+        let peer_voice_volume = &self.peer_voice_volume;
+        let deafened = self.deafened;
+        let radio_volume = self.radio_volume;
+        let screen_volume = self.screen_volume;
+        let screen_muted = self.screen_muted;
         self.tracks
             .retain(|_, t| t.last_packet.elapsed() < TRACK_TIMEOUT);
         for (key, t) in self.tracks.iter_mut() {
             match t.jitter.pull() {
                 Some(pcm) => {
                     t.level = crate::rms(&pcm).max(t.level * 0.8);
-                    let gain = match key.kind {
-                        TrackKind::Voice => self.voice_volume,
-                        TrackKind::Radio => self.radio_volume,
+                    let (gain, bus, silent) = match key.kind {
+                        TrackKind::Voice => (
+                            voice_gain(voice_volume, peer_voice_volume, &key.peer),
+                            &mut voices,
+                            deafened,
+                        ),
+                        TrackKind::Radio | TrackKind::Preview => {
+                            (radio_volume, &mut out, deafened)
+                        }
+                        TrackKind::Screen => (screen_volume, &mut out, screen_muted),
                     };
-                    if !self.deafened {
-                        for (o, s) in out.iter_mut().zip(pcm) {
+                    if !silent {
+                        for (o, s) in bus.iter_mut().zip(pcm) {
                             *o += s * gain;
                         }
                     }
@@ -84,13 +195,41 @@ impl Mixer {
                 None => t.level *= 0.6,
             }
         }
-        // Soft limit instead of hard clipping when several people talk.
-        for s in out.iter_mut() {
-            if s.abs() > 0.9 {
-                *s = s.signum() * (0.9 + 0.1 * ((s.abs() - 0.9) * 10.0).tanh());
-            }
+        for (o, v) in out.iter_mut().zip(voices) {
+            *o += v;
         }
+        self.limit_peaks(&mut out);
         out
+    }
+
+    /// Turns the whole mix down when it gets too loud and back up slowly,
+    /// instead of bending each loud sample (that bending is what sounds
+    /// like crackle). Both channels share one gain, so the image holds.
+    pub(crate) fn limit_peaks(&mut self, out: &mut [f32]) {
+        self.limiter.process(out);
+    }
+
+    /// What happened to the voice heard so far, summed over every track.
+    pub fn stats(&self) -> crate::JitterStats {
+        let mut s = crate::JitterStats::default();
+        for t in self.tracks.values() {
+            let j = t.jitter.stats();
+            s.played += j.played;
+            s.fec += j.fec;
+            s.concealed += j.concealed;
+            s.skipped += j.skipped;
+            s.late += j.late;
+        }
+        s
+    }
+
+    /// The largest delay any track holds now, in ms.
+    pub fn delay_ms(&self) -> u32 {
+        self.tracks
+            .values()
+            .map(|t| t.jitter.target() as u32 * 20)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Current loudness per track, for "who is talking" indicators.
@@ -100,5 +239,67 @@ impl Mixer {
 
     pub fn clear(&mut self) {
         self.tracks.clear();
+    }
+
+    pub fn remove(&mut self, key: &TrackKey) {
+        self.tracks.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_volume_can_be_changed_per_sender() {
+        let peer = [7; 32];
+        let mut m = Mixer::default();
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 1.0);
+        m.peer_voice_volume.insert(peer, 0.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 0.0);
+        m.voice_volume = 0.5;
+        m.peer_voice_volume.insert(peer, 2.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &peer), 1.0);
+        assert_eq!(voice_gain(m.voice_volume, &m.peer_voice_volume, &[8; 32]), 0.5);
+    }
+
+    #[test]
+    fn limiter_keeps_loud_voices_under_full_scale_without_bending_them() {
+        let mut m = Mixer::default();
+        // A 400 Hz tone at twice full scale, then quiet.
+        let mut t = 0usize;
+        let mut tone = |amp: f32| {
+            let mut f = vec![0f32; FRAME * Decoder::CHANNELS];
+            for p in f.chunks_mut(2) {
+                let v = amp * (t as f32 * 400.0 * std::f32::consts::TAU / 48_000.0).sin();
+                p[0] = v;
+                p[1] = v;
+                t += 1;
+            }
+            f
+        };
+        let mut loud = vec![];
+        for _ in 0..25 {
+            let mut f = tone(2.0);
+            m.limit_peaks(&mut f);
+            loud.extend(f);
+        }
+        let peak = loud.iter().fold(0f32, |a, s| a.max(s.abs()));
+        assert!(peak <= CEILING + 1e-4, "{peak}");
+        // Settled, the tone keeps its shape: a scaled sine, not a squared one.
+        let tail = &loud[loud.len() - 960..];
+        let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+        let p = tail.iter().fold(0f32, |a, s| a.max(s.abs()));
+        assert!(
+            (p / rms - std::f32::consts::SQRT_2).abs() < 0.05,
+            "crest {}",
+            p / rms
+        );
+        // And it comes back up once the loud part is over.
+        for _ in 0..50 {
+            let mut f = tone(0.5);
+            m.limit_peaks(&mut f);
+        }
+        assert!(m.limiter.gain > 0.95, "{}", m.limiter.gain);
     }
 }

@@ -8,14 +8,51 @@ mod gui;
 
 use eframe::egui;
 
+#[cfg(windows)]
+fn already_running() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    static INSTANCE: OnceLock<isize> = OnceLock::new();
+    let name: Vec<u16> = "Local\\ZeroCukru.Desktop.SingleInstance\0"
+        .encode_utf16()
+        .collect();
+    // Keep the handle alive for the process lifetime; Windows removes the
+    // named mutex as soon as the last handle closes.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        true
+    } else {
+        let _ = INSTANCE.set(handle as isize);
+        false
+    }
+}
+
 fn main() -> eframe::Result {
+    // After an update or a restart, the copy that started us may still be
+    // closing.
+    #[cfg(windows)]
+    zerocukru::update::wait_for_previous();
+    #[cfg(windows)]
+    if already_running() {
+        return Ok(());
+    }
     // Without a console there is nowhere to print argument errors, so bad
     // arguments fall back to the defaults.
     let args = zerocukru::parse_args("zerocukru").unwrap_or_else(|_| zerocukru::Args {
         data: zerocukru::default_data_dir(),
         local: false,
         restore: None,
+        replace: None,
     });
+    if let Some(old) = args.replace.clone() {
+        zerocukru::update::remove_old(old);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ZeroCukru")

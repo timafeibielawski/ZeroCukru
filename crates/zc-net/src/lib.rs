@@ -26,8 +26,14 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
 use tokio::sync::{mpsc, oneshot};
 use zc_core::PeerId;
 
-pub const MAIN_ALPN: &[u8] = b"zerocukru/main/1";
-pub const JOIN_ALPN: &[u8] = b"zerocukru/join/1";
+/// The app's version is part of the protocol name, so only the very same
+/// release connects: QUIC refuses any other in the handshake, both ways,
+/// before any data flows. Every release cuts off all older ones by itself
+/// (1.0.1 and 1.0.2 used a fixed `/2`; 1.0.0 and older `/1`).
+pub const MAIN_ALPN: &[u8] = concat!("zerocukru/main/", env!("CARGO_PKG_VERSION")).as_bytes();
+pub const JOIN_ALPN: &[u8] = concat!("zerocukru/join/", env!("CARGO_PKG_VERSION")).as_bytes();
+/// The version peers must run, as people read it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Upper bound on one message; larger data (files) goes through blob transfer.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Upper bound on one reliable media frame (a compressed video frame).
@@ -63,6 +69,20 @@ fn net(e: impl std::fmt::Display) -> Error {
     Error::Net(e.to_string())
 }
 
+/// Like [`net`], but explains the one refusal people can fix themselves.
+fn connect_err(e: impl std::fmt::Display) -> Error {
+    let text = e.to_string();
+    // TLS alert 120: they don't speak our protocol number (see MAIN_ALPN).
+    if text.contains("error 120") || text.contains("known protocol") {
+        Error::Net(format!(
+            "they run a different ZeroCukru version; only {VERSION} talks to {VERSION}, \
+             so both of you need the newest one"
+        ))
+    } else {
+        Error::Net(text)
+    }
+}
+
 pub enum Event {
     Message {
         from: PeerId,
@@ -87,15 +107,32 @@ pub enum Media {
     File { from: PeerId, stream: RecvStream },
 }
 
+/// Resolves with how long the peer took to acknowledge a media frame, or
+/// `None` if the stream was cut off first.
+pub type Delivery =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Duration>> + Send + 'static>>;
+
 pub struct Config {
     /// Use public relays and address lookup. Off for local tests, which then
     /// connect over direct addresses only.
     pub use_relays: bool,
+    /// UDP port to listen on, so friends who remember our address still
+    /// find us after a restart; a random one if taken or `None`.
+    pub port: Option<u16>,
+    /// For tests: listen on this one address only, so two nodes bound to
+    /// different address families can reach each other only through a link
+    /// emulator in between.
+    #[doc(hidden)]
+    pub bind_only: Option<std::net::SocketAddr>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { use_relays: true }
+        Self {
+            use_relays: true,
+            port: None,
+            bind_only: None,
+        }
     }
 }
 
@@ -107,6 +144,17 @@ struct Shared {
     addrs: Mutex<HashMap<PeerId, EndpointAddr>>,
     /// Peers we are connecting to in the background.
     dialing: Mutex<HashSet<PeerId>>,
+    /// Takes voice and video as they arrive, instead of the media queue.
+    sink: RwLock<Option<Arc<dyn MediaSink>>>,
+    /// Handed out instead of our real address (see [`Node::advertise_instead`]).
+    advertised: Mutex<Option<Vec<u8>>>,
+}
+
+/// Real-time media handed over on the network task itself, so it never
+/// waits in a queue behind slower work. Must return quickly.
+pub trait MediaSink: Send + Sync {
+    fn datagram(&self, from: PeerId, data: &[u8]);
+    fn frame(&self, from: PeerId, data: Vec<u8>);
 }
 
 #[derive(Clone)]
@@ -130,6 +178,19 @@ fn peer_of(key: PublicKey) -> PeerId {
     PeerId(*key.as_bytes())
 }
 
+/// QUIC settings: iroh's own, with BBR in place of Cubic. Cubic reads every
+/// lost packet as a full link, so the random loss of Wi-Fi keeps it at a
+/// fraction of what the link carries; BBR goes by measured delivery rate
+/// and round trip instead. `ZC_CUBIC=1` keeps Cubic, for comparison.
+fn transport() -> iroh::endpoint::QuicTransportConfig {
+    let b = iroh::endpoint::QuicTransportConfig::builder();
+    if std::env::var("ZC_CUBIC").as_deref() == Ok("1") {
+        return b.build();
+    }
+    b.congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .build()
+}
+
 fn key_of(peer: PeerId) -> Result<PublicKey> {
     PublicKey::from_bytes(&peer.0).map_err(|_| Error::BadAddress)
 }
@@ -138,16 +199,51 @@ impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
     /// id equals our [`PeerId`].
     pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
-        let builder = if config.use_relays {
-            Endpoint::builder(presets::N0)
-        } else {
-            Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+        let builder = |port: Option<u16>| -> Result<_> {
+            let b = if config.use_relays && std::env::var("ZC_N0_LOOKUP").as_deref() == Ok("1") {
+                // n0's DNS lookup, for comparison.
+                Endpoint::builder(presets::N0)
+            } else if config.use_relays {
+                // Peers are found through the BitTorrent DHT, run by nobody
+                // in particular. Only our home relay's address is published
+                // there, never our IP; the relay then sets up the direct
+                // link and carries traffic only when one can't be made.
+                Endpoint::builder(presets::Minimal)
+                    .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
+                    .relay_mode(RelayMode::Default)
+            } else {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            };
+            let b = b
+                .secret_key(SecretKey::from_bytes(secret))
+                .transport_config(transport());
+            if let Some(only) = config.bind_only {
+                return Ok(b
+                    .clear_ip_transports()
+                    .bind_addr(only.to_string().as_str())
+                    .map_err(net)?);
+            }
+            Ok(match port {
+                Some(p) => b
+                    .clear_ip_transports()
+                    .bind_addr(format!("0.0.0.0:{p}").as_str())
+                    .map_err(net)?
+                    .bind_addr("[::]:0")
+                    .map_err(net)?,
+                None => b,
+            })
         };
-        let endpoint = builder
-            .secret_key(SecretKey::from_bytes(secret))
-            .bind()
-            .await
-            .map_err(net)?;
+        let endpoint = match config.port {
+            Some(p) => match builder(Some(p))?.bind().await {
+                Ok(e) => e,
+                // Taken (another app, or a second copy of ours): any port.
+                Err(e) => {
+                    tracing::debug!("port {p} unavailable: {e}");
+                    builder(None)?.bind().await.map_err(net)?
+                }
+            },
+            None => builder(None)?.bind().await.map_err(net)?,
+        };
         let (tx, rx) = mpsc::channel(256);
         let (media_tx, media_rx) = mpsc::channel(MEDIA_QUEUE);
         let shared = Arc::new(Shared::default());
@@ -175,6 +271,22 @@ impl Node {
         })
     }
 
+    /// The UDP port we listen on (IPv4).
+    pub fn port(&self) -> Option<u16> {
+        self.router
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.port())
+    }
+
+    /// The addresses the endpoint listens on.
+    #[doc(hidden)]
+    pub fn bound(&self) -> Vec<std::net::SocketAddr> {
+        self.router.endpoint().bound_sockets()
+    }
+
     pub fn peer_id(&self) -> PeerId {
         peer_of(self.router.endpoint().id())
     }
@@ -186,7 +298,22 @@ impl Node {
 
     /// Our current address, serialized for invites.
     pub fn addr_bytes(&self) -> Vec<u8> {
+        if let Some(a) = self.shared.advertised.lock().unwrap().clone() {
+            return a;
+        }
         postcard::to_allocvec(&self.router.endpoint().addr()).expect("address always serializes")
+    }
+
+    /// For tests: invites and join requests carry `addr` (see [`direct_addr`])
+    /// instead of our own, so a link emulator can sit between two nodes.
+    #[doc(hidden)]
+    pub fn advertise_instead(&self, addr: Option<Vec<u8>>) {
+        *self.shared.advertised.lock().unwrap() = addr;
+    }
+
+    /// Voice and video go to `sink` from now on, not to the media queue.
+    pub fn set_media_sink(&self, sink: Arc<dyn MediaSink>) {
+        *self.shared.sink.write().unwrap() = Some(sink);
     }
 
     pub fn allow(&self, peer: PeerId) {
@@ -235,14 +362,20 @@ impl Node {
             .endpoint()
             .connect(addr, MAIN_ALPN)
             .await
-            .map_err(net)?;
+            .map_err(connect_err)?;
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
+        tokio::spawn(datagram_loop(
+            conn.clone(),
+            peer,
+            self.media.clone(),
+            self.shared.clone(),
+        ));
         tokio::spawn(read_loop(
             conn.clone(),
             peer,
             self.events.clone(),
             self.media.clone(),
+            self.shared.clone(),
         ));
         Ok(conn)
     }
@@ -252,6 +385,53 @@ impl Node {
         if let Ok(a) = decode_addr(addr) {
             self.shared.addrs.lock().unwrap().insert(peer, a);
         }
+    }
+
+    /// How we currently reach a peer, if connected.
+    pub fn link(&self, peer: &PeerId) -> Option<LinkInfo> {
+        let conn = self.open_connection(peer)?;
+        let paths = conn.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        Some(LinkInfo {
+            rtt: path.rtt(),
+            direct: path.is_ip(),
+        })
+    }
+
+    /// Where a connected peer is right now, merged into what we had saved
+    /// for them (`stored`). `Some` only when it differs, so callers save
+    /// only real changes. Keeps friends reachable after their address or
+    /// port changes, without relays or lookups.
+    pub fn refreshed_addr(&self, peer: &PeerId, stored: Option<&[u8]>) -> Option<Vec<u8>> {
+        let conn = self.open_connection(peer)?;
+        let paths = conn.paths();
+        let ips: Vec<iroh::TransportAddr> = paths
+            .iter()
+            .map(|p| p.remote_addr().clone())
+            .filter(|a| a.is_ip())
+            .collect();
+        if ips.is_empty() {
+            return None;
+        }
+        let old = stored.and_then(|b| decode_addr(b).ok());
+        // Fresh direct addresses replace the old ones; relays are kept.
+        let relays = old
+            .iter()
+            .flat_map(|a| a.addrs.iter().filter(|t| t.is_relay()).cloned())
+            .chain(
+                paths
+                    .iter()
+                    .map(|p| p.remote_addr().clone())
+                    .filter(|a| a.is_relay()),
+            );
+        let new = EndpointAddr::from_parts(
+            PublicKey::from_bytes(&peer.0).ok()?,
+            ips.into_iter().chain(relays),
+        );
+        if old.as_ref() == Some(&new) {
+            return None;
+        }
+        postcard::to_allocvec(&new).ok()
     }
 
     fn open_connection(&self, peer: &PeerId) -> Option<Connection> {
@@ -291,18 +471,40 @@ impl Node {
         }
     }
 
-    /// Sends one reliable media frame on its own stream.
-    pub async fn send_frame(&self, peer: PeerId, data: &[u8]) -> Result<()> {
+    /// Sends one reliable media frame on its own stream. Returning only
+    /// means the connection took the bytes: its send buffer is large, so a
+    /// slow link hides there for seconds. The [`Delivery`] resolves when the
+    /// peer has acknowledged the frame, and says how long that took.
+    pub async fn send_frame(&self, peer: PeerId, data: &[u8]) -> Result<Delivery> {
         if data.len() > MAX_FRAME {
             return Err(Error::Net("frame too large".into()));
         }
-        self.send_stream(peer, StreamKind::Frame, data).await
+        let started = std::time::Instant::now();
+        let conn = self.connection(peer, None).await?;
+        let mut send = conn.open_uni().await.map_err(net)?;
+        send.write_all(&[StreamKind::Frame as u8])
+            .await
+            .map_err(net)?;
+        send.write_all(data).await.map_err(net)?;
+        send.finish().map_err(net)?;
+        let stopped = send.stopped();
+        Ok(Box::pin(async move {
+            // Keep the stream until the peer has it.
+            let _send = send;
+            match stopped.await {
+                Ok(None) => Some(started.elapsed()),
+                _ => None,
+            }
+        }))
     }
 
     /// Opens a stream for sending a file; the caller writes and finishes it.
     pub async fn open_file(&self, peer: PeerId) -> Result<SendStream> {
         let conn = self.connection(peer, None).await?;
         let mut send = conn.open_uni().await.map_err(net)?;
+        // Files fill whatever the link has left: a stream's frames and
+        // messages go first.
+        let _ = send.set_priority(-1);
         send.write_all(&[StreamKind::File as u8])
             .await
             .map_err(net)?;
@@ -342,7 +544,7 @@ impl Node {
                 .endpoint()
                 .connect(addr, JOIN_ALPN)
                 .await
-                .map_err(net)?;
+                .map_err(connect_err)?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(net)?;
             send.write_all(data).await.map_err(net)?;
             send.finish().map_err(net)?;
@@ -356,17 +558,41 @@ impl Node {
     }
 
     pub async fn shutdown(&self) {
+        // The sink usually holds a clone of this node: let go of it, or the
+        // endpoint (and its port) would never be freed.
+        self.shared.sink.write().unwrap().take();
         let _ = self.router.shutdown().await;
     }
+}
+
+/// For tests: the address of `peer` reached at `ip` only.
+#[doc(hidden)]
+pub fn direct_addr(peer: PeerId, ip: std::net::SocketAddr) -> Vec<u8> {
+    let addr = EndpointAddr::new(key_of(peer).expect("valid peer key")).with_ip_addr(ip);
+    postcard::to_allocvec(&addr).expect("address always serializes")
 }
 
 fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr> {
     postcard::from_bytes(bytes).map_err(|_| Error::BadAddress)
 }
 
-async fn datagram_loop(conn: Connection, peer: PeerId, media: mpsc::Sender<Media>) {
+fn sink_of(shared: &Shared) -> Option<Arc<dyn MediaSink>> {
+    shared.sink.read().unwrap().clone()
+}
+
+async fn datagram_loop(
+    conn: Connection,
+    peer: PeerId,
+    media: mpsc::Sender<Media>,
+    shared: Arc<Shared>,
+) {
     while let Ok(data) = conn.read_datagram().await {
-        let _ = media.try_send(Media::Datagram { from: peer, data });
+        match sink_of(&shared) {
+            Some(s) => s.datagram(peer, &data),
+            None => {
+                let _ = media.try_send(Media::Datagram { from: peer, data });
+            }
+        }
     }
 }
 
@@ -375,10 +601,12 @@ async fn read_loop(
     peer: PeerId,
     events: mpsc::Sender<Event>,
     media: mpsc::Sender<Media>,
+    shared: Arc<Shared>,
 ) {
     while let Ok(mut recv) = conn.accept_uni().await {
         let events = events.clone();
         let media = media.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             let mut kind = [0u8];
             if recv.read_exact(&mut kind).await.is_err() {
@@ -393,7 +621,12 @@ async fn read_loop(
                 },
                 k if k == StreamKind::Frame as u8 => {
                     if let Ok(data) = recv.read_to_end(MAX_FRAME).await {
-                        let _ = media.try_send(Media::Frame { from: peer, data });
+                        match sink_of(&shared) {
+                            Some(s) => s.frame(peer, data),
+                            None => {
+                                let _ = media.try_send(Media::Frame { from: peer, data });
+                            }
+                        }
                     }
                 }
                 k if k == StreamKind::File as u8 => {
@@ -431,10 +664,30 @@ impl ProtocolHandler for MainProtocol {
             return Ok(());
         }
         self.shared.conns.lock().unwrap().insert(peer, conn.clone());
-        tokio::spawn(datagram_loop(conn.clone(), peer, self.media.clone()));
-        read_loop(conn, peer, self.events.clone(), self.media.clone()).await;
+        tokio::spawn(datagram_loop(
+            conn.clone(),
+            peer,
+            self.media.clone(),
+            self.shared.clone(),
+        ));
+        read_loop(
+            conn,
+            peer,
+            self.events.clone(),
+            self.media.clone(),
+            self.shared.clone(),
+        )
+        .await;
         Ok(())
     }
+}
+
+/// The path a connection uses right now.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkInfo {
+    pub rtt: Duration,
+    /// Straight to the peer (otherwise through a relay server).
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -480,10 +733,131 @@ mod tests {
 
     async fn node_with_media() -> (Identity, Node, mpsc::Receiver<Event>, mpsc::Receiver<Media>) {
         let id = Identity::generate().unwrap();
-        let s = Node::spawn(&id.secret(), Config { use_relays: false })
+        let s = Node::spawn(
+            &id.secret(),
+            Config {
+                use_relays: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (id, s.node, s.events, s.media)
+    }
+
+    /// A peer speaking older releases' protocols, ready to accept.
+    async fn old_peer() -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        #[derive(Debug, Clone)]
+        struct Old(Arc<std::sync::atomic::AtomicBool>);
+        impl ProtocolHandler for Old {
+            async fn accept(&self, _: Connection) -> std::result::Result<(), AcceptError> {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
             .await
             .unwrap();
-        (id, s.node, s.events, s.media)
+        let router = Router::builder(ep)
+            .accept(b"zerocukru/main/1", Old(reached.clone()))
+            .accept(b"zerocukru/join/1", Old(reached.clone()))
+            .accept(b"zerocukru/main/2", Old(reached.clone()))
+            .accept(b"zerocukru/join/2", Old(reached.clone()))
+            .accept(b"zerocukru/main/1.0.2", Old(reached.clone()))
+            .spawn();
+        (router, reached)
+    }
+
+    /// Two nodes on the real internet find each other by peer id alone,
+    /// through the DHT. `ZC_N0_LOOKUP=1` runs the same through n0's DNS.
+    /// `cargo test --release -p zc-net found_through_lookup -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn found_through_lookup() {
+        let spawn = || async {
+            let id = Identity::generate().unwrap();
+            let s = Node::spawn(&id.secret(), Config::default()).await.unwrap();
+            (s.node, s.events)
+        };
+        let (a, _arx) = spawn().await;
+        let (b, mut brx) = spawn().await;
+        a.allow(b.peer_id());
+        b.allow(a.peer_id());
+        a.online().await;
+        b.online().await;
+        // Give B's record time to reach the DHT.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let t = std::time::Instant::now();
+        let mut sent = false;
+        for _ in 0..12 {
+            match tokio::time::timeout(Duration::from_secs(10), a.send(b.peer_id(), b"hi")).await {
+                Ok(Ok(())) => {
+                    sent = true;
+                    break;
+                }
+                Ok(Err(e)) => println!("not yet: {e}"),
+                Err(_) => println!("not yet: timed out"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        assert!(sent, "never found B");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), brx.recv()).await,
+            Ok(Some(Event::Message { .. }))
+        ));
+        println!("found and reached in {:.1}s", t.elapsed().as_secs_f64());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        println!("link: {:?}", a.link(&b.peer_id()));
+    }
+
+    #[tokio::test]
+    async fn other_versions_cannot_connect() {
+        let (old, reached) = old_peer().await;
+        let (_, new, _) = node().await;
+        // New to old: refused, with a message that says why.
+        let old_addr = postcard::to_allocvec(&old.endpoint().addr()).unwrap();
+        let err = new.request_join(&old_addr, b"hi").await.unwrap_err();
+        assert!(
+            err.to_string().contains("different ZeroCukru version"),
+            "{err}"
+        );
+        // Old to new, on every old protocol: refused too.
+        for alpn in [
+            &b"zerocukru/main/1"[..],
+            b"zerocukru/join/1",
+            b"zerocukru/main/2",
+            b"zerocukru/join/2",
+            b"zerocukru/main/1.0.2",
+        ] {
+            let res = old
+                .endpoint()
+                .connect(new.router.endpoint().addr(), alpn)
+                .await;
+            assert!(res.is_err(), "old build got through on {alpn:?}");
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+        new.shutdown().await;
+        old.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keeps_its_port_after_a_restart() {
+        let id = Identity::generate().unwrap();
+        let config = |port| Config {
+            use_relays: false,
+            port,
+            ..Default::default()
+        };
+        let s = Node::spawn(&id.secret(), config(None)).await.unwrap();
+        let port = s.node.port().unwrap();
+        s.node.shutdown().await;
+        drop(s);
+        let s = Node::spawn(&id.secret(), config(Some(port))).await.unwrap();
+        assert_eq!(s.node.port(), Some(port));
+        s.node.shutdown().await;
     }
 
     #[tokio::test]
@@ -498,7 +872,7 @@ mod tests {
             .unwrap();
         assert!(matches!(brx.recv().await, Some(Event::Message { .. })));
 
-        a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
+        let _ = a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap();
         let Some(Media::Frame { from, data }) = bmx.recv().await else {
             panic!()
         };

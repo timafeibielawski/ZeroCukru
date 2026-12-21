@@ -13,10 +13,23 @@ struct Peer {
     app: Arc<Mutex<App>>,
     out: mpsc::UnboundedReceiver<String>,
     dir: tempfile::TempDir,
+    driver: tokio::task::JoinHandle<()>,
 }
 
 async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
-    let config = zc_net::Config { use_relays: false };
+    start_on(dir, unlocked, None).await
+}
+
+async fn start_on(
+    dir: tempfile::TempDir,
+    unlocked: store::Unlocked,
+    bind_only: Option<std::net::SocketAddr>,
+) -> Peer {
+    let config = zc_net::Config {
+        use_relays: false,
+        bind_only,
+        ..Default::default()
+    };
     let (app, streams) = App::open(dir.path(), unlocked, config).await.unwrap();
     let crate::app::Streams {
         mut events,
@@ -26,7 +39,7 @@ async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
     let app = Arc::new(Mutex::new(app));
     let (tx, out) = mpsc::unbounded_channel();
     let driver = app.clone();
-    tokio::spawn(async move {
+    let driver_task = tokio::spawn(async move {
         loop {
             let lines = tokio::select! {
                 Some(ev) = events.recv() => driver.lock().await.handle(ev),
@@ -42,18 +55,35 @@ async fn start(dir: tempfile::TempDir, unlocked: store::Unlocked) -> Peer {
             }
         }
     });
-    Peer { app, out, dir }
+    Peer {
+        app,
+        out,
+        dir,
+        driver: driver_task,
+    }
 }
 
 async fn peer() -> Peer {
+    peer_on(None).await
+}
+
+async fn peer_on(bind_only: Option<std::net::SocketAddr>) -> Peer {
     let dir = tempfile::tempdir().unwrap();
     let unlocked = store::create(dir.path(), "pw", Identity::generate().unwrap()).unwrap();
-    start(dir, unlocked).await
+    start_on(dir, unlocked, bind_only).await
 }
 
 /// Restarts a peer that was already shut down, from its saved profile.
 async fn reopen(p: Peer) -> Peer {
-    let dir = p.dir;
+    let Peer {
+        app, dir, driver, ..
+    } = p;
+    // The driver and the app keep each other alive; stop the driver so the
+    // old node (and its port) really goes away, as when a process exits.
+    driver.abort();
+    let _ = driver.await;
+    drop(app);
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let unlocked = store::unlock(dir.path(), "pw").unwrap();
     let p = start(dir, unlocked).await;
     p.app.lock().await.startup_sync().unwrap();
@@ -116,8 +146,145 @@ fn ticket(lines: &[String]) -> String {
         .to_string()
 }
 
+/// Both members restart (new processes, no relays or lookups): they still
+/// find each other, because each keeps its port and saves where the other
+/// last reached it from.
 #[tokio::test(flavor = "multi_thread")]
-async fn invite_vote_chat_and_catch_up() {
+async fn both_restart_and_still_meet() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    alice.cmd("/create pair").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"pair\"").await;
+    bob.cmd("first").await;
+    alice.expect("first").await;
+    alice.cmd("second").await;
+    bob.expect("second").await;
+
+    alice.app.lock().await.shutdown().await;
+    bob.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = std::fs::read_to_string(alice.dir.path().join(crate::app::PORT_FILE)).unwrap();
+    let mut alice = reopen(alice).await;
+    let mut bob = reopen(bob).await;
+    let after = alice.app.lock().await.node_port();
+    assert_eq!(after, before.trim().parse().ok(), "kept its port");
+    alice.cmd("after both restarted").await;
+    bob.expect("after both restarted").await;
+    bob.cmd("and back").await;
+    alice.expect("and back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn channels_admins_and_deleting_a_group() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+
+    // The admin's channel passes at once, for everyone.
+    let out = alice.cmd("/channel new Board Games").await;
+    assert!(
+        out.iter().any(|l| l.contains("#board-games created")),
+        "{out:?}"
+    );
+    bob.expect("#board-games created").await;
+    let names = |s: &crate::app::Snapshot| {
+        s.channels
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>()
+    };
+    bob.until("bob sees both channels", |s| {
+        names(s) == ["general", "board-games"]
+    })
+    .await;
+
+    // Messages stay in their channel.
+    bob.cmd("/channel 2").await;
+    bob.cmd("gg").await;
+    alice.expect("gg").await;
+    alice
+        .until("gg is not in #general", |s| {
+            !s.messages.iter().any(|m| m.text == "gg")
+        })
+        .await;
+    alice.cmd("/channel 2").await;
+    alice
+        .until("gg is in #board-games", |s| {
+            s.messages.iter().any(|m| m.text == "gg")
+        })
+        .await;
+
+    // A plain member can't change channels; the admin can.
+    let err = bob.cmd_err("/channel rename arcade").await;
+    assert!(err.contains("Only admins"), "{err}");
+    alice.cmd("/channel rename arcade").await;
+    bob.expect("#board-games is now #arcade").await;
+
+    // Channels and admins survive a restart.
+    alice.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let alice = reopen(alice).await;
+    alice
+        .until("channels kept", |s| {
+            names(s) == ["general", "arcade"] && s.admin
+        })
+        .await;
+
+    // Alice makes Bob an admin. He still can't delete the group or take
+    // her admin away: she created it.
+    let bob_id = bob.app.lock().await.peer_id().short();
+    let alice_id = alice.app.lock().await.peer_id().short();
+    alice.cmd(&format!("/admin {bob_id} on")).await;
+    bob.expect("is now an admin").await;
+    let err = bob.cmd_err("/deletegroup").await;
+    assert!(err.contains("created the group"), "{err}");
+    let err = bob.cmd_err(&format!("/admin {alice_id} off")).await;
+    assert!(err.contains("creator"), "{err}");
+    bob.until("bob is admin", |s| s.admin && !s.creator).await;
+    let out = alice.cmd("/deletegroup").await;
+    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    bob.expect("deleted by its creator").await;
+    bob.until("group gone", |s| s.groups.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_a_group_takes_only_you_out() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+
+    let out = carol.cmd("/leavegroup").await;
+    assert!(
+        out.iter().any(|l| l.contains("You left \"club\"")),
+        "{out:?}"
+    );
+    carol
+        .until("carol has no group", |s| s.groups.is_empty())
+        .await;
+    alice.expect("left the group").await;
+    for p in [&mut alice, &mut bob] {
+        p.until("two left", |s| s.members.len() == 2).await;
+    }
+
+    // The keys moved on without Carol, and the rest still talk.
+    alice.cmd("still here").await;
+    bob.expect("still here").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invite_chat_and_catch_up() {
     let mut alice = peer().await;
     let mut bob = peer().await;
     let carol = peer().await;
@@ -141,17 +308,10 @@ async fn invite_vote_chat_and_catch_up() {
             .contains("already used")
     );
 
-    // With two members, an invite needs both votes.
-    let out = alice.cmd("/invite").await;
-    assert!(out[0].contains("needs a majority vote"), "{out:?}");
-    bob.expect("proposes to invite").await;
-    bob.cmd("/vote 1 yes").await;
-    let approved = alice.expect("Invite approved").await;
-    let t2 = approved
-        .lines()
-        .find(|l| l.starts_with("zc1"))
-        .unwrap()
-        .to_string();
+    // Only admins make invites (Alice made the group, so she is one).
+    let err = bob.cmd_err("/invite").await;
+    assert!(err.contains("Only admins"), "{err}");
+    let t2 = ticket(&alice.cmd("/invite").await);
 
     assert!(carol.cmd(&format!("/join {t2}")).await[0].contains("with 3 members"));
     bob.expect("joined \"friends\"").await;
@@ -204,7 +364,6 @@ async fn names_and_file_download() {
 
     bob.cmd(&format!("/download {id}")).await;
     bob.expect("Download finished").await;
-    alice.expect("Sent \"notes.txt\" to Bob").await;
     let snap = bob.app.lock().await.snapshot();
     let shared = snap.messages.iter().find_map(|m| m.file.clone()).unwrap();
     assert_eq!(shared.state, crate::app::FileState::Ready);
@@ -214,4 +373,266 @@ async fn names_and_file_download() {
             s.members.iter().any(|m| m.name == "Bob" && !m.me)
         })
         .await;
+}
+
+/// A file in several pieces reaches Bob from Alice, then Carol gets it
+/// from Bob alone after Alice, who shared it, goes offline.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_come_from_anyone_who_has_them() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let mut carol = peer().await;
+    alice.cmd("/create crew").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"crew\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"crew\"").await;
+    bob.until("Bob sees Carol", |s| s.members.len() == 3).await;
+
+    let data: Vec<u8> = (0..zc_files::PIECE * 2 + 4321)
+        .map(|i| (i * 7 % 253) as u8)
+        .collect();
+    let file = alice.dir.path().join("big.bin");
+    std::fs::write(&file, &data).unwrap();
+    alice.cmd(&format!("/file {}", file.display())).await;
+    let line = bob.expect("/download ").await;
+    let id = line.rsplit(' ').next().unwrap().to_string();
+    bob.cmd(&format!("/download {id}")).await;
+    bob.expect("Download finished").await;
+
+    carol.expect("/download ").await;
+    alice.app.lock().await.shutdown().await;
+    carol.cmd(&format!("/download {id}")).await;
+    carol.expect("Download finished").await;
+    let snap = carol.app.lock().await.snapshot();
+    let shared = snap.messages.iter().find_map(|m| m.file.clone()).unwrap();
+    assert_eq!(shared.state, crate::app::FileState::Ready);
+}
+
+/// Screen frames reach the viewer straight from the network, without
+/// waiting for the app's event loop (which is busy with chat and saving).
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_skip_the_event_loop() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let bob_id = bob.app.lock().await.peer_id();
+    let shared = {
+        let mut app = bob.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        media.watch(g.unwrap(), alice_id);
+        media.shared.clone()
+    };
+    let (g, node) = {
+        let mut app = alice.app.lock().await;
+        let (g, node, _) = app.test_parts();
+        (g.unwrap(), node)
+    };
+    // Hold Bob's event loop the whole time: frames must arrive anyway.
+    let held = bob.app.lock().await;
+    for seq in 1..=5 {
+        let _ = node
+            .send_frame(bob_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
+            .await
+            .unwrap();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while shared.frames_received() < 5 {
+        assert!(std::time::Instant::now() < deadline, "frames didn't arrive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(held);
+}
+
+/// Three members; Carol is away while the group is deleted. When she comes
+/// back she hears it is gone, with the signed deletion, even though the deleter has
+/// restarted since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_group_goes_for_members_who_were_away() {
+    let mut alice = peer().await;
+    let mut bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+    carol
+        .until("carol sees three", |s| s.members.len() == 3)
+        .await;
+
+    carol.app.lock().await.shutdown().await;
+    let out = alice.cmd("/deletegroup").await;
+    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    bob.expect("deleted by its creator").await;
+
+    alice.app.lock().await.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _alice = reopen(alice).await;
+    let mut carol = reopen(carol).await;
+    carol.expect("deleted by its creator").await;
+    carol
+        .until("carol's group gone", |s| s.groups.is_empty())
+        .await;
+}
+
+/// Everyone else leaves while Carol is away: she drops the group when she
+/// hears it from all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_everyone_left_goes_too() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create club").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"club\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    carol
+        .until("carol sees three", |s| s.members.len() == 3)
+        .await;
+
+    carol.app.lock().await.shutdown().await;
+    bob.cmd("/leavegroup").await;
+    alice.until("bob gone", |s| s.members.len() == 2).await;
+    alice.cmd("/leavegroup").await;
+
+    let mut carol = reopen(carol).await;
+    carol.expect("Everyone else has left").await;
+    carol
+        .until("carol's group gone", |s| s.groups.is_empty())
+        .await;
+}
+
+/// What a viewer really sees, end to end: real capture, the encoder, local
+/// QUIC, the decoder and the pacer. Needs a moving picture on screen;
+/// ZC_FPS_WINDOW names a window to share (the main screen otherwise).
+/// `cargo test --release -p zerocukru viewer_fps -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn viewer_fps() {
+    // `ZC_LINK=kbps,delay_ms,loss_percent,queue_ms` puts a link like that
+    // from Alice to Bob (`ZC_LINK_BACK` the other way; open by default).
+    // Alice then listens on IPv6 loopback only and Bob on IPv4 only, so the
+    // link is the one way between them.
+    let spec = std::env::var("ZC_LINK").ok();
+    let (mut alice, bob) = match spec {
+        Some(_) => (
+            peer_on(Some("[::1]:0".parse().unwrap())).await,
+            peer_on(Some("127.0.0.1:0".parse().unwrap())).await,
+        ),
+        None => (peer().await, peer().await),
+    };
+    let link = match spec {
+        Some(spec) => {
+            let (an, bn) = (
+                alice.app.lock().await.test_parts().1,
+                bob.app.lock().await.test_parts().1,
+            );
+            let back = std::env::var("ZC_LINK_BACK").map_or_else(
+                |_| crate::netem::Shape::open(crate::netem::Shape::parse(&spec).delay),
+                |b| crate::netem::Shape::parse(&b),
+            );
+            let l = crate::netem::Link::start(
+                an.bound()[0],
+                bn.bound()[0],
+                crate::netem::Shape::parse(&spec),
+                back,
+            );
+            an.advertise_instead(Some(zc_net::direct_addr(an.peer_id(), l.to_a)));
+            bn.advertise_instead(Some(zc_net::direct_addr(bn.peer_id(), l.to_b)));
+            println!("link: {spec} (back: {back:?})");
+            Some(l)
+        }
+        None => None,
+    };
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let source = match std::env::var("ZC_FPS_WINDOW") {
+        Ok(title) => {
+            let s = zc_video::sources()
+                .into_iter()
+                .find(|s| s.title == title)
+                .expect("open that window first");
+            match s.source {
+                zc_video::Source::Window(id) => format!("window {id}"),
+                _ => String::new(),
+            }
+        }
+        Err(_) => String::new(),
+    };
+    let out = alice.cmd(&format!("/share {source}")).await;
+    println!("{out:?}");
+    bob.until("bob sees the share", |s| {
+        s.members.iter().any(|m| m.sharing.is_some())
+    })
+    .await;
+    bob.cmd(&format!("/watch {alice_id}")).await;
+    let (shared, a_shared) = {
+        let b = bob.app.lock().await.test_parts().2.shared.clone();
+        let a = alice.app.lock().await.test_parts().2.shared.clone();
+        (b, a)
+    };
+    let secs: u64 = std::env::var("ZC_FPS_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25);
+    let mut samples = vec![];
+    let started = std::time::Instant::now();
+    let mut next_report = 1;
+    while started.elapsed().as_secs() < secs {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = started.elapsed().as_secs();
+        if s >= 6 {
+            samples.push(shared.fps());
+        }
+        if s >= next_report {
+            next_report = s + 1;
+            if s >= 6 && s % 3 == 0 {
+                for (k, v) in a_shared.diagnostics().into_iter().chain(shared.diagnostics()) {
+                    println!("  t={s:>2}s [{k}] {v}");
+                }
+            }
+        }
+    }
+    if let Some(l) = &link {
+        let c = |c: &crate::netem::Counters| {
+            use std::sync::atomic::Ordering::Relaxed;
+            format!(
+                "{} packets, {:.1} MB, {} lost, {} overflowed",
+                c.packets.load(Relaxed),
+                c.bytes.load(Relaxed) as f64 / 1e6,
+                c.lost.load(Relaxed),
+                c.overflowed.load(Relaxed)
+            )
+        };
+        println!("link forward: {}", c(&l.a_to_b));
+        println!("link back:    {}", c(&l.b_to_a));
+    }
+    samples.sort_unstable();
+    let n = samples.len() as f64;
+    let mean = samples.iter().sum::<usize>() as f64 / n;
+    let below = |x: usize| samples.iter().filter(|v| **v < x).count() as f64 / n * 100.0;
+    println!(
+        "viewer fps: min {} p5 {} median {} max {}, mean {mean:.1}; under 30: {:.0}% of the time, under 29: {:.0}%, under 25: {:.0}%",
+        samples[0],
+        samples[samples.len() / 20],
+        samples[samples.len() / 2],
+        samples[samples.len() - 1],
+        below(30),
+        below(29),
+        below(25),
+    );
 }

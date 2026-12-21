@@ -18,7 +18,7 @@ Open questions are listed at the end.
 | Voice | Best perceived quality at the lowest practical bitrate |
 | Files | Verified, resumable file sharing between peers |
 | Radio | Shared music queue from links, heard in sync by the channel |
-| Platforms | Windows and Linux from day one (macOS later via the same platform layer) |
+| Platforms | Windows. Builds are made and tested for Windows only; the Linux code paths stay so others can build it, unsupported |
 | Group size | Up to ~25 members per group |
 
 Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
@@ -28,13 +28,13 @@ Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
 ## 2. Architecture
 
 ```
-app (egui UI, dark mood-board theme)
+app (egui UI, worn old-web "zero sugar" theme)
  ├─ zc-chat    channel logs, sync, retention, history sharing
  ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
  ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
  ├─ zc-video   capture → HW encode → simulcast → packetize → decode
  ├─ zc-radio   shared queue, DJ host, Opus music stream
- ├─ zc-files   encrypted vault + iroh-blobs transfers
+ ├─ zc-files   encrypted vault, stored in pieces
  ├─ zc-style   profile/app style language + Rhai scripting sandbox
  ├─ zc-tree    forwarding tree for streams (video + radio)
  ├─ zc-core    identity, MLS groups, proposals & votes, invites
@@ -48,12 +48,12 @@ app (egui UI, dark mood-board theme)
 |---|---|
 | P2P transport, NAT traversal, relays | `iroh` |
 | Gossip | `iroh-gossip` |
-| File transfer | `iroh-blobs` (BLAKE3-verified, resumable) |
+| File transfer | own piece protocol on the file streams (BLAKE3-verified, resumable, multi-source) |
 | Group E2E encryption | `openmls` (RFC 9420) |
 | Audio I/O | `cpal` |
 | Voice/music codec | Opus 1.5+ (`opus` bindings) |
 | Noise suppression | `nnnoiseless` |
-| Echo cancellation | `webrtc-audio-processing` |
+| Echo cancellation | own two-path frequency-domain filter (`realfft`) |
 | UI | `egui` / `eframe` with a custom renderer theme |
 | Scripting | `rhai` |
 | Key storage | `keyring` (DPAPI / Secret Service) |
@@ -64,6 +64,17 @@ app (egui UI, dark mood-board theme)
 
 - Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
 - All links are QUIC with TLS 1.3, authenticated by peer key.
+- Protocol names (ALPN) end in the app's version, e.g. `zerocukru/main/1.0.3`.
+  Peers on any other version are refused in the TLS handshake, both ways, so
+  every release cuts off all older ones by itself (1.0.1–1.0.2 used `/2`,
+  older builds `/1`). The app checks GitHub releases at start and every
+  30 minutes and updates itself, with no switch to turn it off: once no
+  call, stream or watch is running, it downloads the new portable exe,
+  renames the running one aside, puts the new one in its place and
+  restarts. The new copy waits for the old one to exit, then deletes it.
+- **Discovery:** each peer publishes a signed record under its key in the
+  BitTorrent mainline DHT, holding only its home relay's URL, never its IP.
+  Peers look each other up there (n0's DNS lookup with `ZC_N0_LOOKUP=1`).
 - **Only peers whose keys you have accepted can connect** (allowlist). Strangers
   cannot open a connection at all.
 - Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
@@ -107,22 +118,41 @@ app (egui UI, dark mood-board theme)
   applied in order.
 - Retention: last 90 days by default (configurable). Files are kept by the
   sender and by peers who opened them.
+- **Archive** (since 1.0.4): on start, messages older than 90 days move out of
+  the live log into `archive/<group>.zca` (one file per group): chunks of
+  postcard-encoded messages, deflated (level 8) and sealed with the profile's
+  key, each prefixed by its length. A torn last chunk is skipped. The chat
+  loads them only on request.
+- **File expiry**: shared files expire 30 days after sharing; the sharer drops
+  them from the vault and nobody can download them anymore.
 
-### 5.4 Governance: voting
-- Actions that need a vote: **invite, kick, create/delete channel, change group
-  rules** (including the history setting).
-- A member publishes a **signed proposal**; members publish **signed votes**,
-  spread via gossip like chat messages. Every peer verifies the tally itself.
-- Passes with a **majority of all active members**; expires after 72 hours.
-- **Inactive members** (not seen for 30 days) stop counting toward the majority
-  until they return, so idle members cannot block the group.
+### 5.4 Governance: admins
+- Since 1.1 there are no votes. **Admins** run the group: only they make
+  invites, create, rename and delete channels (the last channel stays),
+  and make or unmake other admins.
+- Every change is still a **signed proposal**, spread like chat messages,
+  and every peer checks it itself: an admin's proposal takes effect at once,
+  anyone else's is refused (and refused locally before it is sent).
+- **The creator** is the member at the first leaf of the group's MLS tree,
+  where MLS puts whoever created the group, so every peer agrees on it.
+  Only the creator can delete the group (`DeleteGroup`), and nobody can
+  kick the creator or take their admin away. If the creator has left, any
+  admin may delete it.
+- **Gone groups reach members who were away** (1.0.10): a device that
+  deleted or left a group remembers it for 180 days, with the signed
+  deletion when it was deleted, and keeps its members allowed to connect. A
+  member who still has the group asks for catch-up as usual and is told it
+  is gone. If the deletion checks out (signed by the creator), the group is
+  removed. Otherwise the sender counts as having left, and once every other
+  member has, the group is removed.
+- Votes from older versions are still read from old profiles and ignored.
 - **Instant self-protection:** anyone can mute/block a person for themselves
-  immediately; the vote only decides group-wide removal.
-- **Commit ordering without a server:** after a vote passes, the online member
-  with the **lowest key ID** issues the MLS commit. If two commits collide in the
-  same epoch, every peer keeps the one with the **lower hash** and the losing
-  change is re-issued. The rule is deterministic, so peers converge without
-  coordination.
+  immediately.
+- **Commit ordering without a server:** after a change is accepted, the
+  online member with the **lowest key ID** issues the MLS commit. If two
+  commits collide in the same epoch, every peer keeps the one with the
+  **lower hash** and the losing change is re-issued. The rule is
+  deterministic, so peers converge without coordination.
 
 ---
 
@@ -159,7 +189,60 @@ app (egui UI, dark mood-board theme)
 - **DRED + in-band FEC** recover lost packets without retransmission.
 - **DTX**: near-zero traffic while silent.
 - Pipeline: `cpal` capture → `nnnoiseless` → WebRTC AEC → Opus → unreliable QUIC
-  datagrams → jitter buffer (≈ 40–60 ms end-to-end).
+  datagrams → adaptive jitter buffer (60–240 ms, sized to each sender's
+  measured jitter; extra delay is trimmed by skipping quiet frames).
+- The encoder runs on every frame; the voice gate only decides what is sent.
+  It opens on RNNoise's voice probability or on sound that survives noise
+  suppression (RNNoise alone dropped soft syllables mid-sentence; checked
+  on speech with `gate_on_speech`). Since 1.0.4 the gate is soft: audio runs
+  through an 80 ms lookahead line, and when speech is detected the held
+  frames fade in from silence (squared ramp) before the word itself, so the
+  onset is never clipped and the opening has no click. After 600 ms of
+  hangover it fades out over 160 ms instead of cutting. The encoder sees
+  zeros while closed, so its state stays smooth. This follows the usual fix
+  for noise-gate front clipping: lookahead plus attack and release ramps.
+- Since 1.0.9 the mic runs the clean-up Discord and Teams default to, each
+  with its own switch in Settings (all on): 90 Hz rumble filter → echo
+  removal → RNNoise → automatic volume → voice focus → soft limiter → gate.
+  - Echo removal: what the mixer plays is tapped as a reference. The delay
+    from speaker to mic is found by matching loudness over time (up to
+    400 ms), then a partitioned frequency-domain adaptive filter (150 ms, 5 ms
+    blocks, Valin's double-talk-robust learning rate) subtracts the echo, and
+    a per-frequency suppressor turns down what it misses. As in Speex, a
+    foreground filter keeps the last good state, so talking over the other
+    side can't break it. When the delay moves, the filter shifts with it;
+    a move that would drop echo the filter has found is refused. Measured
+    on speech: echo 28 dB quieter after about 3 s, our voice kept within
+    1 dB while talking over it, about 75 µs of CPU a 5 ms block. Frames that
+    are only leftover echo are not sent.
+  - Automatic volume brings speech toward −20 dBFS (−12 to +20 dB, up
+    slowly, down fast) and learns only on speech frames.
+  - Voice focus: −2 dB at 350 Hz, +3.5 dB at 3 kHz, and a 3:1 soft-knee
+    compressor from −24 dBFS.
+  - The gate counts sound as loud only about 10 dB over a tracked noise
+    floor, so a fan doesn't hold it open.
+- Volume sliders map position to gain as `gain = position^2.85` (100% = 1.0,
+  max 200%). Loudness roughly doubles every +10 dB, so 150% gives about
+  +10 dB, which sounds twice as loud, 200% about +17 dB (three times), and
+  70% about −9 dB, close to half as loud. The same curve serves voices and streams.
+- Device rates are converted with a windowed-sinc resampler (no aliasing at
+  44.1 ↔ 48 kHz).
+- Playback has no hard edges: the first frame after silence fades in, and
+  concealed frames fade out step by step to silence on the last one (100 ms),
+  so packets stopping or resuming never pop.
+- The mix goes through a look-ahead limiter (5 ms look-ahead: the target
+  gain is min-held and averaged over the window, so the gain glides down
+  before a loud start; slow release; ceiling −1 dBFS). It turns everything
+  down together rather than bending loud samples, which made loud voices
+  crackle before 1.0.5; 1.0.5's instant attack still clicked at word starts
+  with the volume up (`talk_spurt_edges_end_to_end` checks the whole chain
+  at 200%).
+- Refresh asks members for their state with `StateQuery`; only coming
+  online sends the non-reply `Profile` that makes others forget what you
+  were doing (the 15-second automatic resync in 1.0.5 used that, and cut
+  calls and streams).
+- Deafen also mutes the microphone; unmuting while deafened undeafens.
+  Deafen silences voices and radio only; streams have their own mute.
 - Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
   since only a few people talk at once.
 
@@ -173,6 +256,20 @@ app (egui UI, dark mood-board theme)
   **AV1** where supported (~3–5 Mbps at 1080p60), else **H.264** (~6–8 Mbps).
   Software fallback (x264 / SVT-AV1) after a first-run encoder self-test.
 - **Simulcast:** 1080p60 and 720p30 layers sent together.
+- **Steady frame rate (built):** a fixed frame clock picks capture frames
+  (a frame may be taken a quarter-frame early; a late one doesn't shift the
+  clock). Scaling runs on the capture thread and encoding on its own, so a
+  frame costs the slower of the two. If this PC can't hold 25 fps, the
+  picture steps down (1080 → 900 → 720 → 540) and back up when there is
+  room. A slow link lowers the bitrate, never the frame rate.
+- **Real-time delivery (built):** voice datagrams and video frames are handed
+  from the network task straight to the mixer and decoder (`MediaSink`),
+  never queued behind chat, saving or the UI. The account is saved on its
+  own thread. File transfers use a lower QUIC stream priority.
+- **Diagnostics (built):** Settings → "Call and stream details" (or click the
+  fps label) shows frames captured, sent, received, decoded and shown per
+  second, scaling and encoding times, the encoder, and voice recovery and
+  buffer numbers.
 
 ### 9.1 Forwarding tree (`zc-tree`)
 
@@ -218,7 +315,19 @@ app (egui UI, dark mood-board theme)
 
 ## 11. File sharing and the vault
 
-- Transfers via `iroh-blobs`: BLAKE3-verified, resumable, multi-source.
+- **Transfers in pieces** (`app/src/transfer.rs`), as torrent clients do:
+  - Files are 1 MiB pieces, each sealed on its own in the vault (`ZCV2`
+    format; older whole-file entries are converted on first use), so big
+    files (up to 8 GiB) never have to fit in memory.
+  - A download asks every group member for the piece list and pulls pieces
+    from all who have the file, a few at a time each. Only members of the
+    group, for a file shared there and not expired, are served.
+  - Each piece is checked against the list as it lands and kept, so a
+    dropped download resumes, even after a restart. The finished file must
+    match the BLAKE3 id in the group's message; the sharer's own piece list
+    wins over anyone else's, and members who send bad pieces are dropped.
+  - Upload and download limits (Settings), with a lower limit during a
+    call or a stream so voice keeps priority.
 - **Vault:** received files are stored encrypted at rest, named by hash with no
   extension, so they cannot be executed by double-click.
 - **Export (Save as)** is the only way out of the vault:
@@ -294,25 +403,37 @@ on_render(|card| {
 
 ## 14. UI
 
-- A dark **mood board**, laid out like a Pinterest board: black lace behind
-  everything, and the groups, voice, chat and members on rounded "pins" with
-  soft shadows. Paper tape and push pins hold some of them; dialogs are taped
-  on too. Colours: black, ivory, pomegranate red and berry, with gold details.
-- Magazine type: Georgia (italic for headings), a Times masthead for
-  "ZEROCUKRU" with the katakana ゼロシュガー ("zero sugar") under it.
-  Buttons and text boxes are pills; avatars are round, cut out like stickers.
-- With no groups yet, the window is a masonry board: two pins start or join a
-  group, the others are pictures. All artwork is original and drawn in code
-  (a magazine cover with cat-eye glasses and red lips, a pomegranate, a
-  katakana poster, the soda can); no images, characters or brand marks from
-  elsewhere are used. The sign-in screen pins the same pictures around the
-  card when the window is wide enough.
+- A **zero-sugar soda home page from the golden age of the web**, aged: worn
+  black with a faded folk-shawl print (cabbage roses with gold leaves, coin
+  dots, soda fizz, scratches) tiled behind everything. Groups, voice, chat and
+  members sit in square boxes with gold trim and hard shadows. Section titles
+  are crimson-to-plum title strips in gold capitals. Gold coins, corner
+  pieces and shawl fringe decorate cards; the toolbar's red rule has a row
+  of coins. Colours: black, ivory, pomegranate red and berry, with gold.
+- Type: Verdana for text, Times New Roman for headings and the extruded
+  "ZEROCUKRU" masthead (katakana ゼロシュガー, "zero sugar", under it),
+  Georgia italic for asides.
+- The footer has a scrolling ticker (it moves only while the window has
+  focus), a member counter in odometer digits and small two-part badges.
+- With no groups yet, the window is a masonry board: two boxes start or join
+  a group, the others are pictures. All artwork is original and drawn in
+  code (a magazine cover, a pomegranate, a katakana poster, the soda can, the
+  rose print); no images, characters or brand marks from elsewhere are used.
+  The sign-in screen shows the same pictures around the card when the window
+  is wide enough.
+- Files: an attach button by the message box (the Windows "Open" box) and
+  drag-and-drop on the window share files; file messages carry Download,
+  Save to Downloads and Show in folder buttons.
+- Accounts: "Delete account…" removes the account from this PC after the
+  passphrase is entered. With no account on the PC, the sign-in screen looks
+  for account files in Documents, Desktop, Downloads (also under OneDrive)
+  and on USB sticks, and offers the newest one.
 - The icon is a zero-sugar pomegranate soda can, drawn by
   `app/assets/make_icon.py` (plain Python) into the `.ico` for the installer,
   a `.res` linked into the exe and raw pixels for the window icon.
-- Fonts are read from the system at start: Segoe UI and its icon font,
-  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Elsewhere egui's own
-  fonts are used, and icons and katakana are dropped.
+- Fonts are read from Windows at start: Verdana, Segoe UI and its icon font,
+  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Where one is
+  missing, egui's own fonts stand in.
 - Built with `egui` and a custom theme renderer driven by `zc-style`.
 
 ---
@@ -330,8 +451,9 @@ Traits with Windows and Linux backends:
 | File export | MOTW + Defender | no exec bit + ClamAV |
 | Window effects | DWM blur | KWin blur / fallback |
 
-Packaging: MSI / portable exe on Windows; Flatpak and AppImage on Linux.
-CI builds and tests both platforms on every change.
+Packaging: MSI and portable exe on Windows. No Linux packages are made; the
+Linux column above is what someone building it themselves would get.
+CI builds and tests Windows on every change.
 
 ---
 
@@ -377,15 +499,59 @@ extra layer. Who is in voice, who shares a screen, the radio queue and display
 names are signalled inside MLS group messages (`GroupPayload::Signal`).
 
 - **Voice** (`zc-voice`): Opus 1.3 (pure-Rust port, no C toolchain) at
-  24 kbit/s with in-band FEC, DTX and VBR; RNNoise suppression and its voice
-  activity detection gate the mic; jitter buffer with FEC recovery and
-  concealment; full mesh over unreliable QUIC datagrams.
+  32 kbit/s with in-band FEC planned for 20% loss, DTX and VBR: steadiness
+  before richness. RNNoise suppression and its voice activity detection,
+  plus what sound survives suppression, gate the mic, with 100 ms pre-roll
+  and 600 ms hangover; adaptive jitter
+  buffer with FEC recovery and concealment that waits for late packets
+  rather than skipping them and lets quiet frames go to shrink again; sinc
+  resampling; full mesh over unreliable QUIC datagrams.
+  Each listener reports its loss once a second; for a lossy listener the
+  speaker adds copies of the last one or two frames to each packet
+  (redundancy, ~1% loss → 1 copy, ~4% → 2). Tuned with the loss simulator
+  in `zc-voice` (`cargo run --release -p zc-voice --example netsim`), which
+  replays Opus through LAN, Wi-Fi, 4G, relay and bad links: on busy Wi-Fi
+  and 4G it cuts audible breaks by about 2-3× against 0.2.1.
 - **Screen sharing** (`zc-video`): a chosen screen or a single window (its
   own Windows Graphics Capture session, so covering windows stay private;
   other systems poll the window), OpenH264
-  in screen-content mode at 720p30 / 1080p30 / 1080p60. Each frame is one
-  QUIC stream, sent directly to each viewer. A viewer that falls behind skips
-  to the next keyframe; viewers ask for one after a loss.
+  in screen-content mode at 1080p30 (6 Mbit/s). Picture quality comes before
+  delay: each frame is one QUIC stream, sent directly to each viewer, and a
+  viewer may fall up to a second (30 frames) behind before skipping to the
+  next keyframe. Only a backlog over 0.4 s that lasts half a second steps
+  the bitrate down (by 15%, to 15% at worst); it climbs back once every link
+  keeps up for a second. A share is open to the group or private to the
+  call: the streamer refuses viewers outside the call and drops those who
+  leave it.
+  OpenH264 is built with NASM assembly (about 6× faster encoding); window
+  capture waits only for what is left of each frame interval.
+  Sound goes along (Windows 10 2004+ process loopback, Opus music at
+  96 kbit/s as datagrams): a shared window sends only its app's sound, a
+  shared screen everything except ZeroCukru, so viewers never hear the
+  call back. Viewers outside the call get speakers just for the share.
+- **Link quality**: each member in voice shows signal bars; hovering gives
+  the round trip, whether the link is direct or relayed, and how much of
+  their voice is lost.
+- **Finding friends again**: each node listens on the same UDP port every
+  run (kept in the profile as `net.port`), and every message refreshes
+  where its sender was reached from, so members who restart, or whose
+  address changes, still meet without relays or lookups.
+- **Watching**: the player sits under the members list, with mute, volume,
+  Hide, Theater (the column slides out to about 62% of the window),
+  Pop out (an always-on-top picture-in-picture window) and full screen. It
+  shows the frames arriving per second and a meter for the stream's sound. Measured on this PC: a shared window sends
+  every frame its app draws; a 1440p screen at 1080p60 sends every frame
+  capture delivers (capture only delivers when the screen changes).
+- **Video encoding**: the graphics card's H.264 encoder (NVENC, AMF or
+  Quick Sync through Media Foundation, low-delay variable bitrate,
+  Constrained Baseline so every decoder copes), trying each one Windows
+  lists; openh264 on the CPU otherwise, or if the card's encoder fails
+  mid-share. On an RTX 5070 laptop, sharing the 1440p screen at 1080p60
+  takes about 1.1 CPU cores instead of 2.4. The CPU path splits each frame
+  into one slice per thread (openh264 only encodes slices in parallel):
+  15 ms instead of 21 ms for a busy 1080p frame. Both paths scale and
+  convert to YUV in one pass, and send nothing when a redraw is
+  identical to the last picture. `ZC_SOFTWARE_VIDEO=1` forces the CPU.
 - **Radio** (`zc-radio`): the member who adds the first link becomes the DJ,
   fetches it (direct audio links, or anything `yt-dlp` can open if installed),
   decodes it with Symphonia and streams it as 96 kbit/s Opus to everyone in

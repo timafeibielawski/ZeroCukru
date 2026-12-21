@@ -1,21 +1,18 @@
-//! Group decisions by vote (DESIGN §5.4).
+//! Who may change a group (DESIGN §5.4).
 //!
-//! Every proposal and vote is signed, and every peer tallies on its own, so
-//! no single member can decide for the group.
+//! Every change is a signed proposal. Each peer checks it on its own: an
+//! admin's proposal takes effect at once, anyone else's is refused. Only
+//! the group's creator can delete the group, and nobody can remove the
+//! creator or take their admin away.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::signed::Signed;
 use crate::{GroupId, Identity, PeerId, Result};
 
-pub const VOTE_WINDOW_SECS: u64 = 72 * 3600;
-/// Members unseen this long stop counting toward the majority.
-pub const INACTIVE_AFTER_SECS: u64 = 30 * 24 * 3600;
-
 const PROPOSAL_DOMAIN: &str = "zc-proposal-v1";
-const VOTE_DOMAIN: &str = "zc-vote-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
@@ -37,6 +34,17 @@ pub enum Action {
         channel: [u8; 16],
         enabled: bool,
     },
+    RenameChannel {
+        channel: [u8; 16],
+        name: String,
+    },
+    /// Make a member an admin, or take it back.
+    SetAdmin {
+        peer: PeerId,
+        admin: bool,
+    },
+    /// Remove the group from every member's PC.
+    DeleteGroup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +57,8 @@ pub struct ProposalBody {
 
 pub type Proposal = Signed<ProposalBody>;
 
+/// A ballot from the vote system before 1.1. Old profiles and old "group
+/// gone" notes still carry them; they no longer count for anything.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoteBody {
     pub proposal: [u8; 16],
@@ -67,77 +77,39 @@ pub fn propose(identity: &Identity, group: GroupId, action: Action, now: u64) ->
     Signed::sign(identity, PROPOSAL_DOMAIN, body)
 }
 
-pub fn vote(identity: &Identity, proposal: &Proposal, approve: bool) -> Result<Vote> {
-    Signed::sign(
-        identity,
-        VOTE_DOMAIN,
-        VoteBody {
-            proposal: proposal.body.id,
-            approve,
-        },
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    Pending {
-        yes: usize,
-        no: usize,
-        needed: usize,
-    },
     Passed,
     Rejected,
-    Expired,
 }
 
-/// Members who count toward the majority: everyone seen within
-/// [`INACTIVE_AFTER_SECS`]. The proposer always counts.
-pub fn active_members(last_seen: &BTreeMap<PeerId, u64>, now: u64) -> BTreeSet<PeerId> {
-    last_seen
-        .iter()
-        .filter(|(_, seen)| now.saturating_sub(**seen) < INACTIVE_AFTER_SECS)
-        .map(|(p, _)| *p)
-        .collect()
-}
-
-/// Counts valid votes from active members. The proposer's proposal counts as
-/// their yes vote. A strict majority of active members passes or rejects.
-pub fn tally(proposal: &Proposal, votes: &[Vote], active: &BTreeSet<PeerId>, now: u64) -> Outcome {
+/// Whether `proposal` may take effect, given the group's admins and its
+/// creator (`None` when unknown: then any admin may delete the group).
+pub fn decide(
+    proposal: &Proposal,
+    admins: &BTreeSet<PeerId>,
+    creator: Option<PeerId>,
+) -> Outcome {
     if proposal.verify(PROPOSAL_DOMAIN).is_err() {
         return Outcome::Rejected;
     }
-    // A member who signed both yes and no has their ballot voided, so peers
-    // that received the votes in different orders still reach the same tally.
-    let mut seen: BTreeMap<PeerId, Option<bool>> = BTreeMap::new();
-    for v in votes {
-        if v.body.proposal == proposal.body.id
-            && active.contains(&v.author)
-            && v.verify(VOTE_DOMAIN).is_ok()
+    let author = proposal.author;
+    let allowed = match &proposal.body.action {
+        Action::DeleteGroup => match creator {
+            Some(c) => author == c,
+            None => admins.contains(&author),
+        },
+        Action::Kick { peer } | Action::SetAdmin { peer, admin: false }
+            if Some(*peer) == creator =>
         {
-            let entry = seen.entry(v.author).or_insert(Some(v.body.approve));
-            if *entry != Some(v.body.approve) {
-                *entry = None;
-            }
+            false
         }
-    }
-    let mut ballots: BTreeMap<PeerId, bool> = seen
-        .into_iter()
-        .filter_map(|(p, b)| b.map(|b| (p, b)))
-        .collect();
-    if active.contains(&proposal.author) {
-        ballots.insert(proposal.author, true);
-    }
-    let needed = active.len() / 2 + 1;
-    let yes = ballots.values().filter(|a| **a).count();
-    let no = ballots.len() - yes;
-    if yes >= needed {
+        _ => admins.contains(&author),
+    };
+    if allowed {
         Outcome::Passed
-    } else if no >= needed || active.len() - no < needed {
-        Outcome::Rejected
-    } else if now.saturating_sub(proposal.body.created_unix) > VOTE_WINDOW_SECS {
-        Outcome::Expired
     } else {
-        Outcome::Pending { yes, no, needed }
+        Outcome::Rejected
     }
 }
 
@@ -167,119 +139,78 @@ mod tests {
         (0..n).map(|_| Identity::generate().unwrap()).collect()
     }
 
-    fn active(ids: &[Identity]) -> BTreeSet<PeerId> {
-        ids.iter().map(|i| i.peer_id()).collect()
+    fn act(by: &Identity, action: Action) -> Proposal {
+        propose(by, GroupId([0; 16]), action, NOW).unwrap()
+    }
+
+    fn channel(by: &Identity) -> Proposal {
+        act(by, Action::CreateChannel { name: "x".into() })
     }
 
     #[test]
-    fn majority_passes() {
-        let m = ids(5);
-        let p = propose(
-            &m[0],
-            GroupId([0; 16]),
-            Action::CreateChannel {
-                name: "games".into(),
-            },
-            NOW,
-        )
-        .unwrap();
-        let mut votes = vec![vote(&m[1], &p, true).unwrap()];
-        assert!(matches!(
-            tally(&p, &votes, &active(&m), NOW),
-            Outcome::Pending {
-                yes: 2,
-                needed: 3,
-                ..
-            }
-        ));
-        votes.push(vote(&m[2], &p, true).unwrap());
-        assert_eq!(tally(&p, &votes, &active(&m), NOW), Outcome::Passed);
+    fn admins_act_alone_and_others_are_refused() {
+        let m = ids(3);
+        let admins = BTreeSet::from([m[0].peer_id()]);
+        let creator = Some(m[0].peer_id());
+        assert_eq!(decide(&channel(&m[0]), &admins, creator), Outcome::Passed);
+        assert_eq!(decide(&channel(&m[1]), &admins, creator), Outcome::Rejected);
+        let invite = act(&m[1], Action::Invite { token: [1; 16] });
+        assert_eq!(decide(&invite, &admins, creator), Outcome::Rejected);
     }
 
     #[test]
-    fn rejected_when_majority_impossible() {
-        let m = ids(4);
-        let p = propose(
-            &m[0],
-            GroupId([0; 16]),
-            Action::Kick {
-                peer: m[3].peer_id(),
-            },
-            NOW,
-        )
-        .unwrap();
-        let votes: Vec<_> = m[1..].iter().map(|i| vote(i, &p, false).unwrap()).collect();
-        assert_eq!(tally(&p, &votes, &active(&m), NOW), Outcome::Rejected);
-    }
-
-    #[test]
-    fn solo_creator_passes_alone() {
-        let m = ids(1);
-        let p = propose(
-            &m[0],
-            GroupId([0; 16]),
-            Action::Invite { token: [1; 16] },
-            NOW,
-        )
-        .unwrap();
-        assert_eq!(tally(&p, &[], &active(&m), NOW), Outcome::Passed);
-    }
-
-    #[test]
-    fn ignores_outsiders_duplicates_and_forgeries() {
-        let m = ids(5);
-        let outsider = Identity::generate().unwrap();
-        let p = propose(
-            &m[0],
-            GroupId([0; 16]),
-            Action::CreateChannel { name: "x".into() },
-            NOW,
-        )
-        .unwrap();
-        let mut forged = vote(&m[2], &p, false).unwrap();
-        forged.body.approve = true;
-        let votes = vec![
-            vote(&outsider, &p, true).unwrap(),
-            vote(&m[1], &p, true).unwrap(),
-            vote(&m[1], &p, true).unwrap(),
-            forged,
-            vote(&m[3], &p, true).unwrap(),
-            vote(&m[3], &p, false).unwrap(),
-        ];
-        assert!(matches!(
-            tally(&p, &votes, &active(&m), NOW),
-            Outcome::Pending { yes: 2, .. }
-        ));
-    }
-
-    #[test]
-    fn expires_and_inactive_members_dont_block() {
-        let m = ids(4);
-        let p = propose(
-            &m[0],
-            GroupId([0; 16]),
-            Action::CreateChannel { name: "x".into() },
-            NOW,
-        )
-        .unwrap();
+    fn only_the_creator_deletes_the_group() {
+        let m = ids(2);
+        let admins = BTreeSet::from([m[0].peer_id(), m[1].peer_id()]);
+        let creator = Some(m[0].peer_id());
         assert_eq!(
-            tally(&p, &[], &active(&m), NOW + VOTE_WINDOW_SECS + 1),
-            Outcome::Expired
+            decide(&act(&m[1], Action::DeleteGroup), &admins, creator),
+            Outcome::Rejected
         );
-
-        let mut seen: BTreeMap<_, _> = m.iter().map(|i| (i.peer_id(), NOW)).collect();
-        seen.insert(m[2].peer_id(), NOW - INACTIVE_AFTER_SECS);
-        seen.insert(m[3].peer_id(), NOW - INACTIVE_AFTER_SECS);
-        let votes = vec![vote(&m[1], &p, true).unwrap()];
         assert_eq!(
-            tally(&p, &votes, &active_members(&seen, NOW), NOW),
+            decide(&act(&m[0], Action::DeleteGroup), &admins, creator),
             Outcome::Passed
         );
     }
 
     #[test]
+    fn nobody_removes_the_creator() {
+        let m = ids(2);
+        let admins = BTreeSet::from([m[0].peer_id(), m[1].peer_id()]);
+        let creator = Some(m[0].peer_id());
+        for action in [
+            Action::Kick {
+                peer: m[0].peer_id(),
+            },
+            Action::SetAdmin {
+                peer: m[0].peer_id(),
+                admin: false,
+            },
+        ] {
+            assert_eq!(decide(&act(&m[1], action), &admins, creator), Outcome::Rejected);
+        }
+        let demote = act(
+            &m[0],
+            Action::SetAdmin {
+                peer: m[1].peer_id(),
+                admin: false,
+            },
+        );
+        assert_eq!(decide(&demote, &admins, creator), Outcome::Passed);
+    }
+
+    #[test]
+    fn forgeries_are_refused() {
+        let m = ids(1);
+        let admins = BTreeSet::from([m[0].peer_id()]);
+        let mut p = channel(&m[0]);
+        p.body.action = Action::DeleteGroup;
+        assert_eq!(decide(&p, &admins, None), Outcome::Rejected);
+    }
+
+    #[test]
     fn committer_and_commit_choice_are_deterministic() {
-        let online = active(&ids(3));
+        let online: BTreeSet<PeerId> = ids(3).iter().map(|i| i.peer_id()).collect();
         assert_eq!(committer(&online), online.iter().min().copied());
         assert_eq!(winning_commit(b"a", b"b"), winning_commit(b"b", b"a"));
     }

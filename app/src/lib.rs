@@ -2,10 +2,16 @@
 //! and the terminal client (`zerocukru-cli`).
 
 pub mod app;
+pub mod archive;
+mod flight;
 pub mod media;
 pub mod store;
 #[cfg(test)]
+mod netem;
+#[cfg(test)]
 mod tests;
+pub mod transfer;
+pub mod update;
 
 use std::path::PathBuf;
 
@@ -27,6 +33,8 @@ pub struct Args {
     pub data: PathBuf,
     pub local: bool,
     pub restore: Option<PathBuf>,
+    /// The portable exe this one updated from, to delete once it has quit.
+    pub replace: Option<PathBuf>,
 }
 
 pub fn parse_args(usage: &str) -> AppResult<Args> {
@@ -34,12 +42,14 @@ pub fn parse_args(usage: &str) -> AppResult<Args> {
         data: default_data_dir(),
         local: false,
         restore: None,
+        replace: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--data" => args.data = it.next().ok_or("--data needs a folder")?.into(),
             "--local" => args.local = true,
+            "--replace" => args.replace = Some(it.next().ok_or("--replace needs an exe")?.into()),
             "--restore" => {
                 args.restore = Some(it.next().ok_or("--restore needs an account file")?.into())
             }

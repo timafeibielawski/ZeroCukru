@@ -1,0 +1,373 @@
+//! A notification-area (tray) icon, so closing the window can keep the app
+//! running: calls, downloads and messages carry on, and a click on the icon
+//! brings the window back. Windows only; elsewhere [`Tray::new`] fails and
+//! closing quits as before.
+//!
+//! The icon lives on its own thread with a hidden window that receives its
+//! clicks. Showing and hiding the app's window go straight through Win32,
+//! because a hidden window gets no frames to act on messages itself.
+
+/// The app's main window, as a plain number so it can cross threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowId(pub isize);
+
+#[cfg(windows)]
+mod imp {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use super::WindowId;
+
+    const CALLBACK: u32 = WM_APP + 1;
+    /// From our own `Drop`: remove the icon and stop. A plain WM_CLOSE comes
+    /// from outside (an installer closing running copies) and means quit.
+    const STOP: u32 = WM_APP + 2;
+    const MENU_OPEN: usize = 1;
+    const MENU_QUIT: usize = 2;
+    const CLASS: &str = "ZeroCukruTray";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn copy_into(dst: &mut [u16], s: &str) {
+        let room = dst.len() - 1;
+        for (d, c) in dst
+            .iter_mut()
+            .zip(s.encode_utf16().take(room).chain(Some(0)))
+        {
+            *d = c;
+        }
+    }
+
+    /// Everything the hidden window's procedure needs, per tray thread.
+    struct State {
+        app: HWND,
+        tip: String,
+        quitting: Arc<AtomicBool>,
+        taskbar_created: u32,
+    }
+
+    thread_local! {
+        static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    }
+
+    fn icon_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
+        let mut d = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: CALLBACK,
+            ..Default::default()
+        };
+        // SAFETY: plain Win32 lookups; resource 1 is the app's own icon
+        // (app/build.rs links it), with the stock icon as a fallback.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let cx = GetSystemMetrics(SM_CXSMICON);
+            let icon = LoadImageW(module, 1 as _, IMAGE_ICON, cx, cx, LR_DEFAULTCOLOR);
+            d.hIcon = if icon.is_null() {
+                LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+            } else {
+                icon as HICON
+            };
+        }
+        copy_into(&mut d.szTip, tip);
+        d
+    }
+
+    /// Brings the app's window back and to the front.
+    pub fn show(app: WindowId) {
+        let hwnd = app.0 as HWND;
+        // SAFETY: Win32 calls on a window handle; harmless if it is gone.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Takes the app's window off the screen and the taskbar.
+    pub fn hide(app: WindowId) {
+        // SAFETY: as above.
+        unsafe {
+            ShowWindow(app.0 as HWND, SW_HIDE);
+        }
+    }
+
+    /// The visible top-level window titled `title` that this thread made:
+    /// the app's own, even with several copies running.
+    pub fn own_window(title: &str) -> Option<WindowId> {
+        struct Search {
+            title: Vec<u16>,
+            found: HWND,
+        }
+        unsafe extern "system" fn each(hwnd: HWND, l: LPARAM) -> windows_sys::core::BOOL {
+            // SAFETY: `l` is the Search below, alive for the whole call.
+            let s = unsafe { &mut *(l as *mut Search) };
+            let mut buf = [0u16; 128];
+            // SAFETY: the buffer is as long as we say.
+            let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+            if n > 0 && buf[..n as usize] == s.title[..] {
+                s.found = hwnd;
+                return 0;
+            }
+            1
+        }
+        let mut s = Search {
+            title: title.encode_utf16().collect(),
+            found: std::ptr::null_mut(),
+        };
+        // SAFETY: the callback only reads window titles into `s`.
+        unsafe {
+            EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(each),
+                &mut s as *mut Search as LPARAM,
+            );
+        }
+        (!s.found.is_null()).then_some(WindowId(s.found as isize))
+    }
+
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        let mut handled = None;
+        STATE.with(|st| {
+            let st = st.borrow();
+            let Some(st) = st.as_ref() else { return };
+            let quit = || {
+                st.quitting.store(true, Ordering::SeqCst);
+                // Shown first so the app surely handles the close.
+                show(WindowId(st.app as isize));
+                // SAFETY: posting to a window handle is harmless.
+                unsafe { PostMessageW(st.app, WM_CLOSE, 0, 0) };
+            };
+            if msg == st.taskbar_created {
+                // Explorer restarted: put the icon back.
+                let d = icon_data(hwnd, &st.tip);
+                // SAFETY: `d` is a valid, fully initialised structure.
+                unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
+                handled = Some(0);
+            } else if msg == CALLBACK {
+                let app = WindowId(st.app as isize);
+                match l as u32 & 0xffff {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => show(app),
+                    // "Open" is handled inside the menu; Quit is ours.
+                    WM_RBUTTONUP | WM_CONTEXTMENU if menu(hwnd) == MENU_QUIT => quit(),
+                    _ => {}
+                }
+                handled = Some(0);
+            } else if msg == WM_CLOSE {
+                // The app's Drop then sends STOP, which removes the icon.
+                quit();
+                handled = Some(0);
+            } else if msg == STOP {
+                let d = icon_data(hwnd, "");
+                // SAFETY: removes our own icon, then ends this thread's loop.
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &d);
+                    DestroyWindow(hwnd);
+                    PostQuitMessage(0);
+                }
+                handled = Some(0);
+            }
+        });
+        // SAFETY: default handling for everything else.
+        handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, w, l) })
+    }
+
+    /// The right-click menu; returns the picked item (0: none).
+    fn menu(hwnd: HWND) -> usize {
+        let open = wide("Open ZeroCukru");
+        let quit = wide("Quit");
+        // SAFETY: a short-lived popup menu owned by this thread.
+        unsafe {
+            let m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, MENU_OPEN, open.as_ptr());
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(m, MF_STRING, MENU_QUIT, quit.as_ptr());
+            SetMenuDefaultItem(m, MENU_OPEN as u32, 0);
+            let mut p = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut p);
+            // Without this the menu would not close when clicking elsewhere.
+            SetForegroundWindow(hwnd);
+            let picked = TrackPopupMenu(
+                m,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                p.x,
+                p.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            );
+            DestroyMenu(m);
+            if picked as usize == MENU_OPEN {
+                STATE.with(|st| {
+                    if let Some(st) = st.borrow().as_ref() {
+                        show(WindowId(st.app as isize));
+                    }
+                });
+            }
+            picked as usize
+        }
+    }
+
+    pub struct Tray {
+        hwnd: Arc<std::sync::Mutex<isize>>,
+        thread: Option<JoinHandle<()>>,
+        quitting: Arc<AtomicBool>,
+    }
+
+    impl Tray {
+        pub fn new(app: WindowId, tip: &str) -> Result<Tray, String> {
+            let quitting = Arc::new(AtomicBool::new(false));
+            let hwnd = Arc::new(std::sync::Mutex::new(0isize));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let thread = {
+                let quitting = quitting.clone();
+                let hwnd = hwnd.clone();
+                let tip = tip.to_string();
+                std::thread::Builder::new()
+                    .name("zc-tray".into())
+                    .spawn(move || {
+                        let class = wide(CLASS);
+                        let created = wide("TaskbarCreated");
+                        // SAFETY: registers a window class and makes a
+                        // hidden window owned by this thread, then pumps
+                        // its messages until WM_CLOSE.
+                        unsafe {
+                            let module = GetModuleHandleW(std::ptr::null());
+                            let wc = WNDCLASSW {
+                                lpfnWndProc: Some(proc),
+                                hInstance: module,
+                                lpszClassName: class.as_ptr(),
+                                ..std::mem::zeroed()
+                            };
+                            RegisterClassW(&wc);
+                            let w = CreateWindowExW(
+                                0,
+                                class.as_ptr(),
+                                class.as_ptr(),
+                                WS_OVERLAPPED,
+                                0,
+                                0,
+                                0,
+                                0,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                module,
+                                std::ptr::null(),
+                            );
+                            if w.is_null() {
+                                let _ = ready_tx
+                                    .send(Err("could not make the tray window".to_string()));
+                                return;
+                            }
+                            STATE.with(|st| {
+                                *st.borrow_mut() = Some(State {
+                                    app: app.0 as HWND,
+                                    tip: tip.clone(),
+                                    quitting,
+                                    taskbar_created: RegisterWindowMessageW(created.as_ptr()),
+                                })
+                            });
+                            let d = icon_data(w, &tip);
+                            if Shell_NotifyIconW(NIM_ADD, &d) == 0 {
+                                DestroyWindow(w);
+                                let _ =
+                                    ready_tx.send(Err("Windows refused the tray icon".to_string()));
+                                return;
+                            }
+                            *hwnd.lock().unwrap() = w as isize;
+                            let _ = ready_tx.send(Ok(()));
+                            let mut msg = std::mem::zeroed::<MSG>();
+                            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    })
+                    .map_err(|e| e.to_string())?
+            };
+            ready_rx
+                .recv()
+                .map_err(|_| "tray thread died".to_string())??;
+            Ok(Tray {
+                hwnd,
+                thread: Some(thread),
+                quitting,
+            })
+        }
+
+        /// Whether Quit was picked from the icon's menu.
+        pub fn quitting(&self) -> bool {
+            self.quitting.load(Ordering::SeqCst)
+        }
+
+        /// A one-line note by the icon, such as "still running here".
+        pub fn notify(&self, title: &str, text: &str) {
+            let w = *self.hwnd.lock().unwrap() as HWND;
+            let mut d = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: w,
+                uID: 1,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_USER,
+                ..Default::default()
+            };
+            copy_into(&mut d.szInfoTitle, title);
+            copy_into(&mut d.szInfo, text);
+            // SAFETY: modifies our own icon with a valid structure.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            let w = *self.hwnd.lock().unwrap() as HWND;
+            // SAFETY: asks the tray thread to remove the icon and stop.
+            unsafe { PostMessageW(w, STOP, 0, 0) };
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    use super::WindowId;
+
+    pub fn show(_: WindowId) {}
+    pub fn hide(_: WindowId) {}
+    pub fn own_window(_: &str) -> Option<WindowId> {
+        None
+    }
+
+    pub struct Tray;
+
+    impl Tray {
+        pub fn new(_: WindowId, _: &str) -> Result<Tray, String> {
+            Err("the tray is only built for Windows".into())
+        }
+        pub fn quitting(&self) -> bool {
+            false
+        }
+        pub fn notify(&self, _: &str, _: &str) {}
+    }
+}
+
+pub use imp::{Tray, hide, own_window, show};
