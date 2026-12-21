@@ -52,6 +52,12 @@
 
     <Property Id="ARPCOMMENTS" Value="Peer-to-peer encrypted chat for friends." />
 
+    <!-- Skip the System Restore point Windows makes before an install: on
+         some PCs it holds the setup at "Installing" with an empty bar for
+         many minutes, and Cancel can't stop it. A per-user app in its own
+         folder has nothing a restore point would bring back. -->
+    <Property Id="MSIFASTINSTALL" Value="1" />
+
     <!-- Setup screens: the stock dialogs, minus the licence page (the licence
          needs no click-through; LICENSE.txt is installed alongside). -->
     <UI Id="ZcSetupUI">
