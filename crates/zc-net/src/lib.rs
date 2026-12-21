@@ -178,6 +178,19 @@ fn peer_of(key: PublicKey) -> PeerId {
     PeerId(*key.as_bytes())
 }
 
+/// QUIC settings: iroh's own, with BBR in place of Cubic. Cubic reads every
+/// lost packet as a full link, so the random loss of Wi-Fi keeps it at a
+/// fraction of what the link carries; BBR goes by measured delivery rate
+/// and round trip instead. `ZC_CUBIC=1` keeps Cubic, for comparison.
+fn transport() -> iroh::endpoint::QuicTransportConfig {
+    let b = iroh::endpoint::QuicTransportConfig::builder();
+    if std::env::var("ZC_CUBIC").as_deref() == Ok("1") {
+        return b.build();
+    }
+    b.congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
+        .build()
+}
+
 fn key_of(peer: PeerId) -> Result<PublicKey> {
     PublicKey::from_bytes(&peer.0).map_err(|_| Error::BadAddress)
 }
@@ -187,12 +200,23 @@ impl Node {
     /// id equals our [`PeerId`].
     pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
         let builder = |port: Option<u16>| -> Result<_> {
-            let b = if config.use_relays {
+            let b = if config.use_relays && std::env::var("ZC_N0_LOOKUP").as_deref() == Ok("1") {
+                // n0's DNS lookup, for comparison.
                 Endpoint::builder(presets::N0)
+            } else if config.use_relays {
+                // Peers are found through the BitTorrent DHT, run by nobody
+                // in particular. Only our home relay's address is published
+                // there, never our IP; the relay then sets up the direct
+                // link and carries traffic only when one can't be made.
+                Endpoint::builder(presets::Minimal)
+                    .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
+                    .relay_mode(RelayMode::Default)
             } else {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             };
-            let b = b.secret_key(SecretKey::from_bytes(secret));
+            let b = b
+                .secret_key(SecretKey::from_bytes(secret))
+                .transport_config(transport());
             if let Some(only) = config.bind_only {
                 return Ok(b
                     .clear_ip_transports()
@@ -745,6 +769,48 @@ mod tests {
             .accept(b"zerocukru/main/1.0.2", Old(reached.clone()))
             .spawn();
         (router, reached)
+    }
+
+    /// Two nodes on the real internet find each other by peer id alone,
+    /// through the DHT. `ZC_N0_LOOKUP=1` runs the same through n0's DNS.
+    /// `cargo test --release -p zc-net found_through_lookup -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn found_through_lookup() {
+        let spawn = || async {
+            let id = Identity::generate().unwrap();
+            let s = Node::spawn(&id.secret(), Config::default()).await.unwrap();
+            (s.node, s.events)
+        };
+        let (a, _arx) = spawn().await;
+        let (b, mut brx) = spawn().await;
+        a.allow(b.peer_id());
+        b.allow(a.peer_id());
+        a.online().await;
+        b.online().await;
+        // Give B's record time to reach the DHT.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let t = std::time::Instant::now();
+        let mut sent = false;
+        for _ in 0..12 {
+            match tokio::time::timeout(Duration::from_secs(10), a.send(b.peer_id(), b"hi")).await {
+                Ok(Ok(())) => {
+                    sent = true;
+                    break;
+                }
+                Ok(Err(e)) => println!("not yet: {e}"),
+                Err(_) => println!("not yet: timed out"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        assert!(sent, "never found B");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), brx.recv()).await,
+            Ok(Some(Event::Message { .. }))
+        ));
+        println!("found and reached in {:.1}s", t.elapsed().as_secs_f64());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        println!("link: {:?}", a.link(&b.peer_id()));
     }
 
     #[tokio::test]

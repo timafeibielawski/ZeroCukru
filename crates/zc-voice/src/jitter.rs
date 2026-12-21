@@ -371,7 +371,9 @@ mod tests {
         // A new talk spurt far ahead restarts playback.
         jb.push(20, p[20].clone());
         assert!(jb.pull().is_none(), "one packet is not enough to start");
-        jb.push(21, p[21].clone());
+        for seq in 21..20 + MIN_TARGET as u32 {
+            jb.push(seq, p[seq as usize].clone());
+        }
         assert!(jb.pull().is_some());
     }
 

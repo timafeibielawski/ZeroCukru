@@ -612,21 +612,10 @@ impl Gui {
             71,
             RED_PEN,
         );
-        let mut auto = self.auto_update;
-        if tick(
-            ui,
-            &mut auto,
-            "Look for a new version when ZeroCukru starts",
-            72,
-        )
-        .clicked()
-        {
-            self.set_auto_update(auto);
-        }
         note(
             ui,
-            "asks GitHub, where the releases live. only the same version talks to each other, \
-             so stay current",
+            "new versions come from GitHub and go in by themselves (after a call or stream). \
+             only the same version talks to each other",
         );
         let status = match &self.update {
             super::Update::Idle => format!("you have {}", zerocukru::update::VERSION),
@@ -634,9 +623,8 @@ impl Gui {
             super::Update::UpToDate => {
                 format!("{} is the newest. nice", zerocukru::update::VERSION)
             }
-            super::Update::Found(r) => format!("{} is out! (button up top)", r.version),
+            super::Update::Found(r) => format!("{} goes in after this call or stream", r.version),
             super::Update::Applying(r, _) => format!("getting {}...", r.version),
-            super::Update::InstallerOpened => "the installer is open".into(),
             super::Update::Failed(e) => format!("couldn't check: {e}"),
         };
         ui.horizontal(|ui| {

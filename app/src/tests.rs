@@ -219,31 +219,37 @@ async fn channels_admins_and_deleting_a_group() {
         })
         .await;
 
-    // A plain member's rename needs a vote; the admin's yes carries it.
-    let out = bob.cmd("/channel rename arcade").await;
-    assert!(out[0].contains("needs the group's vote"), "{out:?}");
-    alice.expect("proposes to rename").await;
-    alice.cmd("/vote 1 yes").await;
+    // A plain member can't change channels; the admin can.
+    let err = bob.cmd_err("/channel rename arcade").await;
+    assert!(err.contains("Only admins"), "{err}");
+    alice.cmd("/channel rename arcade").await;
     bob.expect("#board-games is now #arcade").await;
 
     // Channels and admins survive a restart.
     alice.app.lock().await.shutdown().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let mut alice = reopen(alice).await;
+    let alice = reopen(alice).await;
     alice
         .until("channels kept", |s| {
             names(s) == ["general", "arcade"] && s.admin
         })
         .await;
 
-    // Alice makes Bob an admin; now he can delete the group alone.
+    // Alice makes Bob an admin. He still can't delete the group or take
+    // her admin away: she created it.
     let bob_id = bob.app.lock().await.peer_id().short();
+    let alice_id = alice.app.lock().await.peer_id().short();
     alice.cmd(&format!("/admin {bob_id} on")).await;
     bob.expect("is now an admin").await;
-    let out = bob.cmd("/deletegroup").await;
-    assert!(out.iter().any(|l| l.contains("deleted by vote")), "{out:?}");
-    alice.expect("deleted by vote").await;
-    alice.until("group gone", |s| s.groups.is_empty()).await;
+    let err = bob.cmd_err("/deletegroup").await;
+    assert!(err.contains("created the group"), "{err}");
+    let err = bob.cmd_err(&format!("/admin {alice_id} off")).await;
+    assert!(err.contains("creator"), "{err}");
+    bob.until("bob is admin", |s| s.admin && !s.creator).await;
+    let out = alice.cmd("/deletegroup").await;
+    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    bob.expect("deleted by its creator").await;
+    bob.until("group gone", |s| s.groups.is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -278,7 +284,7 @@ async fn leaving_a_group_takes_only_you_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invite_vote_chat_and_catch_up() {
+async fn invite_chat_and_catch_up() {
     let mut alice = peer().await;
     let mut bob = peer().await;
     let carol = peer().await;
@@ -302,18 +308,10 @@ async fn invite_vote_chat_and_catch_up() {
             .contains("already used")
     );
 
-    // With two members, a plain member's invite needs the other's vote
-    // (Alice made the group, so she is its admin).
-    let out = bob.cmd("/invite").await;
-    assert!(out[0].contains("needs a majority vote"), "{out:?}");
-    alice.expect("proposes to invite").await;
-    alice.cmd("/vote 1 yes").await;
-    let approved = bob.expect("Invite approved").await;
-    let t2 = approved
-        .lines()
-        .find(|l| l.starts_with("zc1"))
-        .unwrap()
-        .to_string();
+    // Only admins make invites (Alice made the group, so she is one).
+    let err = bob.cmd_err("/invite").await;
+    assert!(err.contains("Only admins"), "{err}");
+    let t2 = ticket(&alice.cmd("/invite").await);
 
     assert!(carol.cmd(&format!("/join {t2}")).await[0].contains("with 3 members"));
     bob.expect("joined \"friends\"").await;
@@ -453,7 +451,7 @@ async fn frames_skip_the_event_loop() {
 }
 
 /// Three members; Carol is away while the group is deleted. When she comes
-/// back she hears it is gone, with the vote, even though the deleter has
+/// back she hears it is gone, with the signed deletion, even though the deleter has
 /// restarted since.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_group_goes_for_members_who_were_away() {
@@ -473,14 +471,14 @@ async fn a_deleted_group_goes_for_members_who_were_away() {
 
     carol.app.lock().await.shutdown().await;
     let out = alice.cmd("/deletegroup").await;
-    assert!(out.iter().any(|l| l.contains("deleted by vote")), "{out:?}");
-    bob.expect("deleted by vote").await;
+    assert!(out.iter().any(|l| l.contains("deleted by its creator")), "{out:?}");
+    bob.expect("deleted by its creator").await;
 
     alice.app.lock().await.shutdown().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _alice = reopen(alice).await;
     let mut carol = reopen(carol).await;
-    carol.expect("deleted by vote").await;
+    carol.expect("deleted by its creator").await;
     carol
         .until("carol's group gone", |s| s.groups.is_empty())
         .await;

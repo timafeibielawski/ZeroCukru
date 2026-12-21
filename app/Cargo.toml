@@ -26,5 +26,10 @@ zeroize = "1.9.2"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "tiff"] }
 tempfile = "3.27.0"
 
+[target.'cfg(windows)'.dev-dependencies]
+# Only so the design screenshot test can open a window off the main thread;
+# the same winit eframe uses.
+winit = "0.30.13"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }

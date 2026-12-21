@@ -49,7 +49,7 @@
 
     <Property Id="ARPCOMMENTS" Value="Peer-to-peer encrypted chat for friends." />
 
-    <!-- Setup screens: the stock dialogs, minus the licence page (the AGPL
+    <!-- Setup screens: the stock dialogs, minus the licence page (the licence
          needs no click-through; LICENSE.txt is installed alongside). -->
     <UI Id="ZcSetupUI">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />

@@ -149,10 +149,10 @@ mod tests {
         // up with itself within the ramp.
         assert!(after[start].abs() < 0.01, "{}", after[start]);
         assert!(
-            (after[start + 200] - before[start + 200]).abs() < 1e-3,
+            (after[start + RAMP + 8] - before[start + RAMP + 8]).abs() < 1e-3,
             "{} vs {}",
-            after[start + 200],
-            before[start + 200]
+            after[start + RAMP + 8],
+            before[start + RAMP + 8]
         );
         // And no click is left for the detector to find.
         assert!(crate::sim::clicks(&before[FRAME * 3..], 0.004).len() == 1);

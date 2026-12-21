@@ -22,9 +22,9 @@ use egui::{
 };
 
 /// Behind everything.
-pub const INK: Color32 = Color32::from_rgb(11, 10, 12);
+pub const INK: Color32 = Color32::from_rgb(8, 7, 8);
 /// A pin on the board: cards, panels' contents.
-pub const PIN: Color32 = Color32::from_rgb(23, 21, 25);
+pub const PIN: Color32 = Color32::from_rgb(16, 14, 16);
 pub const RAISED: Color32 = Color32::from_rgb(38, 34, 40);
 pub const DIALOG: Color32 = Color32::from_rgb(25, 22, 27);
 pub const LINE: Color32 = Color32::from_rgb(54, 48, 56);
@@ -33,30 +33,32 @@ pub const HEADING: Color32 = Color32::from_rgb(251, 247, 241);
 pub const MUTED: Color32 = Color32::from_rgb(158, 148, 154);
 /// Ivory paper.
 pub const PAPER: Color32 = Color32::from_rgb(243, 237, 228);
-/// Pomegranate red.
-pub const ACCENT: Color32 = Color32::from_rgb(208, 22, 60);
-pub const ACCENT_HOT: Color32 = Color32::from_rgb(232, 46, 82);
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(160, 14, 44);
+/// Neon magenta.
+pub const ACCENT: Color32 = Color32::from_rgb(150, 18, 138);
+pub const ACCENT_HOT: Color32 = Color32::from_rgb(207, 55, 182);
+pub const ACCENT_DEEP: Color32 = Color32::from_rgb(110, 20, 98);
 pub const ON_ACCENT: Color32 = Color32::WHITE;
-/// Red that reads as text on black: links, small accents.
-pub const ROSE: Color32 = Color32::from_rgb(255, 118, 146);
+/// Magenta that reads as text on black: links, small accents.
+pub const ROSE: Color32 = Color32::from_rgb(226, 120, 214);
 pub const PLUM: Color32 = Color32::from_rgb(48, 16, 38);
 pub const GOLD: Color32 = Color32::from_rgb(210, 172, 96);
 /// Selected rows and selected text: dark enough for white text.
-pub const SELECTED: Color32 = Color32::from_rgb(112, 18, 44);
+pub const SELECTED: Color32 = Color32::from_rgb(96, 20, 86);
 pub const ERROR: Color32 = Color32::from_rgb(255, 110, 124);
-pub const DANGER: Color32 = Color32::from_rgb(150, 16, 42);
+pub const DANGER: Color32 = Color32::from_rgb(150, 16, 70);
 pub const TALKING: Color32 = Color32::from_rgb(98, 214, 140);
 pub const QUIET: Color32 = Color32::from_rgb(72, 64, 72);
-pub const MINE_FILL: Color32 = Color32::from_rgb(76, 18, 40);
+pub const MINE_FILL: Color32 = Color32::from_rgb(57, 18, 39);
 
 /// Corner radius of pins.
 /// Boxes are nearly square, as web pages were.
 pub const PIN_RADIUS: u8 = 3;
 /// Buttons and text boxes.
 pub const PILL: u8 = 3;
-/// Gold trim on boxes and buttons.
-pub const TRIM: Color32 = Color32::from_rgb(122, 98, 56);
+/// The thin light line around boxes and buttons.
+pub const TRIM: Color32 = Color32::from_rgb(120, 100, 114);
+/// The neon line around the stream player and along the bars.
+pub const NEON: Color32 = Color32::from_rgb(200, 104, 198);
 
 /// Jewel tones for people; bright enough for a name on black and dark enough
 /// for a white initial.
@@ -88,7 +90,6 @@ pub mod icon {
     pub const SCREEN: char = '\u{E7F4}';
     pub const STOP: char = '\u{E71A}';
     pub const COPY: char = '\u{E8C8}';
-    pub const CHECK: char = '\u{E73E}';
     pub const CLOSE: char = '\u{E711}';
     pub const LOCK: char = '\u{E72E}';
     pub const FULL_SCREEN: char = '\u{E740}';
@@ -105,6 +106,7 @@ pub mod icon {
     pub const APP: char = '\u{ECAA}';
     pub const ATTACH: char = '\u{E723}';
     pub const DOWNLOAD: char = '\u{E896}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
     pub const SAVE: char = '\u{E74E}';
     pub const FOLDER: char = '\u{E838}';
     pub const DELETE: char = '\u{E74D}';
@@ -364,14 +366,12 @@ pub fn icon_or(icon: char, fallback: &str) -> String {
 
 #[derive(Clone)]
 pub struct Textures {
-    pub shawl: TextureHandle,
     /// The app icon: a zero-sugar soda can.
     pub can: TextureHandle,
+    /// The eye and rose of the art column.
+    pub eye: TextureHandle,
 }
 
-const SHAWL_PX: usize = 320;
-/// How big one tile of the print is on screen, in points.
-const SHAWL_TILE: f32 = 300.0;
 /// Old-web boxes cast a hard shadow, down and to the right.
 pub const HARD_SHADOW: Shadow = Shadow {
     offset: [5, 5],
@@ -386,14 +386,6 @@ pub fn textures(ctx: &egui::Context) -> Textures {
     if let Some(t) = ctx.data(|d| d.get_temp::<Textures>(id)) {
         return t;
     }
-    let shawl = ctx.load_texture(
-        "shawl",
-        shawl_image(),
-        TextureOptions {
-            wrap_mode: egui::TextureWrapMode::Repeat,
-            ..TextureOptions::LINEAR
-        },
-    );
     let can = ctx.load_texture(
         "can",
         ColorImage::from_rgba_unmultiplied(
@@ -402,169 +394,16 @@ pub fn textures(ctx: &egui::Context) -> Textures {
         ),
         TextureOptions::LINEAR,
     );
-    let t = Textures { shawl, can };
+    let eye = image::load_from_memory(include_bytes!("../../assets/eye.png"))
+        .map(|i| {
+            let i = i.to_rgba8();
+            ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i)
+        })
+        .unwrap_or_else(|_| ColorImage::filled([1, 1], PIN));
+    let eye = ctx.load_texture("eye", eye, TextureOptions::LINEAR);
+    let t = Textures { can, eye };
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
-}
-
-fn hash2(x: i32, y: i32, seed: u32) -> f32 {
-    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
-        ^ (y as u32).wrapping_mul(0xd816_3841)
-        ^ seed.wrapping_mul(0xcb1a_b31f);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0x5bd1_e995);
-    h ^= h >> 15;
-    (h & 0xffff) as f32 / 65535.0
-}
-
-/// Smooth noise in [0, 1] that repeats every `period` cells.
-fn tiled_noise(p: Pos2, cell: f32, period: i32, seed: u32) -> f32 {
-    let (x, y) = (p.x / cell, p.y / cell);
-    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
-    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
-    let at = |i: i32, j: i32| hash2(i.rem_euclid(period), j.rem_euclid(period), seed);
-    let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sx;
-    let bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sx;
-    top + (bottom - top) * sy
-}
-
-/// The shortest way from `c` to `p` on a tile that wraps around.
-fn wrapped(p: Pos2, c: Pos2, n: f32) -> Vec2 {
-    let mut d = p - c;
-    d.x -= n * (d.x / n).round();
-    d.y -= n * (d.y / n).round();
-    d
-}
-
-fn over(base: [f32; 4], color: [f32; 3], alpha: f32) -> [f32; 4] {
-    let a = alpha.clamp(0.0, 1.0);
-    [
-        base[0] * (1.0 - a) + color[0] * a,
-        base[1] * (1.0 - a) + color[1] * a,
-        base[2] * (1.0 - a) + color[2] * a,
-        base[3] + (1.0 - base[3]) * a,
-    ]
-}
-
-/// One seamless tile of a worn folk shawl: big cabbage roses with gold
-/// leaves, coin dots and soda fizz, rubbed thin and scratched.
-fn shawl_image() -> ColorImage {
-    use std::f32::consts::TAU;
-    let n = SHAWL_PX as f32;
-    // (center, radius, turn)
-    let roses = [
-        (pos2(n * 0.27, n * 0.3), 46.0, 0.3),
-        (pos2(n * 0.77, n * 0.78), 50.0, 1.7),
-        (pos2(n * 0.8, n * 0.22), 22.0, 0.9),
-        (pos2(n * 0.22, n * 0.8), 20.0, 2.4),
-    ];
-    let red = [168.0, 26.0, 56.0];
-    let deep = [84.0, 8.0, 30.0];
-    let blush = [236.0, 120.0, 142.0];
-    let gold = [176.0, 140.0, 72.0];
-    let gold_dark = [92.0, 70.0, 34.0];
-    let fizz = [236.0, 226.0, 214.0];
-    let mut pixels = Vec::with_capacity(SHAWL_PX * SHAWL_PX);
-    for y in 0..SHAWL_PX {
-        for x in 0..SHAWL_PX {
-            let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
-            // Grime: blotchy dark brown, with a fine grain on top.
-            let blotch = tiled_noise(p, 40.0, 8, 1) * 0.65 + tiled_noise(p, 13.333, 24, 2) * 0.35;
-            let grain = hash2(x as i32, y as i32, 3);
-            let mut c = [
-                42.0,
-                30.0,
-                34.0,
-                (blotch - 0.35).max(0.0) * 0.5 + grain * 0.06,
-            ];
-            // How much of the print is left here.
-            let worn = (tiled_noise(p, 26.667, 12, 4) * 1.4 - 0.15).clamp(0.25, 1.0);
-            for (k, (center, r, turn)) in roses.iter().enumerate() {
-                let d = wrapped(p, *center, n);
-                let dist = d.length();
-                if dist > r * 2.0 {
-                    continue;
-                }
-                let t = d.y.atan2(d.x) + turn;
-                // Three gold leaves round the big roses.
-                if *r > 30.0 {
-                    for l in 0..3 {
-                        let ang = turn + 0.5 + l as f32 * TAU / 3.0;
-                        let dir = Vec2::angled(ang);
-                        let rel = d - dir * (r * 1.28);
-                        let u = rel.dot(dir) / (r * 0.6);
-                        let v = rel.dot(dir.rot90()) / (r * 0.26);
-                        let inside = v.abs() < 1.0 - u * u;
-                        if inside {
-                            let vein =
-                                v.abs() < 0.12 || ((u * 5.0).fract() < 0.12 && v.abs() < 0.7);
-                            let col = if vein { gold_dark } else { gold };
-                            c = over(c, col, 0.85 * worn);
-                        }
-                    }
-                }
-                let edge = r * (0.8 + 0.2 * (2.5 * t).cos().abs());
-                if dist < edge {
-                    c = over(c, red, 0.9 * worn);
-                    // Petal edges, swirling in.
-                    for ring in 1..4 {
-                        let rr = r * ring as f32 / 4.0
-                            * (0.86 + 0.14 * (5.0 * t + ring as f32 * 1.3 + k as f32).sin());
-                        if (dist - rr).abs() < 1.3 {
-                            c = over(c, deep, 0.9 * worn);
-                        }
-                    }
-                    // A highlight on the upper petals.
-                    let hl =
-                        (dist - r * 0.62).abs() < r * 0.07 && (-2.4..-1.0).contains(&(t - turn));
-                    if hl {
-                        c = over(c, blush, 0.55 * worn);
-                    }
-                    if dist < r * 0.2 && ((t * 2.0 + dist * 0.5).sin() > 0.4) {
-                        c = over(c, deep, 0.8 * worn);
-                    }
-                } else if (dist - edge).abs() < 1.2 {
-                    c = over(c, deep, 0.7 * worn);
-                }
-            }
-            // Gold coin dots on a loose grid between the roses.
-            for (gx, gy) in [(0.5, 0.05), (0.05, 0.55), (0.52, 0.52), (0.55, 0.97)] {
-                let d = wrapped(p, pos2(n * gx, n * gy), n).length();
-                if d < 5.0 {
-                    c = over(c, if d > 3.6 { gold_dark } else { gold }, 0.8 * worn);
-                }
-            }
-            // Fizz: thin bubble rings.
-            for b in 0..16 {
-                let bc = pos2(hash2(b, 0, 7) * n, hash2(b, 1, 7) * n);
-                let br = 1.5 + hash2(b, 2, 7) * 5.0;
-                let d = wrapped(p, bc, n).length();
-                if (d - br).abs() < 0.7 {
-                    c = over(c, fizz, 0.35);
-                }
-            }
-            // Scratches.
-            for k in 0..9 {
-                let mid = pos2(hash2(k, 0, 9) * n, hash2(k, 1, 9) * n);
-                let dir = Vec2::angled(hash2(k, 2, 9) * TAU);
-                let len = 30.0 + hash2(k, 3, 9) * 90.0;
-                let d = wrapped(p, mid, n);
-                let along = d.dot(dir).clamp(-len / 2.0, len / 2.0);
-                if (d - dir * along).length() < 0.6 {
-                    c = over(c, fizz, 0.22);
-                }
-            }
-            let a = c[3].clamp(0.0, 1.0);
-            pixels.push(Color32::from_rgba_unmultiplied(
-                c[0].clamp(0.0, 255.0) as u8,
-                c[1].clamp(0.0, 255.0) as u8,
-                c[2].clamp(0.0, 255.0) as u8,
-                (a * 255.0) as u8,
-            ));
-        }
-    }
-    ColorImage::new([SHAWL_PX, SHAWL_PX], pixels)
 }
 
 // ---- painting ---------------------------------------------------------------
@@ -589,28 +428,14 @@ pub fn glow(center: Pos2, radius: f32, color: Color32) -> Shape {
 
 /// The page: black, a little berry light, and the worn shawl print, laid
 /// out from the screen origin so it stays put when panels move.
-pub fn backdrop(ctx: &egui::Context, painter: &Painter, rect: Rect) {
+pub fn backdrop(_ctx: &egui::Context, painter: &Painter, rect: Rect) {
     painter.rect_filled(rect, 0.0, INK);
     let size = rect.width().max(rect.height());
     painter.add(glow(
-        rect.right_bottom() + vec2(-rect.width() * 0.15, 0.0),
-        size * 0.7,
-        Color32::from_rgba_unmultiplied(110, 18, 66, 70),
+        rect.right_bottom() + vec2(-rect.width() * 0.2, 0.0),
+        size * 0.6,
+        Color32::from_rgba_unmultiplied(110, 18, 100, 40),
     ));
-    painter.add(glow(
-        rect.left_top() + vec2(rect.width() * 0.1, rect.height() * 0.15),
-        size * 0.45,
-        Color32::from_rgba_unmultiplied(140, 14, 40, 34),
-    ));
-    let shawl = textures(ctx).shawl;
-    let mut mesh = Mesh::with_texture(shawl.id());
-    let uv = Rect::from_min_max(
-        (rect.min.to_vec2() / SHAWL_TILE).to_pos2(),
-        (rect.max.to_vec2() / SHAWL_TILE).to_pos2(),
-    );
-    // Faded: the print sits back behind the boxes.
-    mesh.add_rect_with_uv(rect, uv, Color32::from_gray(120));
-    painter.add(Shape::mesh(mesh));
 }
 
 /// The hard shadow a box casts on the page; further when lifted.
@@ -1031,35 +856,6 @@ pub fn stop_button(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     .inner
 }
 
-/// A small red tag with a dot, such as LIVE.
-pub fn live_tag(ui: &mut Ui, text: &str) {
-    let galley = WidgetText::from(
-        RichText::new(text.to_uppercase())
-            .family(semibold())
-            .size(11.0)
-            .extra_letter_spacing(1.5),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Small,
-    );
-    let size = galley.size() + vec2(30.0, 8.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(PILL), ACCENT);
-    p.circle_filled(
-        pos2(rect.left() + 11.0, rect.center().y),
-        3.0,
-        Color32::WHITE,
-    );
-    p.galley(
-        pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        Color32::WHITE,
-    );
-}
 
 /// A round button, filled with `on_fill` while switched on.
 pub fn toggle(ui: &mut Ui, on: bool, on_fill: Color32, text: &str) -> Response {
@@ -1262,4 +1058,228 @@ pub fn counter(ui: &mut Ui, value: usize, digits: usize) -> Response {
         );
     }
     resp
+}
+
+// ---- 1.1 design pieces ------------------------------------------------------
+
+/// Draws `tex` over `rect`, cropped to fill it without stretching.
+/// `focus_y` says which part stays when the top or bottom must be cut:
+/// 0 keeps the top, 0.5 the middle, 1 the bottom.
+pub fn cover(painter: &Painter, tex: &TextureHandle, rect: Rect, tint: Color32, focus_y: f32) {
+    let [w, h] = tex.resolution();
+    let (tw, th) = (w as f32, h as f32);
+    let scale = (rect.width() / tw).max(rect.height() / th);
+    let (uw, uh) = (rect.width() / (tw * scale), rect.height() / (th * scale));
+    let top = (1.0 - uh) * focus_y;
+    let uv = Rect::from_min_max(
+        pos2((1.0 - uw) / 2.0, top),
+        pos2((1.0 + uw) / 2.0, top + uh),
+    );
+    painter.image(tex.id(), rect, uv, tint);
+}
+
+/// The viewer eye: an almond with the zero-sugar "0" for a pupil.
+pub fn viewer_eye(ui: &mut Ui, height: f32) -> Response {
+    let size = vec2(height * 1.9, height);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    let (hw, hh) = (rect.width() / 2.0, rect.height() / 2.0);
+    let n = 24;
+    let mut lid: Vec<Pos2> = (0..=n)
+        .map(|i| {
+            let t = i as f32 / n as f32 * std::f32::consts::PI;
+            pos2(c.x - hw * t.cos(), c.y - hh * t.sin().powf(0.8))
+        })
+        .collect();
+    lid.extend((1..n).map(|i| {
+        let t = i as f32 / n as f32 * std::f32::consts::PI;
+        pos2(c.x + hw * t.cos(), c.y + hh * t.sin().powf(0.8))
+    }));
+    p.add(Shape::convex_polygon(lid, PAPER, Stroke::new(1.5, Color32::BLACK)));
+    p.circle_filled(c, hh * 0.78, Color32::BLACK);
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        "0",
+        FontId::new(hh * 1.25, masthead()),
+        PAPER,
+    );
+    resp
+}
+
+/// Viewfinder brackets in the corners of `rect`.
+pub fn brackets(painter: &Painter, rect: Rect, len: f32, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    let r = rect.shrink(10.0);
+    for (corner, dx, dy) in [
+        (r.left_top(), 1.0, 1.0),
+        (r.right_top(), -1.0, 1.0),
+        (r.left_bottom(), 1.0, -1.0),
+        (r.right_bottom(), -1.0, -1.0),
+    ] {
+        painter.line_segment([corner, corner + vec2(len * dx, 0.0)], s);
+        painter.line_segment([corner, corner + vec2(0.0, len * dy)], s);
+    }
+}
+
+/// The logo and name drifting about and bouncing off the edges, like an
+/// old DVD player waiting for a disc. `state` is (position, velocity).
+pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let size = vec2(150.0, 44.0).min(rect.size());
+    let (pos, vel) = state;
+    if *vel == Vec2::ZERO {
+        *pos = rect.min + (rect.size() - size) * vec2(0.3, 0.6);
+        *vel = vec2(62.0, 44.0);
+    }
+    *pos += *vel * dt;
+    let max = rect.max - size;
+    if pos.x <= rect.min.x || pos.x >= max.x {
+        vel.x = -vel.x;
+    }
+    if pos.y <= rect.min.y || pos.y >= max.y {
+        vel.y = -vel.y;
+    }
+    *pos = pos.clamp(rect.min, max.max(rect.min));
+    let at = Rect::from_min_size(*pos, size);
+    let p = ui.painter_at(rect);
+    let can = textures(ui.ctx()).can;
+    let time = ui.input(|i| i.time);
+    // A bad tape smears the colours apart, more during a tracking glitch.
+    let glitch = (time * 0.7).fract() < 0.04;
+    let split = if glitch { 5.0 } else { 2.0 } + (time * 9.0).sin() as f32 * 0.6;
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let font = FontId::new(20.0, masthead());
+    for (off, tint) in [
+        (-split, Color32::from_rgba_unmultiplied(255, 0, 70, 120)),
+        (split, Color32::from_rgba_unmultiplied(0, 220, 255, 110)),
+        (0.0, Color32::WHITE),
+    ] {
+        let icon = Rect::from_min_size(at.min + vec2(off, 0.0), Vec2::splat(size.y));
+        p.image(can.id(), icon, uv, tint);
+        let color = if off == 0.0 { NEON } else { tint };
+        p.text(
+            pos2(icon.right() + 6.0, at.center().y),
+            egui::Align2::LEFT_CENTER,
+            "ZEROCUKRU",
+            font.clone(),
+            color,
+        );
+    }
+    ui.ctx().request_repaint();
+}
+
+// ---- old TV and VHS --------------------------------------------------------
+
+/// A cheap repeatable random number in 0..1.
+fn rand01(a: u32, b: u32) -> f32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+/// TV snow over `rect`, `strength` 0..1, new every frame.
+pub fn snow(p: &egui::Painter, rect: Rect, time: f64, strength: f32) {
+    let frame = (time * 30.0) as u32;
+    let cell = 3.0;
+    let cols = (rect.width() / cell) as u32;
+    let rows = (rect.height() / cell) as u32;
+    let count = ((cols * rows) as f32 * 0.12 * strength.max(0.05)) as u32;
+    for i in 0..count.min(6000) {
+        let x = (rand01(frame, i * 2) * cols as f32).floor() * cell;
+        let y = (rand01(frame, i * 2 + 1) * rows as f32).floor() * cell;
+        let v = (rand01(i, frame ^ 0xA5) * 255.0) as u8;
+        let a = (strength * 255.0) as u8;
+        p.rect_filled(
+            Rect::from_min_size(rect.min + vec2(x, y), Vec2::splat(cell)),
+            0.0,
+            Color32::from_rgba_unmultiplied(v, v, v, a),
+        );
+    }
+}
+
+/// Text the way a VCR puts it on screen: blocky, pale green, with a hard
+/// shadow.
+pub fn osd(p: &egui::Painter, at: Pos2, align: egui::Align2, text: &str, size: f32) {
+    let font = FontId::monospace(size);
+    p.text(at + vec2(2.0, 2.0), align, text, font.clone(), Color32::from_black_alpha(200));
+    p.text(at, align, text, font, Color32::from_rgb(170, 255, 170));
+}
+
+/// The idle screen's tape and tube: snow, scanlines, a rolling tracking
+/// band with colour fringes, a dark vignette and the VCR's readout.
+pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
+    snow(p, rect, time, 0.18);
+    // The tracking band rolls down the picture.
+    let band_h = 22.0;
+    let y = rect.top() + ((time * 0.18).fract() as f32) * (rect.height() + band_h) - band_h;
+    let band = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h))
+        .intersect(rect);
+    if band.is_positive() {
+        p.rect_filled(band, 0.0, Color32::from_white_alpha(10));
+        snow(p, band, time + 0.5, 0.6);
+        for (dy, c) in [
+            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 70)),
+            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 50)),
+            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 70)),
+        ] {
+            let ly = band.top() + dy;
+            if ly < rect.bottom() {
+                p.hline(rect.x_range(), ly, Stroke::new(1.0, c));
+            }
+        }
+    }
+    // Scanlines.
+    let mut sy = rect.top();
+    while sy < rect.bottom() {
+        p.hline(rect.x_range(), sy, Stroke::new(1.0, Color32::from_black_alpha(90)));
+        sy += 3.0;
+    }
+    // The tube's dark corners.
+    for i in 0..14 {
+        let inset = i as f32 * 3.0;
+        p.rect_stroke(
+            rect.shrink(inset),
+            18.0,
+            Stroke::new(3.0, Color32::from_black_alpha((70 - i * 5) as u8)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let secs = time as u64;
+    if (time * 1.2).fract() < 0.6 {
+        let tri = rect.min + vec2(36.0, 36.0);
+        p.add(egui::Shape::convex_polygon(
+            vec![tri, tri + vec2(0.0, 16.0), tri + vec2(13.0, 8.0)],
+            Color32::from_rgb(170, 255, 170),
+            Stroke::NONE,
+        ));
+    }
+    osd(p, rect.min + vec2(56.0, 44.0), egui::Align2::LEFT_CENTER, "PLAY", 18.0);
+    osd(
+        p,
+        pos2(rect.left() + 36.0, rect.bottom() - 36.0),
+        egui::Align2::LEFT_CENTER,
+        &format!("SP  {}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
+        16.0,
+    );
+}
+
+/// The picture rolling over as a set changes channel: snow that clears,
+/// and at the very start a bright line where the picture collapses.
+pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
+    let left = 1.0 - age / 0.6;
+    if left <= 0.0 {
+        return;
+    }
+    p.rect_filled(rect, 0.0, Color32::from_black_alpha((left * 200.0) as u8));
+    snow(p, rect, time, left);
+    if age < 0.15 {
+        let w = rect.width() * (1.0 - age / 0.15);
+        let line = Rect::from_center_size(rect.center(), vec2(w, 3.0));
+        p.rect_filled(line, 0.0, Color32::WHITE);
+        p.rect_filled(line.expand2(vec2(0.0, 4.0)), 0.0, Color32::from_white_alpha(40));
+    }
 }

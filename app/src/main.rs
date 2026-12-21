@@ -34,6 +34,10 @@ fn already_running() -> bool {
 }
 
 fn main() -> eframe::Result {
+    // After an update or a restart, the copy that started us may still be
+    // closing.
+    #[cfg(windows)]
+    zerocukru::update::wait_for_previous();
     #[cfg(windows)]
     if already_running() {
         return Ok(());

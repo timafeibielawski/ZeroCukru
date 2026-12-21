@@ -7,7 +7,8 @@
 //! covers their binaries) does not apply; fine for a non-commercial
 //! prototype, to revisit before any wider release.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -948,16 +949,29 @@ fn capture_loop(
     };
     let _ = ready.send(Ok(()));
     let mailbox = Arc::new(Mailbox::default());
+    // The size the bitrate allows (an index into `steps`), set by the
+    // encoder thread.
+    let rate_step = Arc::new(AtomicUsize::new(0));
     let encoding = {
-        let (mailbox, keyframe, hold, stats) = (
+        let (mailbox, keyframe, hold, stats, rate_step) = (
             mailbox.clone(),
             keyframe.clone(),
             hold.clone(),
             stats.clone(),
+            rate_step.clone(),
         );
         std::thread::Builder::new()
             .name("zc-screen-encode".into())
-            .spawn(move || encode_loop(q, encoder, &mailbox, &keyframe, &hold, &stats, on_frame))
+            .spawn(move || {
+                let shared = EncodeShared {
+                    mailbox: &mailbox,
+                    keyframe: &keyframe,
+                    hold: &hold,
+                    stats: &stats,
+                    rate_step: &rate_step,
+                };
+                encode_loop(q, encoder, shared, on_frame)
+            })
     };
     let mut clock = Clock::new(q.fps);
     let heights = steps(q.max_height);
@@ -987,7 +1001,9 @@ fn capture_loop(
                         rgba: scale_to_rgba(&raw.data, raw.width, raw.height, pw, ph, raw.bgra),
                     });
                 }
-                let (w, h) = target_size(raw.width, raw.height, heights[step]);
+                // The smaller of what this PC and what the bitrate allow.
+                let at = step.max(rate_step.load(Ordering::Relaxed)).min(heights.len() - 1);
+                let (w, h) = target_size(raw.width, raw.height, heights[at]);
                 let t = Instant::now();
                 let planes = to_planes(&raw.data, raw.width, raw.height, w, h, raw.bgra);
                 ema(&stats.convert_us, t.elapsed().as_micros() as u64);
@@ -1063,15 +1079,98 @@ fn capture_loop(
     }
 }
 
+/// What the encode thread shares with the capture thread.
+struct EncodeShared<'a> {
+    mailbox: &'a Mailbox,
+    keyframe: &'a AtomicBool,
+    hold: &'a AtomicBool,
+    stats: &'a ShareStats,
+    rate_step: &'a AtomicUsize,
+}
+
+/// A bitrate below this share of the full one, times the picture's share of
+/// the full pixel count, calls for the next size down: a smaller picture at
+/// a low bitrate looks sharper than a big one starved of bits.
+const BITS_PER_PIXEL_SHARE: f64 = 0.7;
+/// How long the bitrate must allow a bigger picture before it comes back.
+const SIZE_UP_AFTER: Duration = Duration::from_secs(4);
+/// Over this many times the bitrate asked for, for this long, the card's
+/// encoder is not following it and the CPU encoder takes over.
+const OVERSHOOT: f64 = 1.4;
+const OVERSHOOT_FOR: Duration = Duration::from_secs(3);
+/// How long the full bitrate must hold before the card's encoder is tried
+/// again.
+const CARD_AGAIN_AFTER: Duration = Duration::from_secs(10);
+
+/// The size index (into `heights`) that a bitrate of `rate` thousandths
+/// allows.
+fn step_for_rate(rate: u32, heights: &[u32]) -> usize {
+    let max = heights[0] as f64;
+    heights
+        .iter()
+        .position(|h| (*h as f64 / max).powi(2) * BITS_PER_PIXEL_SHARE * 1000.0 <= rate as f64)
+        .unwrap_or(heights.len() - 1)
+}
+
+/// What an encoder actually produced lately, in bits a second.
+#[derive(Default)]
+struct Output {
+    frames: VecDeque<(Instant, usize)>,
+}
+
+impl Output {
+    const SPAN: Duration = Duration::from_millis(1500);
+
+    fn add(&mut self, now: Instant, bytes: usize) {
+        self.frames.push_back((now, bytes));
+        while self
+            .frames
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > Self::SPAN)
+        {
+            self.frames.pop_front();
+        }
+    }
+
+    /// `None` until a whole second has been seen.
+    fn bps(&self, now: Instant) -> Option<f64> {
+        let first = self.frames.front()?.0;
+        let span = now.duration_since(first);
+        if span < Duration::from_secs(1) {
+            return None;
+        }
+        let bytes: usize = self.frames.iter().map(|(_, b)| b).sum();
+        Some(bytes as f64 * 8.0 / span.as_secs_f64())
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
 fn encode_loop(
     q: Quality,
     mut encoder: Encoder,
-    mailbox: &Mailbox,
-    keyframe: &AtomicBool,
-    hold: &AtomicBool,
-    stats: &ShareStats,
+    shared: EncodeShared,
     mut on_frame: impl FnMut(EncodedFrame) -> FrameReply,
 ) {
+    let EncodeShared {
+        mailbox,
+        keyframe,
+        hold,
+        stats,
+        rate_step,
+    } = shared;
+    let heights = steps(q.max_height);
+    let mut size_wish = (0usize, Instant::now());
+    let mut output = Output::default();
+    // The card's encoder made far more than asked and was set aside.
+    #[cfg(windows)]
+    let mut card_set_aside = false;
+    #[cfg(windows)]
+    let mut over_since: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut full_since: Option<Instant> = None;
     let mut rate = 1000;
     let mut applied_rate = 1000;
     let mut size = (0, 0);
@@ -1092,8 +1191,53 @@ fn encode_loop(
         }
         let (w, h) = (planes.width, planes.height);
         let bps = (q.bitrate as u64 * rate as u64 / 1000) as u32;
+        let now = Instant::now();
+        // The picture size for this bitrate: down at once, back up only
+        // once the bitrate has allowed it for a while.
+        let want = step_for_rate(rate, &heights);
+        let current = rate_step.load(Ordering::Relaxed);
+        if want != size_wish.0 {
+            size_wish = (want, now);
+        }
+        if want > current || (want < current && now - size_wish.1 >= SIZE_UP_AFTER) {
+            rate_step.store(want, Ordering::Relaxed);
+        }
+        // An encoder that takes the bitrate and ignores it (some graphics
+        // card drivers do) would keep the stream too big for the link: hand
+        // over to the CPU encoder, which follows it, until the link is back
+        // to full speed.
+        #[cfg(windows)]
+        if gpu.is_some() {
+            let over = rate < 950 && output.bps(now).is_some_and(|m| m > bps as f64 * OVERSHOOT);
+            if !over {
+                over_since = None;
+            } else if now - *over_since.get_or_insert(now) >= OVERSHOOT_FOR {
+                tracing::info!("the graphics card's encoder ignores the bitrate; using the CPU");
+                gpu = None;
+                card_set_aside = true;
+                over_since = None;
+                stats.on_gpu.store(false, Ordering::Relaxed);
+                *stats.encoder.lock().unwrap() =
+                    "CPU (openh264; the card's encoder ignored the bitrate)".into();
+                keyframe.store(true, Ordering::Relaxed);
+                encoder = new_encoder(q).unwrap_or(encoder);
+                sliced = false;
+                applied_rate = 0;
+                output.clear();
+            }
+        } else if card_set_aside {
+            if rate < 1000 {
+                full_since = None;
+            } else if now - *full_since.get_or_insert(now) >= CARD_AGAIN_AFTER {
+                // Back to full speed: the card can have it again.
+                card_set_aside = false;
+                full_since = None;
+                size = (0, 0);
+            }
+        }
         if (w, h) != size {
             size = (w, h);
+            output.clear();
             keyframe.store(true, Ordering::Relaxed);
             sliced = false;
             // A new encoder starts at the current rate.
@@ -1103,7 +1247,7 @@ fn encode_loop(
             };
             applied_rate = 0;
             #[cfg(windows)]
-            if gpu_ok {
+            if gpu_ok && !card_set_aside {
                 gpu = None;
                 match hw::HwEncoder::new(w, h, q.fps, bps) {
                     Ok(e) => {
@@ -1183,6 +1327,7 @@ fn encode_loop(
         }
         for (data, key) in done {
             stats.encoded.fetch_add(1, Ordering::Relaxed);
+            output.add(Instant::now(), data.len());
             let reply = on_frame(EncodedFrame {
                 data,
                 keyframe: key,
@@ -1439,79 +1584,15 @@ mod tests {
         }
     }
 
-    /// How closely each encoder follows a bitrate change on busy 1080p
-    /// pictures: what it actually produces after being told 6, 3, 1.5, 0.9
-    /// and 6 Mbit/s. Run with
-    /// `cargo test --release -p zc-video rate_response -- --ignored --nocapture`.
     #[test]
-    #[ignore]
-    fn rate_response() {
-        let (w, h) = (1920u32, 1080u32);
-        let picture = |f: u32| {
-            let mut seed = 0x2545_F491u32.wrapping_add(f.wrapping_mul(0x9E37_79B1));
-            let mut raw = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 17;
-                    seed ^= seed << 5;
-                    let grain = (seed & 0x0f) as i32 - 8;
-                    let base = if (x / 96 + y / 96 + f / 3) % 5 == 0 {
-                        210
-                    } else {
-                        40 + ((x + f * 2) ^ y) as i32 % 90
-                    };
-                    let v = (base + grain).clamp(0, 255) as u8;
-                    raw.extend_from_slice(&[v, v / 2, 255 - v, 255]);
-                }
-            }
-            to_planes(&raw, w, h, w, h, true)
-        };
-        let steps = [6_000_000u32, 3_000_000, 1_500_000, 900_000, 6_000_000];
-        let start = std::env::var("ZC_START_BPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(steps[0]);
-        let mut hw_enc = hw::HwEncoder::new(w, h, 30, start).ok();
-        let mut sw_enc = new_encoder(Quality::FULL_HD_30).unwrap();
-        let mut f = 0u32;
-        for bps in steps {
-            if let Some(e) = hw_enc.as_mut() {
-                println!("{}", e.probe_bitrate(bps));
-            }
-            set_encoder_bitrate(&mut sw_enc, bps);
-            let (mut hw_bytes, mut hw_n, mut sw_bytes, mut sw_n) = (0usize, 0u32, 0usize, 0u32);
-            let (mut hw_max, mut sw_max) = (0usize, 0usize);
-            for k in 0..90 {
-                let planes = picture(f);
-                if let Some(e) = hw_enc.as_mut() {
-                    for fr in e.encode(&planes.yuv, f == 0).unwrap() {
-                        // The first second after a change is the encoder settling.
-                        if k >= 30 {
-                            hw_bytes += fr.data.len();
-                            hw_n += 1;
-                            hw_max = hw_max.max(fr.data.len());
-                        }
-                    }
-                }
-                let data = sw_enc.encode(&planes.yuv).unwrap().to_vec();
-                if k >= 30 {
-                    sw_bytes += data.len();
-                    sw_n += 1;
-                    sw_max = sw_max.max(data.len());
-                }
-                f += 1;
-            }
-            let mbit = |bytes: usize, n: u32| bytes as f64 * 8.0 * 30.0 / n.max(1) as f64 / 1e6;
-            println!(
-                "told {:>4.1} Mbit/s: card makes {:>4.1} (largest frame {:>3} KB, {hw_n} frames), openh264 makes {:>4.1} (largest {:>3} KB, {sw_n} frames)",
-                bps as f64 / 1e6,
-                mbit(hw_bytes, hw_n),
-                hw_max / 1000,
-                mbit(sw_bytes, sw_n),
-                sw_max / 1000,
-            );
-        }
+    fn size_follows_bitrate() {
+        let h = steps(1080);
+        assert_eq!(step_for_rate(1000, &h), 0);
+        assert_eq!(step_for_rate(700, &h), 0);
+        assert_eq!(h[step_for_rate(600, &h)], 900);
+        assert_eq!(h[step_for_rate(400, &h)], 720);
+        assert_eq!(h[step_for_rate(150, &h)], 540);
+        assert_eq!(step_for_rate(150, &steps(540)), 0);
     }
 
     /// Shares the main screen for a few seconds at each quality and prints

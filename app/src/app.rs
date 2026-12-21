@@ -1,4 +1,4 @@
-//! Application logic, independent of the UI: groups, invites by vote,
+//! Application logic, independent of the UI: groups run by their admins,
 //! encrypted chat with offline catch-up, the file vault, and signalling for
 //! voice, screen sharing and the radio (the media itself is in `media.rs`).
 //!
@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zc_chat::{ChannelId, ChannelLog, Content, GroupPayload, Message};
 use zc_core::crypto::SymmetricKey;
-use zc_core::governance::{self, Action, Outcome, Proposal, Vote};
+use zc_core::governance::{self, Action, Outcome, Proposal, Vote, decide};
 use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
 use zc_files::{FileId, Vault};
 use zc_net::{Config, Event, Node};
@@ -58,8 +58,9 @@ enum Wire {
         group: GroupId,
         epoch: u64,
     },
-    /// "That group is gone for me": deleted by a vote (the signed
-    /// proposal and votes, so it can be checked), or I left it.
+    /// "That group is gone for me": deleted by its creator (the signed
+    /// proposal, so it can be checked; the votes are always empty now),
+    /// or I left it.
     Gone {
         group: GroupId,
         deleted: Option<(Proposal, Vec<Vote>)>,
@@ -115,7 +116,7 @@ struct GroupState {
     messages: Vec<Message>,
     /// Text channels by id; the group's own id is the first ("general").
     channels: BTreeMap<ChannelId, String>,
-    /// Members whose vote weighs [`governance::ADMIN_WEIGHT`].
+    /// Members who may change the group: invite, channels, admins.
     admins: BTreeSet<PeerId>,
 }
 
@@ -213,6 +214,8 @@ enum Signal {
     Screen {
         quality: Option<String>,
         private: bool,
+        /// How many people watch it now.
+        viewers: u32,
     },
     /// To a streamer: start or stop sending me frames.
     Watch {
@@ -316,6 +319,8 @@ pub struct App {
     /// Who shares a screen, per group: quality, and whether only people in
     /// the call may watch.
     screens: HashMap<GroupId, BTreeMap<PeerId, (String, bool)>>,
+    /// How many watch each member's stream, as they last announced.
+    screen_viewers: HashMap<PeerId, usize>,
     /// Our own share is for people in the call only.
     share_private: bool,
     radio: HashMap<GroupId, RadioInfo>,
@@ -334,10 +339,8 @@ pub struct Snapshot {
     pub current: Option<usize>,
     pub messages: Vec<MessageView>,
     pub members: Vec<MemberView>,
-    /// Open votes.
-    pub proposals: Vec<ProposalView>,
-    /// Decided votes, newest first.
-    pub vote_history: Vec<ProposalView>,
+    /// We started the current group (only we can delete it).
+    pub creator: bool,
     /// We are in voice in the current group.
     pub in_call: bool,
     /// We are in voice in another group (its name).
@@ -377,6 +380,8 @@ pub struct MemberView {
     pub in_voice: bool,
     /// Sharing their screen, at this quality.
     pub sharing: Option<String>,
+    /// How many watch their stream, as they last said.
+    pub viewers: Option<usize>,
     /// Their share is only for people in the call.
     pub sharing_private: bool,
     pub admin: bool,
@@ -414,32 +419,6 @@ pub struct MessageView {
     pub file: Option<FileView>,
     /// From the archive (older than three months).
     pub archived: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum VoteResult {
-    #[default]
-    Open,
-    Passed,
-    Rejected,
-    Expired,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct ProposalView {
-    /// 1-based, as used by `/vote <n>`; 0 once decided.
-    pub number: usize,
-    pub author: String,
-    pub action: String,
-    pub status: String,
-    pub yes: usize,
-    pub no: usize,
-    /// Yes votes it needs to pass.
-    pub needed: usize,
-    pub result: VoteResult,
-    /// How we voted; whoever proposed counts as a yes.
-    pub my_vote: Option<bool>,
-    pub created_unix: u64,
 }
 
 /// Output lines that are chat messages (the window shows those from the
@@ -518,7 +497,6 @@ fn downloads_dir() -> PathBuf {
 }
 
 /// Decided votes kept in a snapshot.
-const VOTE_HISTORY: usize = 100;
 
 fn describe(action: &Action) -> String {
     match action {
@@ -644,6 +622,7 @@ impl App {
             media,
             voice: HashMap::new(),
             screens: HashMap::new(),
+            screen_viewers: HashMap::new(),
             share_private: false,
             radio: HashMap::new(),
             radio_host: None,
@@ -775,6 +754,7 @@ impl App {
         let screens = self.screens.get(&g);
         let admins = &self.groups[&g].admins;
         snap.admin = admins.contains(&me);
+        snap.creator = self.creator(g) == Some(me);
         snap.members = self
             .roster(g)
             .iter()
@@ -786,27 +766,17 @@ impl App {
                 online: *p == me || self.node.link(p).is_some(),
                 in_voice: voice.is_some_and(|v| v.contains(p)),
                 sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
+                viewers: if *p == me {
+                    self.media.sharing().map(|(_, _, v)| v)
+                } else {
+                    screens
+                        .and_then(|s| s.get(p))
+                        .and_then(|_| self.screen_viewers.get(p).copied())
+                },
                 sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
                 admin: admins.contains(p),
             })
             .collect();
-        let st = &self.groups[&g];
-        let active = self.active_members(g);
-        snap.proposals = self
-            .open_proposals(g)
-            .iter()
-            .enumerate()
-            .map(|(i, p)| self.proposal_view(g, p, i + 1, &active))
-            .collect();
-        let mut history: Vec<ProposalView> = st
-            .proposals
-            .iter()
-            .filter(|p| st.decided.contains(&p.body.id))
-            .map(|p| self.proposal_view(g, p, 0, &active))
-            .collect();
-        history.sort_by_key(|v| std::cmp::Reverse(v.created_unix));
-        history.truncate(VOTE_HISTORY);
-        snap.vote_history = history;
         snap.radio = match &self.radio_host {
             Some(h) if h.group == g => Some(RadioView {
                 dj: self.name_of(&me),
@@ -1167,8 +1137,6 @@ impl App {
                 self.show_archive = rest != "hide";
                 vec![]
             }
-            "proposals" => self.list_proposals()?,
-            "vote" => self.cast_vote(rest)?,
             "join" => self.join(rest).await?,
             "file" => self.share_file(rest)?,
             "download" => self.download(rest)?,
@@ -1327,9 +1295,34 @@ impl App {
         )])
     }
 
-    /// Puts an action to the group's vote (an admin's own proposal passes
-    /// at once).
+    /// The group's creator, as the group's keys record it (the same on
+    /// every PC). `None` once the creator has left: then any admin may
+    /// delete the group.
+    fn creator(&self, g: GroupId) -> Option<PeerId> {
+        self.mls.creator(g).ok().flatten()
+    }
+
+    /// Refuses, before anything is sent, what we aren't allowed to do.
+    fn check_allowed(&self, g: GroupId, action: &Action) -> AppResult<()> {
+        let me = self.peer_id();
+        let st = self.groups.get(&g).ok_or("unknown group")?;
+        match action {
+            Action::DeleteGroup if self.creator(g) != Some(me) => {
+                Err("Only the person who created the group can delete it.".into())
+            }
+            Action::Kick { peer } | Action::SetAdmin { peer, admin: false }
+                if self.creator(g) == Some(*peer) =>
+            {
+                Err("The group's creator can't be removed or lose admin.".into())
+            }
+            _ if !st.admins.contains(&me) => Err("Only admins can do that.".into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes a change to the group. Admins' changes take effect at once.
     fn propose(&mut self, g: GroupId, action: Action) -> AppResult<Vec<String>> {
+        self.check_allowed(g, &action)?;
         let what = describe(&action);
         let p = governance::propose(&self.identity, g, action, now())?;
         self.groups
@@ -1340,7 +1333,7 @@ impl App {
         self.send_payload(g, &GroupPayload::Proposal(p), None)?;
         let mut out = self.evaluate(g)?;
         if out.is_empty() {
-            out.push(format!("Proposed to {what}. It needs the group's vote."));
+            out.push(format!("Asked to {what}."));
         }
         Ok(out)
     }
@@ -1419,12 +1412,21 @@ impl App {
         if self.media.call_group() == Some(g) {
             self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
         }
-        if let Some((sg, q, _)) = self.media.sharing()
+        if let Some((sg, q, viewers)) = self.media.sharing()
             && sg == g
         {
             let quality = Some(q.label());
             let private = self.share_private;
-            self.send_signal(g, &Signal::Screen { quality, private }, Some(to))?;
+            let viewers = viewers as u32;
+            self.send_signal(
+                g,
+                &Signal::Screen {
+                    quality,
+                    private,
+                    viewers,
+                },
+                Some(to),
+            )?;
         }
         if let Some(h) = &self.radio_host
             && h.group == g
@@ -1468,7 +1470,9 @@ impl App {
         if self.voice.get_mut(&g).is_some_and(|v| v.remove(&who)) {
             self.sync_voice_targets(g);
         }
-        self.media.remove_viewer(who);
+        if self.media.remove_viewer(who) {
+            let _ = self.announce_viewers(g);
+        }
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&who);
         }
@@ -1538,6 +1542,7 @@ impl App {
     fn propose_invite(&mut self) -> AppResult<Vec<String>> {
         let g = self.current()?;
         let token: [u8; 16] = crypto::random_bytes()?;
+        self.check_allowed(g, &Action::Invite { token })?;
         let p = governance::propose(&self.identity, g, Action::Invite { token }, now())?;
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         st.my_invites.insert(token);
@@ -1545,82 +1550,9 @@ impl App {
         self.send_payload(g, &GroupPayload::Proposal(p), None)?;
         let mut out = self.evaluate(g)?;
         if out.is_empty() {
-            out.push("Invite proposed. It needs a majority vote; the ticket appears here once it passes.".into());
+            out.push("Making the invite…".into());
         }
         Ok(out)
-    }
-
-    fn proposal_view(
-        &self,
-        g: GroupId,
-        p: &Proposal,
-        number: usize,
-        active: &BTreeSet<PeerId>,
-    ) -> ProposalView {
-        let st = &self.groups[&g];
-        // Every ballot cast counts here, not only those of members active
-        // now: the history shows how the vote went. Someone who voted both
-        // ways has no ballot, as in the tally.
-        let mut ballots: BTreeMap<PeerId, Option<bool>> = BTreeMap::new();
-        for v in st.votes.iter().filter(|v| v.body.proposal == p.body.id) {
-            let b = ballots.entry(v.author).or_insert(Some(v.body.approve));
-            if *b != Some(v.body.approve) {
-                *b = None;
-            }
-        }
-        ballots.insert(p.author, Some(true));
-        let mut yes = ballots.values().filter(|b| **b == Some(true)).count();
-        let mut no = ballots.values().filter(|b| **b == Some(false)).count();
-        let my_vote = ballots.get(&self.peer_id()).copied().flatten();
-        let mut needed = active.len() / 2 + 1;
-        let decided = st.decided.contains(&p.body.id);
-        let outcome = governance::tally(p, &st.votes, active, &st.admins, now());
-        let result = match outcome {
-            Outcome::Pending {
-                yes: y,
-                no: n,
-                needed: k,
-            } if !decided => {
-                (yes, no, needed) = (y, n, k);
-                VoteResult::Open
-            }
-            // An invite passed if its ticket was approved; the members
-            // active now may differ from those who decided it.
-            _ if matches!(p.body.action, Action::Invite { token } if st.approved_tokens.contains(&token)) => {
-                VoteResult::Passed
-            }
-            Outcome::Passed => VoteResult::Passed,
-            Outcome::Rejected => VoteResult::Rejected,
-            Outcome::Expired => VoteResult::Expired,
-            Outcome::Pending { .. } if yes > no => VoteResult::Passed,
-            Outcome::Pending { .. } => VoteResult::Rejected,
-        };
-        let status = match result {
-            VoteResult::Open => format!("{yes} yes / {no} no, needs {needed}"),
-            VoteResult::Passed => "passed".into(),
-            VoteResult::Rejected => "rejected".into(),
-            VoteResult::Expired => "expired".into(),
-        };
-        ProposalView {
-            number,
-            author: self.name_of(&p.author),
-            action: describe(&p.body.action),
-            status,
-            yes,
-            no,
-            needed,
-            result,
-            my_vote,
-            created_unix: p.body.created_unix,
-        }
-    }
-
-    fn open_proposals(&self, g: GroupId) -> Vec<&Proposal> {
-        let st = &self.groups[&g];
-        st.proposals
-            .iter()
-            .filter(|p| !st.decided.contains(&p.body.id))
-            .collect()
     }
 
     /// The group's members, without those who said they left.
@@ -1630,83 +1562,10 @@ impl App {
         m
     }
 
-    fn active_members(&self, g: GroupId) -> BTreeSet<PeerId> {
-        let st = &self.groups[&g];
-        let members = self.roster(g);
-        let seen: BTreeMap<PeerId, u64> = members
-            .into_iter()
-            .map(|p| {
-                let joined = st.joined.get(&p).copied().unwrap_or(0);
-                let last = st.last_seen.get(&p).copied().unwrap_or(0);
-                (p, joined.max(last))
-            })
-            .collect();
-        let mut active = governance::active_members(&seen, now());
-        active.insert(self.peer_id());
-        active
-    }
-
-    fn list_proposals(&self) -> AppResult<Vec<String>> {
-        let g = self.current()?;
-        let st = &self.groups[&g];
-        let active = self.active_members(g);
-        let open = self.open_proposals(g);
-        if open.is_empty() {
-            return Ok(vec!["No open proposals.".into()]);
-        }
-        Ok(open
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let state = match governance::tally(p, &st.votes, &active, &st.admins, now()) {
-                    Outcome::Pending { yes, no, needed } => {
-                        format!("{yes} yes / {no} no, needs {needed}")
-                    }
-                    o => format!("{o:?}"),
-                };
-                format!(
-                    "{} {} wants to {} — {state}",
-                    i + 1,
-                    short(&p.author),
-                    describe(&p.body.action)
-                )
-            })
-            .collect())
-    }
-
-    fn cast_vote(&mut self, arg: &str) -> AppResult<Vec<String>> {
-        let g = self.current()?;
-        let (n, choice) = arg.split_once(' ').ok_or("usage: /vote <number> yes|no")?;
-        let approve = match choice.trim() {
-            "yes" | "y" => true,
-            "no" | "n" => false,
-            _ => return Err("usage: /vote <number> yes|no".into()),
-        };
-        let n: usize = n.parse().map_err(|_| "usage: /vote <number> yes|no")?;
-        let p = (*self
-            .open_proposals(g)
-            .get(n.wrapping_sub(1))
-            .ok_or("no such proposal")?)
-        .clone();
-        let v = governance::vote(&self.identity, &p, approve)?;
-        self.groups
-            .get_mut(&g)
-            .ok_or("unknown group")?
-            .votes
-            .push(v.clone());
-        self.send_payload(g, &GroupPayload::Vote(v), None)?;
-        let mut out = vec![format!(
-            "Voted {} on: {}",
-            if approve { "yes" } else { "no" },
-            describe(&p.body.action)
-        )];
-        out.extend(self.evaluate(g)?);
-        Ok(out)
-    }
-
-    /// Applies proposals that have been decided since we last looked.
+    /// Applies the changes we haven't looked at yet, or refuses them.
     fn evaluate(&mut self, g: GroupId) -> AppResult<Vec<String>> {
-        let active = self.active_members(g);
+        let creator = self.creator(g);
+        let me = self.peer_id();
         let addr = self.node.addr_bytes();
         let mut out = vec![];
         let mut delete_group = None;
@@ -1718,13 +1577,12 @@ impl App {
             .cloned()
             .collect();
         for p in open {
-            let outcome = governance::tally(&p, &st.votes, &active, &st.admins, now());
-            if matches!(outcome, Outcome::Pending { .. }) {
-                continue;
-            }
+            let outcome = decide(&p, &st.admins, creator);
             st.decided.insert(p.body.id);
             if outcome != Outcome::Passed {
-                out.push(format!("Vote {:?}: {}", outcome, describe(&p.body.action)));
+                if p.author == me {
+                    out.push(format!("Not allowed: {}.", describe(&p.body.action)));
+                }
                 continue;
             }
             match p.body.action {
@@ -1739,11 +1597,11 @@ impl App {
                             addr.clone(),
                         )?;
                         out.push(format!(
-                            "Invite approved. Send this one-time ticket to your friend (valid 7 days):\n{}",
+                            "Send this one-time ticket to your friend (valid 7 days):\n{}",
                             invite::encode(&inv)?
                         ));
                     } else {
-                        out.push("Vote passed: invite a new member.".into());
+                        out.push(format!("{} made an invite.", short(&p.author)));
                     }
                 }
                 Action::CreateChannel { ref name } => {
@@ -1787,14 +1645,14 @@ impl App {
                     delete_group = Some((p.clone(), votes));
                 }
                 ref other => out.push(format!(
-                    "Vote passed: {} (takes effect in a later milestone)",
+                    "Not done yet: {} (comes in a later version)",
                     describe(other)
                 )),
             }
         }
         if let Some(evidence) = delete_group {
             let name = self.drop_group(g, Some(evidence));
-            out.push(format!("The group \"{name}\" was deleted by vote."));
+            out.push(format!("The group \"{name}\" was deleted by its creator."));
         }
         Ok(out)
     }
@@ -2001,18 +1859,13 @@ impl App {
             && p.body.group == g
             && matches!(p.body.action, Action::DeleteGroup)
         {
-            // Counted as when it was proposed, by everyone in the group:
-            // stricter than the vote itself, which only counted the
-            // members active then.
-            let mut everyone: BTreeSet<PeerId> = self.roster(g).into_iter().collect();
-            everyone.insert(self.peer_id());
             let admins = self.groups[&g].admins.clone();
-            if governance::tally(&p, &votes, &everyone, &admins, p.body.created_unix)
-                == Outcome::Passed
-            {
+            if decide(&p, &admins, self.creator(g)) == Outcome::Passed {
                 let name = self.drop_group(g, Some((p, votes)));
                 self.save()?;
-                return Ok(vec![format!("The group \"{name}\" was deleted by vote.")]);
+                return Ok(vec![format!(
+                    "The group \"{name}\" was deleted by its creator."
+                )]);
             }
         }
         // Hiding them is what matters; removing them from the keys can fail
@@ -2186,27 +2039,13 @@ impl App {
                 if p.author == sender && p.body.group == g {
                     let st = self.groups.get_mut(&g).ok_or("unknown group")?;
                     if !st.proposals.iter().any(|x| x.body.id == p.body.id) {
-                        out.push(format!(
-                            "[{}] {} proposes to {} — see /proposals, then /vote",
-                            st.name,
-                            short(&p.author),
-                            describe(&p.body.action)
-                        ));
                         st.proposals.push(p);
                     }
                     out.extend(self.evaluate(g)?);
                 }
             }
-            GroupPayload::Vote(v) => {
-                if v.author == sender {
-                    self.groups
-                        .get_mut(&g)
-                        .ok_or("unknown group")?
-                        .votes
-                        .push(v);
-                    out.extend(self.evaluate(g)?);
-                }
-            }
+            // From the vote system before 1.1: nothing counts votes now.
+            GroupPayload::Vote(_) => {}
             GroupPayload::Signal(bytes) => {
                 if let Ok(sig) = postcard::from_bytes::<Signal>(&bytes) {
                     out.extend(self.on_signal(g, sender, sig)?);
@@ -2442,6 +2281,7 @@ impl App {
             &Signal::Screen {
                 quality: Some(q.label()),
                 private,
+                viewers: 0,
             },
             None,
         )?;
@@ -2479,10 +2319,26 @@ impl App {
             &Signal::Screen {
                 quality: None,
                 private: false,
+                viewers: 0,
             },
             None,
         );
         vec!["Stopped sharing your screen.".into()]
+    }
+
+    /// Tells the group how many watch our stream, so their players show it.
+    fn announce_viewers(&mut self, g: GroupId) -> AppResult<()> {
+        if let Some((sg, q, viewers)) = self.media.sharing()
+            && sg == g
+        {
+            let signal = Signal::Screen {
+                quality: Some(q.label()),
+                private: self.share_private,
+                viewers: viewers as u32,
+            };
+            self.send_signal(g, &signal, None)?;
+        }
+        Ok(())
     }
 
     fn watch(&mut self, arg: &str) -> AppResult<Vec<String>> {
@@ -2807,7 +2663,9 @@ impl App {
         if self.media.watching() == Some((g, p)) {
             self.media.stop_watch();
         }
-        self.media.remove_viewer(p);
+        if self.media.remove_viewer(p) {
+            let _ = self.announce_viewers(g);
+        }
         if self.radio.get(&g).is_some_and(|r| r.dj == p) {
             self.radio.remove(&g);
             self.media.set_dj(g, None);
@@ -2856,7 +2714,16 @@ impl App {
                     }
                 }
             }
-            Signal::Screen { quality, private } => {
+            Signal::Screen {
+                quality,
+                private,
+                viewers,
+            } => {
+                if quality.is_some() {
+                    self.screen_viewers.insert(sender, viewers as usize);
+                } else {
+                    self.screen_viewers.remove(&sender);
+                }
                 let screens = self.screens.entry(g).or_default();
                 match quality {
                     Some(q) => {
@@ -2897,8 +2764,9 @@ impl App {
                         "{} is watching your screen.",
                         self.name_of(&sender)
                     ));
-                } else {
-                    self.media.remove_viewer(sender);
+                    self.announce_viewers(g)?;
+                } else if self.media.remove_viewer(sender) {
+                    self.announce_viewers(g)?;
                 }
             }
             Signal::RadioAdd { url } => {
@@ -2965,13 +2833,11 @@ Commands:
   <text>              send a message to the current group
   /create <name>      create a group
   /groups, /use <n>   list groups, switch group
-  /invite             propose an invite (the group votes; you get a ticket when it passes)
-  /proposals          list open votes
-  /vote <n> yes|no    vote on proposal n
+  /invite             make an invite ticket (admins)
   /join <ticket>      join a group with an invite ticket
   /refresh            ask everyone for the latest messages and state now
   /leavegroup         leave the current group (just you)
-  /deletegroup        propose deleting the current group for everyone
+  /deletegroup        delete the current group for everyone (its creator only)
   /members            list members of the current group
   /history            show the current group's messages
   /file <path>        share a file (stored in your encrypted vault)

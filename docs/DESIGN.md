@@ -67,9 +67,14 @@ app (egui UI, worn old-web "zero sugar" theme)
 - Protocol names (ALPN) end in the app's version, e.g. `zerocukru/main/1.0.3`.
   Peers on any other version are refused in the TLS handshake, both ways, so
   every release cuts off all older ones by itself (1.0.1–1.0.2 used `/2`,
-  older builds `/1`). The app checks GitHub releases and updates itself:
-  installed copies run the new MSI, portable copies swap in the new exe and
-  delete the old one.
+  older builds `/1`). The app checks GitHub releases at start and every
+  30 minutes and updates itself, with no switch to turn it off: once no
+  call, stream or watch is running, it downloads the new portable exe,
+  renames the running one aside, puts the new one in its place and
+  restarts. The new copy waits for the old one to exit, then deletes it.
+- **Discovery:** each peer publishes a signed record under its key in the
+  BitTorrent mainline DHT, holding only its home relay's URL, never its IP.
+  Peers look each other up there (n0's DNS lookup with `ZC_N0_LOOKUP=1`).
 - **Only peers whose keys you have accepted can connect** (allowlist). Strangers
   cannot open a connection at all.
 - Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
@@ -121,38 +126,33 @@ app (egui UI, worn old-web "zero sugar" theme)
 - **File expiry**: shared files expire 30 days after sharing; the sharer drops
   them from the vault and nobody can download them anymore.
 
-### 5.4 Governance: voting
-- Actions that need a vote: **invite, kick, create/delete channel, change group
-  rules** (including the history setting).
-- A member publishes a **signed proposal**; members publish **signed votes**,
-  spread via gossip like chat messages. Every peer verifies the tally itself.
-- Passes with a **majority of all active members**; expires after 72 hours.
-- **Admins** (since 1.0.4): a group's creator is an admin; others are made or
-  unmade by vote (`SetAdmin`). An admin's vote weighs 3, and a side holding an
-  admin's vote that reaches 3 and outweighs the other side decides at once.
-  Taking admin away and kicking an admin are protected: they need a real
-  head-count majority, so one admin can't strip another alone. Groups from
-  before 1.0.4 start with no admin.
-- Channel actions: create, rename, delete (the last channel stays), and
-  delete the whole group (`DeleteGroup`).
+### 5.4 Governance: admins
+- Since 1.1 there are no votes. **Admins** run the group: only they make
+  invites, create, rename and delete channels (the last channel stays),
+  and make or unmake other admins.
+- Every change is still a **signed proposal**, spread like chat messages,
+  and every peer checks it itself: an admin's proposal takes effect at once,
+  anyone else's is refused (and refused locally before it is sent).
+- **The creator** is the member at the first leaf of the group's MLS tree,
+  where MLS puts whoever created the group, so every peer agrees on it.
+  Only the creator can delete the group (`DeleteGroup`), and nobody can
+  kick the creator or take their admin away. If the creator has left, any
+  admin may delete it.
 - **Gone groups reach members who were away** (1.0.10): a device that
   deleted or left a group remembers it for 180 days, with the signed
-  proposal and votes when it was deleted, and keeps its members allowed to
-  connect. A member who still has the group asks for catch-up as usual and
-  is told it is gone. With the vote (checked again against all members, as
-  when it was proposed) the group is removed. Without it, the sender counts
-  as having left, and once every other member has, the group is removed.
-  Groups deleted or left before 1.0.10 kept their keys, so they are
-  remembered (without a vote) from the first start of 1.0.10.
-- **Inactive members** (not seen for 30 days) stop counting toward the majority
-  until they return, so idle members cannot block the group.
+  deletion when it was deleted, and keeps its members allowed to connect. A
+  member who still has the group asks for catch-up as usual and is told it
+  is gone. If the deletion checks out (signed by the creator), the group is
+  removed. Otherwise the sender counts as having left, and once every other
+  member has, the group is removed.
+- Votes from older versions are still read from old profiles and ignored.
 - **Instant self-protection:** anyone can mute/block a person for themselves
-  immediately; the vote only decides group-wide removal.
-- **Commit ordering without a server:** after a vote passes, the online member
-  with the **lowest key ID** issues the MLS commit. If two commits collide in the
-  same epoch, every peer keeps the one with the **lower hash** and the losing
-  change is re-issued. The rule is deterministic, so peers converge without
-  coordination.
+  immediately.
+- **Commit ordering without a server:** after a change is accepted, the
+  online member with the **lowest key ID** issues the MLS commit. If two
+  commits collide in the same epoch, every peer keeps the one with the
+  **lower hash** and the losing change is re-issued. The rule is
+  deterministic, so peers converge without coordination.
 
 ---
 

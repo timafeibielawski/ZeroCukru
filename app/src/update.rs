@@ -1,10 +1,12 @@
 //! Updates from the project's GitHub releases. A release only talks to the
 //! very same version (see `zc_net::MAIN_ALPN`), so staying current matters.
 //!
-//! Installed copies download the new installer and run it: it closes the
-//! app, replaces the old version and offers to launch the new one. Portable
-//! copies download the new exe beside themselves, start it, and the new one
-//! deletes the old exe once that has closed.
+//! Updates are not optional: a newer release is fetched in the background
+//! and swapped in without an installer. Windows lets a running exe be
+//! renamed (not overwritten), so the new exe is downloaded beside this one,
+//! this one is renamed aside, the new one takes its name, and the app
+//! restarts into it; the new copy deletes the old exe once it has closed.
+//! Installed and portable copies update the same way.
 //!
 //! Uses Windows' own `curl.exe`. `ZC_UPDATE_FEED` swaps the GitHub address
 //! for another (a `file:///` JSON works), for testing.
@@ -160,37 +162,45 @@ pub fn installed() -> bool {
 /// What applying an update did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Applied {
-    /// The installer is open; it closes this app when it installs.
-    InstallerOpened,
-    /// The new portable exe is running; this one should quit now.
+    /// The new exe is in place and running; this one should quit now.
     Restart,
 }
 
-/// Downloads `r` and hands over to it. Blocking.
+/// The environment variable that tells a new copy which process to wait
+/// for before it starts: only one copy may run at a time.
+pub const WAIT_PID: &str = "ZC_WAIT_PID";
+
+/// Downloads `r`, swaps it in for this exe and starts it. Blocking.
 pub fn apply(r: &Release) -> Result<Applied, String> {
-    if installed() {
-        let asset = r.msi.as_ref().ok_or("that release has no installer")?;
-        let to = std::env::temp_dir().join(&asset.name);
-        download(asset, &to)?;
-        Command::new("msiexec")
-            .arg("/i")
-            .arg(&to)
-            .spawn()
-            .map_err(|e| format!("couldn't open the installer: {e}"))?;
-        return Ok(Applied::InstallerOpened);
-    }
     let asset = r
         .portable
         .as_ref()
-        .ok_or("that release has no portable exe")?;
+        .ok_or("that release has no exe to update to")?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = me.parent().ok_or("no folder for the new exe")?;
-    let to = dir.join(&asset.name);
-    if to == me {
-        return Err("this is already that version".into());
+    let fresh = dir.join(format!("zerocukru-{}.download", r.version));
+    download(asset, &fresh)?;
+    let old = dir.join(format!("zerocukru-replaced-{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&me, &old).map_err(|e| {
+        let _ = std::fs::remove_file(&fresh);
+        format!("couldn't move the old version aside: {e}")
+    })?;
+    if let Err(e) = std::fs::rename(&fresh, &me) {
+        // Put things back as they were.
+        let _ = std::fs::rename(&old, &me);
+        let _ = std::fs::remove_file(&fresh);
+        return Err(format!("couldn't put the new version in place: {e}"));
     }
-    download(asset, &to)?;
-    // The same settings (like --data), plus which exe to clean up.
+    relaunch(Some(&old))?;
+    Ok(Applied::Restart)
+}
+
+/// Starts this exe again with the same settings (like `--data`), to take
+/// over once this process has quit. `replaced`: an old exe for the new copy
+/// to delete.
+pub fn relaunch(replaced: Option<&Path>) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut args: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -200,13 +210,38 @@ pub fn apply(r: &Release) -> Result<Applied, String> {
             args.push(a);
         }
     }
-    Command::new(&to)
-        .args(&args)
-        .arg("--replace")
-        .arg(&me)
-        .spawn()
-        .map_err(|e| format!("couldn't start the new version: {e}"))?;
-    Ok(Applied::Restart)
+    let mut cmd = Command::new(&me);
+    cmd.args(&args).env(WAIT_PID, std::process::id().to_string());
+    if let Some(old) = replaced {
+        cmd.arg("--replace").arg(old);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("couldn't start ZeroCukru again: {e}"))?;
+    Ok(())
+}
+
+/// In a copy started by [`relaunch`]: waits (up to half a minute) for the
+/// copy that started it to quit.
+#[cfg(windows)]
+pub fn wait_for_previous() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let Some(pid) = std::env::var(WAIT_PID)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    else {
+        return;
+    };
+    // SAFETY: plain Win32 calls; the handle is closed before returning.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, 30_000);
+            CloseHandle(h);
+        }
+    }
 }
 
 /// Run by a freshly updated portable copy: deletes the old exe once its

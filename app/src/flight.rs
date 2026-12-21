@@ -125,6 +125,10 @@ const RECOVER_EVERY: Duration = Duration::from_millis(1000);
 /// What share of what the link carries to aim at, leaving room for the
 /// keyframes and the rest of the traffic.
 const AIM: f64 = 0.85;
+/// Late this long while already near the aim: the backlog is not draining.
+const DRAIN_AFTER: Duration = Duration::from_secs(1);
+/// The share of what the link carries to send while a backlog drains.
+const DRAIN_AIM: f64 = 0.6;
 /// How long to remember what the link was seen to carry, and not climb
 /// past it by more than a little.
 const LIMIT_MEMORY: Duration = Duration::from_secs(20);
@@ -216,7 +220,15 @@ impl RateControl {
                         // Frames are late while what was already on its way
                         // drains, even at a bitrate the link carries: only
                         // go down if this one is more than it carries.
-                        if self.rate > target + target / 20 {
+                        // Still late a second on, the backlog is not
+                        // draining: leave the link room to clear it. The
+                        // limit stays where it was, so recovery climbs back
+                        // to the aim once it is clear.
+                        let drain = ((bps * DRAIN_AIM / nominal_bps as f64 * 1000.0) as u32)
+                            .max(self.min);
+                        if now - since >= DRAIN_AFTER && self.rate > drain {
+                            self.rate = drain;
+                        } else if self.rate > target + target / 20 {
                             self.rate = target;
                         }
                     } else {
