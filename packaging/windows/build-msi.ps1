@@ -83,6 +83,11 @@ Invoke-Native 'cargo build' { cargo build --release -p zerocukru }
 
 $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
 $version = ($meta.packages | Where-Object { $_.name -eq 'zerocukru' }).version
+# Windows Installer reads only plain numbers; "1.0.11-beta" became 129.0.0
+# and blocked every later upgrade. Keep "-beta" for tags and file names.
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "The crate version must be plain numbers (like 1.1.0) for the MSI, not '$version'."
+}
 $exe = Join-Path $root 'target\release\zerocukru.exe'
 $cliExe = Join-Path $root 'target\release\zerocukru-cli.exe'
 

@@ -36,10 +36,13 @@
            Scope="perUser"
            Compressed="yes">
 
-    <!-- Installing a new version removes the old one first (one entry in
-         Apps, one set of files), keeping the account in %APPDATA%. -->
-    <MajorUpgrade DowngradeErrorMessage="A newer version of ZeroCukru is already installed."
-                  AllowSameVersionUpgrades="yes" />
+    <!-- Installing removes whatever ZeroCukru is there first (one entry in
+         Apps, one set of files), keeping the account in %APPDATA%. That
+         includes "newer" ones: the 1.0.11-beta MSI carried "1.0.11-beta" as
+         its version, which Windows read as 129.0.0, and refusing downgrades
+         left everyone on it unable to upgrade. The app only ever offers
+         newer releases, so allowing this costs nothing. -->
+    <MajorUpgrade AllowDowngrades="yes" />
 
     <!-- ZeroCukru may be running hidden in the tray; ask it to quit (its tray
          window treats WM_CLOSE as Quit) so its files can be replaced. -->
