@@ -26,12 +26,14 @@ use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
 use tokio::sync::{mpsc, oneshot};
 use zc_core::PeerId;
 
-/// The app's version is part of the protocol name, so only the very same
-/// release connects: QUIC refuses any other in the handshake, both ways,
-/// before any data flows. Every release cuts off all older ones by itself
-/// (1.0.1 and 1.0.2 used a fixed `/2`; 1.0.0 and older `/1`).
-pub const MAIN_ALPN: &[u8] = concat!("zerocukru/main/", env!("CARGO_PKG_VERSION")).as_bytes();
-pub const JOIN_ALPN: &[u8] = concat!("zerocukru/join/", env!("CARGO_PKG_VERSION")).as_bytes();
+/// The protocol's name, checked in the QUIC handshake: a peer with another
+/// name is refused before any data flows. It is fixed at 1.1.0's name, so
+/// 1.1.0 and every later release talk to each other; what a later release
+/// adds, earlier ones skip (new messages go at the end of their enums).
+/// Releases up to 1.0.11 put their own version here and stay cut off
+/// (1.0.1 and 1.0.2 used `/2`; 1.0.0 and older `/1`).
+pub const MAIN_ALPN: &[u8] = b"zerocukru/main/1.1.0";
+pub const JOIN_ALPN: &[u8] = b"zerocukru/join/1.1.0";
 /// The version peers must run, as people read it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Upper bound on one message; larger data (files) goes through blob transfer.
@@ -75,8 +77,8 @@ fn connect_err(e: impl std::fmt::Display) -> Error {
     // TLS alert 120: they don't speak our protocol number (see MAIN_ALPN).
     if text.contains("error 120") || text.contains("known protocol") {
         Error::Net(format!(
-            "they run a different ZeroCukru version; only {VERSION} talks to {VERSION}, \
-             so both of you need the newest one"
+            "they run a ZeroCukru older than 1.1.0; versions from 1.1.0 on talk to each \
+             other, so they need to update (you run {VERSION})"
         ))
     } else {
         Error::Net(text)
@@ -178,19 +180,6 @@ fn peer_of(key: PublicKey) -> PeerId {
     PeerId(*key.as_bytes())
 }
 
-/// QUIC settings: iroh's own, with BBR in place of Cubic. Cubic reads every
-/// lost packet as a full link, so the random loss of Wi-Fi keeps it at a
-/// fraction of what the link carries; BBR goes by measured delivery rate
-/// and round trip instead. `ZC_CUBIC=1` keeps Cubic, for comparison.
-fn transport() -> iroh::endpoint::QuicTransportConfig {
-    let b = iroh::endpoint::QuicTransportConfig::builder();
-    if std::env::var("ZC_CUBIC").as_deref() == Ok("1") {
-        return b.build();
-    }
-    b.congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()))
-        .build()
-}
-
 fn key_of(peer: PeerId) -> Result<PublicKey> {
     PublicKey::from_bytes(&peer.0).map_err(|_| Error::BadAddress)
 }
@@ -200,23 +189,17 @@ impl Node {
     /// id equals our [`PeerId`].
     pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
         let builder = |port: Option<u16>| -> Result<_> {
-            let b = if config.use_relays && std::env::var("ZC_N0_LOOKUP").as_deref() == Ok("1") {
-                // n0's DNS lookup, for comparison.
+            let b = if config.use_relays {
+                // The pipeline from before 1.1.0: n0's DNS lookup, iroh's
+                // own congestion control (Cubic). 1.1.0 tried BBR and the
+                // DHT alone and lost more packets. The DHT stays as a second
+                // lookup, because 1.1.0 copies publish only there.
                 Endpoint::builder(presets::N0)
-            } else if config.use_relays {
-                // Peers are found through the BitTorrent DHT, run by nobody
-                // in particular. Only our home relay's address is published
-                // there, never our IP; the relay then sets up the direct
-                // link and carries traffic only when one can't be made.
-                Endpoint::builder(presets::Minimal)
                     .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
-                    .relay_mode(RelayMode::Default)
             } else {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             };
-            let b = b
-                .secret_key(SecretKey::from_bytes(secret))
-                .transport_config(transport());
+            let b = b.secret_key(SecretKey::from_bytes(secret));
             if let Some(only) = config.bind_only {
                 return Ok(b
                     .clear_ip_transports()
@@ -772,7 +755,7 @@ mod tests {
     }
 
     /// Two nodes on the real internet find each other by peer id alone,
-    /// through the DHT. `ZC_N0_LOOKUP=1` runs the same through n0's DNS.
+    /// through n0's DNS or the DHT.
     /// `cargo test --release -p zc-net found_through_lookup -- --ignored --nocapture`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
@@ -821,7 +804,7 @@ mod tests {
         let old_addr = postcard::to_allocvec(&old.endpoint().addr()).unwrap();
         let err = new.request_join(&old_addr, b"hi").await.unwrap_err();
         assert!(
-            err.to_string().contains("different ZeroCukru version"),
+            err.to_string().contains("older than 1.1.0"),
             "{err}"
         );
         // Old to new, on every old protocol: refused too.

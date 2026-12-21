@@ -22,7 +22,7 @@ pub use device::{
     Audio, AudioSettings, DeviceChoice, DeviceInfo, VoiceEffects, input_devices, output_devices,
 };
 pub use jitter::{JitterBuffer, JitterConfig, JitterStats};
-pub use mixer::{Mixer, TrackKey, TrackKind};
+pub use mixer::{Mixer, TrackKey, TrackKind, seats};
 pub use opus::{Decoder, Encoder, FRAME, Mode, SAMPLE_RATE};
 
 #[derive(Debug, thiserror::Error)]

@@ -70,13 +70,14 @@ Every PC has an address that is its public key, not an IP. To reach a friend,
 the app has to find out where that key is right now, which changes whenever
 they move between home, work or a phone hotspot.
 
-ZeroCukru looks it up in the **BitTorrent mainline DHT**, the same
-worldwide, serverless directory that torrent clients use. Millions of
-computers each hold a small part of it, so no one owns it and it can't be
-switched off. Each PC publishes a small signed record under its key. The
-record holds the address of the relay it is reachable through, never its
-own IP. In our test, two fresh PCs found each other from the key alone in
-2.8 seconds.
+ZeroCukru looks it up two ways: through n0's address lookup (the one iroh
+ships with), and in the **BitTorrent mainline DHT**, the same worldwide,
+serverless directory that torrent clients use. Millions of computers each
+hold a small part of the DHT, so no one owns it and it can't be switched
+off. Each PC publishes a small signed record under its key. The record
+holds the address of the relay it is reachable through, never its own IP.
+In our test, two fresh PCs found each other through the DHT alone in 2.8
+seconds.
 
 ### Connecting directly
 
@@ -100,19 +101,21 @@ can run their own instead.
 | Screen sharing | H.264 on the graphics card (or the CPU), split into datagrams, encrypted per frame |
 | Files | BLAKE3-checked pieces at lower priority, so they never slow a call |
 
-Only peers running the same version can talk: the version is part of the
-protocol name. That's why updates are automatic. A PC that missed an update
-would be cut off from its friends.
+Every version from 1.1.0 on talks to every other: the protocol name stays
+at 1.1.0's, and what a newer version adds, an older one skips. Versions up
+to 1.0.11 used their own version as the protocol name, so they only talk to
+themselves. Updates are still automatic, so everyone gets new features.
 
 ## Research and findings
 
 These are things we learned while building it, most of them by measuring.
 
-**The network library had to change how it backs off.** QUIC normally uses
-Cubic congestion control, which treats every lost packet as a sign of
-overload and cuts the sending rate. On home Wi-Fi a little loss is normal,
-so streams starved. We switched to **BBR**, which measures the real bandwidth
-and delay instead:
+**BBR looked better on paper than at home.** QUIC normally uses Cubic
+congestion control, which treats every lost packet as a sign of overload
+and cuts the sending rate. On simulated lossy links **BBR**, which measures
+the real bandwidth and delay instead, did far better, so 1.1.0 used it.
+Between real PCs it lost more packets, so later versions went back to Cubic
+and the pre-1.1.0 network setup:
 
 | Simulated link | Cubic | BBR |
 |---|---|---|

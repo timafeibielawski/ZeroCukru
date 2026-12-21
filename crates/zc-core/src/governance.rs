@@ -45,6 +45,11 @@ pub enum Action {
     },
     /// Remove the group from every member's PC.
     DeleteGroup,
+    /// Give the group a new name. Kept last: older versions can't read it
+    /// and skip it, but still read every action before it.
+    RenameGroup {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

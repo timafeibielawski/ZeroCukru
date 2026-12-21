@@ -246,6 +246,11 @@ enum Signal {
     /// `Profile`, it does not mean I just came online, so nobody forgets
     /// what I am doing.
     StateQuery,
+    /// From a streamer, after `Screen`: the stream started `secs` ago, so
+    /// players count its length from its start. Older versions ignore it.
+    ScreenSince {
+        secs: u64,
+    },
 }
 
 /// The radio as others see it.
@@ -321,6 +326,8 @@ pub struct App {
     screens: HashMap<GroupId, BTreeMap<PeerId, (String, bool)>>,
     /// How many watch each member's stream, as they last announced.
     screen_viewers: HashMap<PeerId, usize>,
+    /// When each member's stream (ours too) started, as near as we know.
+    screen_since: HashMap<PeerId, std::time::Instant>,
     /// Our own share is for people in the call only.
     share_private: bool,
     radio: HashMap<GroupId, RadioInfo>,
@@ -385,6 +392,8 @@ pub struct MemberView {
     /// Their share is only for people in the call.
     pub sharing_private: bool,
     pub admin: bool,
+    /// When their stream started, while they stream.
+    pub live_since: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -440,6 +449,18 @@ fn general(g: GroupId) -> ChannelId {
 }
 
 /// Channel names as Discord writes them: lowercase, dashes for spaces.
+/// Group names are short: they head the chat in big letters.
+pub const GROUP_NAME_MAX: usize = 10;
+
+fn group_name(name: &str) -> AppResult<String> {
+    let n: String = name.trim().chars().take(GROUP_NAME_MAX).collect();
+    let n = n.trim().to_string();
+    if n.is_empty() {
+        return Err("a group needs a name".into());
+    }
+    Ok(n)
+}
+
 fn channel_name(name: &str) -> AppResult<String> {
     let n: String = name
         .trim()
@@ -510,6 +531,7 @@ fn describe(action: &Action) -> String {
             format!("take admin from {}", short(peer))
         }
         Action::DeleteGroup => "delete this group for everyone".into(),
+        Action::RenameGroup { name } => format!("rename the group to \"{name}\""),
         Action::SetHistorySharing { enabled, .. } => format!(
             "set history sharing {}",
             if *enabled { "on" } else { "off" }
@@ -623,6 +645,7 @@ impl App {
             voice: HashMap::new(),
             screens: HashMap::new(),
             screen_viewers: HashMap::new(),
+            screen_since: HashMap::new(),
             share_private: false,
             radio: HashMap::new(),
             radio_host: None,
@@ -775,6 +798,9 @@ impl App {
                 },
                 sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
                 admin: admins.contains(p),
+                live_since: screens
+                    .and_then(|s| s.get(p))
+                    .and_then(|_| self.screen_since.get(p).copied()),
             })
             .collect();
         snap.radio = match &self.radio_host {
@@ -1125,6 +1151,11 @@ impl App {
             "invite" => self.propose_invite()?,
             "channel" => self.channel_cmd(rest)?,
             "admin" => self.admin_cmd(rest)?,
+            "renamegroup" => {
+                let g = self.current()?;
+                let name = group_name(rest)?;
+                self.propose(g, Action::RenameGroup { name })?
+            }
             "deletegroup" => {
                 let g = self.current()?;
                 self.propose(g, Action::DeleteGroup)?
@@ -1172,7 +1203,12 @@ impl App {
     }
 
     fn create_group(&mut self, name: &str) -> AppResult<Vec<String>> {
-        let name = if name.is_empty() { "friends" } else { name };
+        let name = if name.trim().is_empty() {
+            "friends".to_string()
+        } else {
+            group_name(name)?
+        };
+        let name = name.as_str();
         let g = self.mls.create_group()?;
         let st = GroupState {
             name: name.into(),
@@ -1427,6 +1463,7 @@ impl App {
                 },
                 Some(to),
             )?;
+            self.send_screen_since(g, Some(to))?;
         }
         if let Some(h) = &self.radio_host
             && h.group == g
@@ -1611,6 +1648,10 @@ impl App {
                         .entry((g, p.body.id))
                         .or_insert_with(|| ChannelLog::new(p.body.id));
                     out.push(format!("Channel #{name} created."));
+                }
+                Action::RenameGroup { ref name } => {
+                    out.push(format!("The group \"{}\" is now \"{name}\".", st.name));
+                    st.name = name.clone();
                 }
                 Action::RenameChannel { channel, ref name } => {
                     if let Some(n) = st.channels.get_mut(&channel) {
@@ -2276,6 +2317,7 @@ impl App {
             .entry(g)
             .or_default()
             .insert(me, (q.label(), private));
+        self.screen_since.insert(me, std::time::Instant::now());
         self.send_signal(
             g,
             &Signal::Screen {
@@ -2285,6 +2327,7 @@ impl App {
             },
             None,
         )?;
+        self.send_screen_since(g, None)?;
         let what = match source {
             Source::Window(_) => "a window",
             _ => "your screen",
@@ -2314,6 +2357,7 @@ impl App {
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&me);
         }
+        self.screen_since.remove(&me);
         let _ = self.send_signal(
             g,
             &Signal::Screen {
@@ -2337,6 +2381,17 @@ impl App {
                 viewers: viewers as u32,
             };
             self.send_signal(g, &signal, None)?;
+            self.send_screen_since(g, None)?;
+        }
+        Ok(())
+    }
+
+    /// Tells how long ago our stream started (see `Signal::ScreenSince`).
+    fn send_screen_since(&mut self, g: GroupId, to: Option<PeerId>) -> AppResult<()> {
+        let me = self.peer_id();
+        if let Some(at) = self.screen_since.get(&me) {
+            let secs = at.elapsed().as_secs();
+            self.send_signal(g, &Signal::ScreenSince { secs }, to)?;
         }
         Ok(())
     }
@@ -2689,6 +2744,14 @@ impl App {
                 }
             }
             Signal::StateQuery => self.send_state(g, sender)?,
+            Signal::ScreenSince { secs } => {
+                if self.screens.get(&g).is_some_and(|s| s.contains_key(&sender)) {
+                    let at = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(secs))
+                        .unwrap_or_else(std::time::Instant::now);
+                    self.screen_since.insert(sender, at);
+                }
+            }
             Signal::Voice { on } => {
                 let set = self.voice.entry(g).or_default();
                 let changed = if on {
@@ -2721,8 +2784,13 @@ impl App {
             } => {
                 if quality.is_some() {
                     self.screen_viewers.insert(sender, viewers as usize);
+                    // Until they say when it started (older versions don't).
+                    self.screen_since
+                        .entry(sender)
+                        .or_insert_with(std::time::Instant::now);
                 } else {
                     self.screen_viewers.remove(&sender);
+                    self.screen_since.remove(&sender);
                 }
                 let screens = self.screens.entry(g).or_default();
                 match quality {
@@ -2831,7 +2899,8 @@ impl App {
 const HELP: &str = "\
 Commands:
   <text>              send a message to the current group
-  /create <name>      create a group
+  /create <name>      create a group (names are up to 10 characters)
+  /renamegroup <name> rename the current group (admins)
   /groups, /use <n>   list groups, switch group
   /invite             make an invite ticket (admins)
   /join <ticket>      join a group with an invite ticket

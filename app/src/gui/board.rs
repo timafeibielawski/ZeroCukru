@@ -55,14 +55,14 @@ pub fn masonry(
 }
 
 /// Paints a picture pin filling `rect`, with its shadow.
-pub fn paint(ctx: &egui::Context, painter: &Painter, rect: Rect, art: Art) {
+pub fn paint(_ctx: &egui::Context, painter: &Painter, rect: Rect, art: Art) {
     painter.add(theme::pin_shadow(rect, false));
     let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     match art {
         Art::Cover => cover(&p, rect),
         Art::Pomegranate => pomegranate_pin(&p, rect),
         Art::Poster => poster(&p, rect),
-        Art::Can => can_pin(ctx, &p, rect),
+        Art::Can => can_pin(&p, rect),
     }
 }
 
@@ -587,7 +587,7 @@ fn poster(p: &Painter, rect: Rect) {
 
 // ---- the soda can ---------------------------------------------------------------------
 
-fn can_pin(ctx: &egui::Context, p: &Painter, rect: Rect) {
+fn can_pin(p: &Painter, rect: Rect) {
     p.rect_filled(rect, PIN_RADIUS, Color32::from_rgb(28, 12, 24));
     p.add(theme::glow(
         rect.center(),
@@ -599,12 +599,7 @@ fn can_pin(ctx: &egui::Context, p: &Painter, rect: Rect) {
         rect.center() - vec2(0.0, rect.height() * 0.06),
         Vec2::splat(side),
     );
-    p.image(
-        theme::textures(ctx).can.id(),
-        can,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    theme::paint_can(p, can, None);
     // Fizz.
     for i in 0..9u32 {
         let at = pos2(

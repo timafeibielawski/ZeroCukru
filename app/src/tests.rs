@@ -225,6 +225,15 @@ async fn channels_admins_and_deleting_a_group() {
     alice.cmd("/channel rename arcade").await;
     bob.expect("#board-games is now #arcade").await;
 
+    // Only admins rename the group; names stop at 10 characters.
+    let err = bob.cmd_err("/renamegroup club").await;
+    assert!(err.contains("Only admins"), "{err}");
+    alice.cmd("/renamegroup night owls club").await;
+    bob.until("group renamed", |s| {
+        s.groups.iter().any(|g| g.name == "night owls")
+    })
+    .await;
+
     // Channels and admins survive a restart.
     alice.app.lock().await.shutdown().await;
     tokio::time::sleep(Duration::from_millis(300)).await;

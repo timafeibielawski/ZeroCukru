@@ -1,6 +1,6 @@
 //! Gives the Windows app its icon.
 //!
-//! `assets/icon.res` is a compiled resource made by `assets/make_icon.py`.
+//! `assets/icon.res` is a compiled resource made by `assets/make_can_icon.py`.
 //! The MSVC linker takes `.res` files as plain inputs, so no resource
 //! compiler or extra build dependency is needed.
 

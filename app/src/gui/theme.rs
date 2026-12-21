@@ -22,9 +22,9 @@ use egui::{
 };
 
 /// Behind everything.
-pub const INK: Color32 = Color32::from_rgb(8, 7, 8);
+pub const INK: Color32 = Color32::from_rgb(11, 10, 12);
 /// A pin on the board: cards, panels' contents.
-pub const PIN: Color32 = Color32::from_rgb(16, 14, 16);
+pub const PIN: Color32 = Color32::from_rgb(23, 21, 25);
 pub const RAISED: Color32 = Color32::from_rgb(38, 34, 40);
 pub const DIALOG: Color32 = Color32::from_rgb(25, 22, 27);
 pub const LINE: Color32 = Color32::from_rgb(54, 48, 56);
@@ -33,22 +33,22 @@ pub const HEADING: Color32 = Color32::from_rgb(251, 247, 241);
 pub const MUTED: Color32 = Color32::from_rgb(158, 148, 154);
 /// Ivory paper.
 pub const PAPER: Color32 = Color32::from_rgb(243, 237, 228);
-/// Neon magenta.
-pub const ACCENT: Color32 = Color32::from_rgb(150, 18, 138);
-pub const ACCENT_HOT: Color32 = Color32::from_rgb(207, 55, 182);
-pub const ACCENT_DEEP: Color32 = Color32::from_rgb(110, 20, 98);
+/// Crimson, as before 1.1.0.
+pub const ACCENT: Color32 = Color32::from_rgb(208, 22, 60);
+pub const ACCENT_HOT: Color32 = Color32::from_rgb(232, 46, 82);
+pub const ACCENT_DEEP: Color32 = Color32::from_rgb(160, 14, 44);
 pub const ON_ACCENT: Color32 = Color32::WHITE;
-/// Magenta that reads as text on black: links, small accents.
-pub const ROSE: Color32 = Color32::from_rgb(226, 120, 214);
+/// Pink that reads as text on black: links, small accents.
+pub const ROSE: Color32 = Color32::from_rgb(255, 118, 146);
 pub const PLUM: Color32 = Color32::from_rgb(48, 16, 38);
 pub const GOLD: Color32 = Color32::from_rgb(210, 172, 96);
 /// Selected rows and selected text: dark enough for white text.
-pub const SELECTED: Color32 = Color32::from_rgb(96, 20, 86);
+pub const SELECTED: Color32 = Color32::from_rgb(112, 18, 44);
 pub const ERROR: Color32 = Color32::from_rgb(255, 110, 124);
-pub const DANGER: Color32 = Color32::from_rgb(150, 16, 70);
+pub const DANGER: Color32 = Color32::from_rgb(150, 16, 42);
 pub const TALKING: Color32 = Color32::from_rgb(98, 214, 140);
 pub const QUIET: Color32 = Color32::from_rgb(72, 64, 72);
-pub const MINE_FILL: Color32 = Color32::from_rgb(57, 18, 39);
+pub const MINE_FILL: Color32 = Color32::from_rgb(76, 18, 40);
 
 /// Corner radius of pins.
 /// Boxes are nearly square, as web pages were.
@@ -56,9 +56,9 @@ pub const PIN_RADIUS: u8 = 3;
 /// Buttons and text boxes.
 pub const PILL: u8 = 3;
 /// The thin light line around boxes and buttons.
-pub const TRIM: Color32 = Color32::from_rgb(120, 100, 114);
+pub const TRIM: Color32 = Color32::from_rgb(122, 98, 56);
 /// The neon line around the stream player and along the bars.
-pub const NEON: Color32 = Color32::from_rgb(200, 104, 198);
+pub const NEON: Color32 = Color32::from_rgb(236, 72, 104);
 
 /// Jewel tones for people; bright enough for a name on black and dark enough
 /// for a white initial.
@@ -89,6 +89,9 @@ pub mod icon {
     pub const HANG_UP: char = '\u{E778}';
     pub const SCREEN: char = '\u{E7F4}';
     pub const STOP: char = '\u{E71A}';
+    pub const PLAY: char = '\u{E768}';
+    pub const PAUSE: char = '\u{E769}';
+    pub const MUSIC: char = '\u{E8D6}';
     pub const COPY: char = '\u{E8C8}';
     pub const CLOSE: char = '\u{E711}';
     pub const LOCK: char = '\u{E72E}';
@@ -155,8 +158,8 @@ pub fn have_kana() -> bool {
     HAVE_KANA.load(Ordering::Relaxed)
 }
 
-/// "Zero sugar", which is what the name means.
-pub const KANA: &str = "ゼロシュガー";
+/// The name in katakana, as it reads: "ze-ro-ku-ku-ru".
+pub const KANA: &str = "ゼロククル";
 
 pub fn apply(ctx: &egui::Context) {
     load_fonts(ctx);
@@ -366,8 +369,6 @@ pub fn icon_or(icon: char, fallback: &str) -> String {
 
 #[derive(Clone)]
 pub struct Textures {
-    /// The app icon: a zero-sugar soda can.
-    pub can: TextureHandle,
     /// The eye and rose of the art column.
     pub eye: TextureHandle,
 }
@@ -386,22 +387,20 @@ pub fn textures(ctx: &egui::Context) -> Textures {
     if let Some(t) = ctx.data(|d| d.get_temp::<Textures>(id)) {
         return t;
     }
-    let can = ctx.load_texture(
-        "can",
-        ColorImage::from_rgba_unmultiplied(
-            [128, 128],
-            include_bytes!("../../assets/icon-128.rgba"),
-        ),
-        TextureOptions::LINEAR,
-    );
     let eye = image::load_from_memory(include_bytes!("../../assets/eye.png"))
         .map(|i| {
-            let i = i.to_rgba8();
+            let mut i = i.to_rgba8();
+            // The art is magenta; turn it to the theme's crimson.
+            for px in i.pixels_mut() {
+                let [r, _, b, a] = px.0;
+                let l = r.max(b) as f32;
+                px.0 = [l as u8, (l * 0.11) as u8, (l * 0.29) as u8, a];
+            }
             ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], &i)
         })
         .unwrap_or_else(|_| ColorImage::filled([1, 1], PIN));
     let eye = ctx.load_texture("eye", eye, TextureOptions::LINEAR);
-    let t = Textures { can, eye };
+    let t = Textures { eye };
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
 }
@@ -434,7 +433,7 @@ pub fn backdrop(_ctx: &egui::Context, painter: &Painter, rect: Rect) {
     painter.add(glow(
         rect.right_bottom() + vec2(-rect.width() * 0.2, 0.0),
         size * 0.6,
-        Color32::from_rgba_unmultiplied(110, 18, 100, 40),
+        Color32::from_rgba_unmultiplied(110, 14, 36, 40),
     ));
 }
 
@@ -714,17 +713,85 @@ pub fn section(ui: &mut Ui, title: &str) {
     );
 }
 
-/// The ZeroCukru mark: the soda can.
+/// The ZeroCukru mark: a tilted comic-style soda can with a 0 on its label.
 pub fn logo(ui: &mut Ui, size: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let can = textures(ui.ctx()).can;
-    ui.painter().image(
-        can.id(),
-        rect,
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
-    );
+    paint_can(ui.painter(), rect, None);
     resp
+}
+
+/// Draws the can in `rect`. With `tint`, every part is that one colour, for
+/// the smeared copies of a bad tape.
+pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
+    let size = rect.width().min(rect.height());
+    let (w, h) = (size * 0.58, size * 0.86);
+    let c = rect.center();
+    let angle: f32 = 0.13;
+    let (sin, cos) = angle.sin_cos();
+    // From can coordinates (-0.5..0.5 of its width and height) to the screen.
+    let at = |x: f32, y: f32| {
+        let (x, y) = (x * w, y * h);
+        c + vec2(x * cos - y * sin, x * sin + y * cos)
+    };
+    let col = |c: Color32| tint.unwrap_or(c);
+    let outline = col(Color32::from_rgb(10, 6, 8));
+    let body = col(ACCENT_HOT);
+    let shade = col(ACCENT_DEEP);
+    let label = col(Color32::from_rgb(14, 8, 10));
+    let shine = col(ROSE);
+    let line = (size * 0.06).max(1.2);
+
+    // The body: a neck that widens to the shoulders, then square sides with
+    // rounded feet. Convex, so one polygon each.
+    let shape = |grow: f32| -> Vec<egui::Pos2> {
+        let g = grow / w;
+        let gy = grow / h;
+        [
+            (-0.40 - g, -0.5 - gy),
+            (0.40 + g, -0.5 - gy),
+            (0.5 + g, -0.40),
+            (0.5 + g, 0.42),
+            (0.42 + g, 0.5 + gy),
+            (-0.42 - g, 0.5 + gy),
+            (-0.5 - g, 0.42),
+            (-0.5 - g, -0.40),
+        ]
+        .iter()
+        .map(|&(x, y)| at(x, y))
+        .collect()
+    };
+    p.add(Shape::convex_polygon(shape(line), outline, Stroke::NONE));
+    p.add(Shape::convex_polygon(shape(0.0), body, Stroke::NONE));
+    // Shadow down the left side, as a comic shades a cylinder.
+    p.add(Shape::convex_polygon(
+        vec![at(-0.5, -0.40), at(-0.34, -0.40), at(-0.34, 0.46), at(-0.42, 0.5), at(-0.5, 0.42)],
+        shade,
+        Stroke::NONE,
+    ));
+    // The shine down the right.
+    p.add(Shape::convex_polygon(
+        vec![at(0.28, -0.36), at(0.36, -0.36), at(0.36, 0.40), at(0.28, 0.40)],
+        shine,
+        Stroke::NONE,
+    ));
+    // The lid and the rims.
+    let thin = Stroke::new(line * 0.7, outline);
+    p.line_segment([at(-0.45, -0.40), at(0.45, -0.40)], thin);
+    p.line_segment([at(-0.30, -0.46), at(0.30, -0.46)], thin);
+    p.line_segment([at(-0.47, 0.42), at(0.47, 0.42)], thin);
+    // The dark label, and the 0 on it.
+    p.add(Shape::convex_polygon(
+        vec![at(-0.40, -0.27), at(0.40, -0.27), at(0.40, 0.32), at(-0.40, 0.32)],
+        label,
+        Stroke::NONE,
+    ));
+    let font = FontId::new(h * 0.62, masthead());
+    let galley = p.layout_no_wrap("0".into(), font, body);
+    let pos = at(0.0, 0.025) - galley.size() / 2.0;
+    p.add(
+        TextShape::new(pos, galley, body)
+            .with_angle_and_anchor(angle + 0.18, Align2::CENTER_CENTER),
+    );
 }
 
 /// "ZEROCUKRU" in the masthead face, with the katakana under it.
@@ -745,18 +812,16 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
         Sense::hover(),
     );
     let p = ui.painter();
-    // Extruded, as headline art was: crimson going down to plum, a gold
-    // edge, then the ivory face.
+    // A neon drop shadow: magenta going down to plum, then the face.
     let steps = depth.ceil() as usize;
     for k in (1..=steps).rev() {
         let t = k as f32 / steps as f32;
         p.galley(
             rect.min + vec2(k as f32, k as f32),
             galley.clone(),
-            lerp_color(ACCENT, PLUM, t),
+            lerp_color(ACCENT_HOT, PLUM, t),
         );
     }
-    p.galley(rect.min + vec2(0.6, 0.6), galley.clone(), GOLD);
     p.galley(rect.min, galley.clone(), HEADING);
     if kana {
         let k = tracked(
@@ -811,6 +876,57 @@ pub fn avatar(ui: &mut Ui, name: &str, size: f32, talking: bool) -> Response {
         p.circle_stroke(c, r + 2.0, Stroke::new(2.5, TALKING));
     }
     resp
+}
+
+/// The red ring around a member who is streaming.
+pub fn live_ring(p: &egui::Painter, face: Rect) {
+    let r = face.width() / 2.0 + 3.5;
+    p.circle_stroke(face.center(), r, Stroke::new(2.5, LIVE_RED));
+}
+
+pub const LIVE_RED: Color32 = Color32::from_rgb(232, 44, 56);
+
+/// An audio file playing on the player: its name on a quiet screen, and a
+/// row of level bars that dance while it plays.
+pub fn audio_screen(p: &egui::Painter, rect: Rect, title: &str, playing: bool, time: f64) {
+    snow(p, rect, time, 0.03);
+    let c = rect.center();
+    p.text(
+        c - vec2(0.0, 34.0),
+        Align2::CENTER_CENTER,
+        icon_or(icon::MUSIC, "\u{266A}"),
+        FontId::proportional(34.0),
+        ACCENT,
+    );
+    p.text(
+        c + vec2(0.0, 8.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::new(18.0, serif()),
+        HEADING,
+    );
+    let bars = 24;
+    let bw = 6.0;
+    let gap = 4.0;
+    let total = bars as f32 * (bw + gap) - gap;
+    let base = c + vec2(-total / 2.0, 64.0);
+    for i in 0..bars {
+        let h = if playing {
+            let t = time * 7.0 + i as f64 * 0.7;
+            6.0 + 22.0 * (((t.sin() * 0.5 + 0.5) * (t * 0.37).cos().abs()) as f32)
+        } else {
+            3.0
+        };
+        let x = base.x + i as f32 * (bw + gap);
+        p.rect_filled(
+            Rect::from_min_max(pos2(x, base.y - h), pos2(x + bw, base.y)),
+            1.0,
+            Color32::from_rgba_unmultiplied(232, 46, 82, 170),
+        );
+    }
+    if !playing {
+        osd(p, rect.min + vec2(28.0, 30.0), Align2::LEFT_CENTER, "LOADING", 15.0);
+    }
 }
 
 /// The main action: a red pill with white text.
@@ -1144,12 +1260,10 @@ pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
     *pos = pos.clamp(rect.min, max.max(rect.min));
     let at = Rect::from_min_size(*pos, size);
     let p = ui.painter_at(rect);
-    let can = textures(ui.ctx()).can;
     let time = ui.input(|i| i.time);
     // A bad tape smears the colours apart, more during a tracking glitch.
     let glitch = (time * 0.7).fract() < 0.04;
     let split = if glitch { 5.0 } else { 2.0 } + (time * 9.0).sin() as f32 * 0.6;
-    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let font = FontId::new(20.0, masthead());
     for (off, tint) in [
         (-split, Color32::from_rgba_unmultiplied(255, 0, 70, 120)),
@@ -1157,7 +1271,7 @@ pub fn bouncing_logo(ui: &mut Ui, rect: Rect, state: &mut (Pos2, Vec2)) {
         (0.0, Color32::WHITE),
     ] {
         let icon = Rect::from_min_size(at.min + vec2(off, 0.0), Vec2::splat(size.y));
-        p.image(can.id(), icon, uv, tint);
+        paint_can(&p, icon, (off != 0.0).then_some(tint));
         let color = if off == 0.0 { NEON } else { tint };
         p.text(
             pos2(icon.right() + 6.0, at.center().y),
@@ -1205,26 +1319,63 @@ pub fn snow(p: &egui::Painter, rect: Rect, time: f64, strength: f32) {
 /// shadow.
 pub fn osd(p: &egui::Painter, at: Pos2, align: egui::Align2, text: &str, size: f32) {
     let font = FontId::monospace(size);
-    p.text(at + vec2(2.0, 2.0), align, text, font.clone(), Color32::from_black_alpha(200));
-    p.text(at, align, text, font, Color32::from_rgb(170, 255, 170));
+    p.text(at + vec2(2.0, 2.0), align, text, font.clone(), Color32::from_black_alpha(140));
+    p.text(at, align, text, font, OSD_GREEN);
+}
+
+/// The VCR's green, see-through so it sits on the picture, not over it.
+const OSD_GREEN: Color32 = Color32::from_rgba_premultiplied(102, 153, 102, 153);
+
+/// The VCR readout in the picture's corners: PLAY and how long the stream
+/// has run, or STOP and zeros with nothing on.
+pub fn tape_counter(p: &egui::Painter, rect: Rect, secs: Option<u64>, time: f64) {
+    let at = rect.min + vec2(28.0, 30.0);
+    match secs {
+        Some(_) => {
+            if (time * 1.2).fract() < 0.6 {
+                p.add(egui::Shape::convex_polygon(
+                    vec![at + vec2(0.0, -7.0), at + vec2(0.0, 7.0), at + vec2(11.0, 0.0)],
+                    OSD_GREEN,
+                    Stroke::NONE,
+                ));
+            }
+            osd(p, at + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, "PLAY", 15.0);
+        }
+        None => {
+            p.rect_filled(
+                Rect::from_center_size(at + vec2(5.0, 0.0), Vec2::splat(11.0)),
+                0.0,
+                OSD_GREEN,
+            );
+            osd(p, at + vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, "STOP", 15.0);
+        }
+    }
+    let n = secs.unwrap_or(0);
+    osd(
+        p,
+        pos2(rect.left() + 28.0, rect.bottom() - 28.0),
+        egui::Align2::LEFT_CENTER,
+        &format!("SP  {}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60),
+        13.0,
+    );
 }
 
 /// The idle screen's tape and tube: snow, scanlines, a rolling tracking
 /// band with colour fringes, a dark vignette and the VCR's readout.
 pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
-    snow(p, rect, time, 0.18);
+    snow(p, rect, time, 0.07);
     // The tracking band rolls down the picture.
     let band_h = 22.0;
     let y = rect.top() + ((time * 0.18).fract() as f32) * (rect.height() + band_h) - band_h;
     let band = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), band_h))
         .intersect(rect);
     if band.is_positive() {
-        p.rect_filled(band, 0.0, Color32::from_white_alpha(10));
-        snow(p, band, time + 0.5, 0.6);
+        p.rect_filled(band, 0.0, Color32::from_white_alpha(4));
+        snow(p, band, time + 0.5, 0.25);
         for (dy, c) in [
-            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 70)),
-            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 50)),
-            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 70)),
+            (0.0, Color32::from_rgba_unmultiplied(255, 40, 90, 30)),
+            (2.0, Color32::from_rgba_unmultiplied(60, 255, 120, 20)),
+            (4.0, Color32::from_rgba_unmultiplied(60, 140, 255, 30)),
         ] {
             let ly = band.top() + dy;
             if ly < rect.bottom() {
@@ -1235,7 +1386,7 @@ pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
     // Scanlines.
     let mut sy = rect.top();
     while sy < rect.bottom() {
-        p.hline(rect.x_range(), sy, Stroke::new(1.0, Color32::from_black_alpha(90)));
+        p.hline(rect.x_range(), sy, Stroke::new(1.0, Color32::from_black_alpha(40)));
         sy += 3.0;
     }
     // The tube's dark corners.
@@ -1244,38 +1395,19 @@ pub fn crt_idle(p: &egui::Painter, rect: Rect, time: f64) {
         p.rect_stroke(
             rect.shrink(inset),
             18.0,
-            Stroke::new(3.0, Color32::from_black_alpha((70 - i * 5) as u8)),
+            Stroke::new(3.0, Color32::from_black_alpha((35 - i * 2) as u8)),
             egui::StrokeKind::Inside,
         );
     }
-    let secs = time as u64;
-    if (time * 1.2).fract() < 0.6 {
-        let tri = rect.min + vec2(36.0, 36.0);
-        p.add(egui::Shape::convex_polygon(
-            vec![tri, tri + vec2(0.0, 16.0), tri + vec2(13.0, 8.0)],
-            Color32::from_rgb(170, 255, 170),
-            Stroke::NONE,
-        ));
-    }
-    osd(p, rect.min + vec2(56.0, 44.0), egui::Align2::LEFT_CENTER, "PLAY", 18.0);
-    osd(
-        p,
-        pos2(rect.left() + 36.0, rect.bottom() - 36.0),
-        egui::Align2::LEFT_CENTER,
-        &format!("SP  {}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
-        16.0,
-    );
+    tape_counter(p, rect, None, time);
 }
-
-/// The picture rolling over as a set changes channel: snow that clears,
-/// and at the very start a bright line where the picture collapses.
 pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
     let left = 1.0 - age / 0.6;
     if left <= 0.0 {
         return;
     }
-    p.rect_filled(rect, 0.0, Color32::from_black_alpha((left * 200.0) as u8));
-    snow(p, rect, time, left);
+    p.rect_filled(rect, 0.0, Color32::from_black_alpha((left * 130.0) as u8));
+    snow(p, rect, time, left * 0.4);
     if age < 0.15 {
         let w = rect.width() * (1.0 - age / 0.15);
         let line = Rect::from_center_size(rect.center(), vec2(w, 3.0));

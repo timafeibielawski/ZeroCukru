@@ -35,6 +35,8 @@ pub struct Mixer {
     tracks: HashMap<TrackKey, Track>,
     /// Per-listener volume for each voice sender (1.0 = unchanged).
     pub peer_voice_volume: HashMap<[u8; 32], f32>,
+    /// Where each voice sits, from -1 (left) to 1 (right); see [`seats`].
+    pub voice_pan: HashMap<[u8; 32], f32>,
     pub voice_volume: f32,
     pub radio_volume: f32,
     /// The sound of a watched screen share, apart from voices.
@@ -128,6 +130,7 @@ impl Default for Mixer {
         Self {
             tracks: HashMap::new(),
             peer_voice_volume: HashMap::new(),
+            voice_pan: HashMap::new(),
             voice_volume: 1.0,
             radio_volume: 0.6,
             screen_volume: 1.0,
@@ -136,6 +139,46 @@ impl Default for Mixer {
             limiter: Limiter::default(),
         }
     }
+}
+
+/// How far a voice may sit off centre, on a -10..10 scale (10 is one
+/// speaker only): a little, so it feels like a room, not a headset trick.
+pub const PAN_MIN: f32 = 2.0;
+pub const PAN_MAX: f32 = 5.0;
+
+/// Seats everyone in a call around you, on the -10..10 pan scale: the
+/// first on the left, the second on the right, and so on, so the two sides
+/// stay even. Each side spreads its people evenly from 2 to 5; one person
+/// on a side sits at 2. Nobody sits in the middle.
+pub fn seats(count: usize) -> Vec<f32> {
+    let left = count.div_ceil(2);
+    let right = count / 2;
+    let spot = |i: usize, n: usize| {
+        if n <= 1 {
+            PAN_MIN
+        } else {
+            PAN_MIN + (PAN_MAX - PAN_MIN) * i as f32 / (n - 1) as f32
+        }
+    };
+    (0..count)
+        .map(|k| {
+            if k % 2 == 0 {
+                -spot(k / 2, left)
+            } else {
+                spot(k / 2, right)
+            }
+        })
+        .collect()
+}
+
+/// Left and right gains for a pan on the -10..10 scale, equal power so a
+/// voice is as loud wherever it sits.
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let x = (pan / 10.0).clamp(-1.0, 1.0);
+    let angle = (x + 1.0) * std::f32::consts::FRAC_PI_4;
+    // Centre is cos(45°) on both sides; lift it back to 1.
+    let lift = std::f32::consts::SQRT_2;
+    (angle.cos() * lift, angle.sin() * lift)
 }
 
 fn voice_gain(base: f32, per_peer: &HashMap<[u8; 32], f32>, peer: &[u8; 32]) -> f32 {
@@ -165,6 +208,7 @@ impl Mixer {
         let mut voices = vec![0f32; FRAME * Decoder::CHANNELS];
         let voice_volume = self.voice_volume;
         let peer_voice_volume = &self.peer_voice_volume;
+        let voice_pan = &self.voice_pan;
         let deafened = self.deafened;
         let radio_volume = self.radio_volume;
         let screen_volume = self.screen_volume;
@@ -181,14 +225,23 @@ impl Mixer {
                             &mut voices,
                             deafened,
                         ),
-                        TrackKind::Radio | TrackKind::Preview => {
-                            (radio_volume, &mut out, deafened)
+                        TrackKind::Radio => (radio_volume, &mut out, deafened),
+                        // A file played here goes quiet with the stream's mute.
+                        TrackKind::Preview => {
+                            (radio_volume, &mut out, deafened || screen_muted)
                         }
                         TrackKind::Screen => (screen_volume, &mut out, screen_muted),
                     };
+                    let (gl, gr) = match key.kind {
+                        TrackKind::Voice => {
+                            pan_gains(voice_pan.get(&key.peer).copied().unwrap_or(0.0))
+                        }
+                        _ => (1.0, 1.0),
+                    };
                     if !silent {
-                        for (o, s) in bus.iter_mut().zip(pcm) {
-                            *o += s * gain;
+                        for (i, (o, s)) in bus.iter_mut().zip(pcm).enumerate() {
+                            let side = if i % 2 == 0 { gl } else { gr };
+                            *o += s * gain * side;
                         }
                     }
                 }
@@ -248,6 +301,28 @@ impl Mixer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seats_spread_evenly_on_both_sides() {
+        assert_eq!(super::seats(1), vec![-2.0]);
+        assert_eq!(super::seats(2), vec![-2.0, 2.0]);
+        assert_eq!(super::seats(3), vec![-2.0, 2.0, -5.0]);
+        let eight = super::seats(8);
+        let mut left: Vec<f32> = eight.iter().copied().filter(|p| *p < 0.0).collect();
+        let mut right: Vec<f32> = eight.iter().copied().filter(|p| *p > 0.0).collect();
+        left.sort_by(f32::total_cmp);
+        right.sort_by(f32::total_cmp);
+        assert_eq!(left, vec![-5.0, -4.0, -3.0, -2.0]);
+        assert_eq!(right, vec![2.0, 3.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn a_seated_voice_leans_to_its_side() {
+        let (l, r) = super::pan_gains(-5.0);
+        assert!(l > r && r > 0.3, "{l} {r}");
+        let (l, r) = super::pan_gains(0.0);
+        assert!((l - 1.0).abs() < 1e-5 && (r - 1.0).abs() < 1e-5);
+    }
+
     use super::*;
 
     #[test]

@@ -56,8 +56,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ZeroCukru")
-            .with_inner_size([980.0, 640.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_inner_size([996.0, 880.0])
+            .with_min_inner_size([996.0, 880.0])
             .with_drag_and_drop(true)
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../assets/icon-128.rgba").to_vec(),

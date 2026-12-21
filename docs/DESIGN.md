@@ -64,17 +64,20 @@ app (egui UI, worn old-web "zero sugar" theme)
 
 - Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
 - All links are QUIC with TLS 1.3, authenticated by peer key.
-- Protocol names (ALPN) end in the app's version, e.g. `zerocukru/main/1.0.3`.
-  Peers on any other version are refused in the TLS handshake, both ways, so
-  every release cuts off all older ones by itself (1.0.1–1.0.2 used `/2`,
-  older builds `/1`). The app checks GitHub releases at start and every
+- Protocol names (ALPN) are fixed at `zerocukru/main/1.1.0` and
+  `zerocukru/join/1.1.0`, so 1.1.0 and every later release talk to each
+  other; new messages go at the end of their enums, and older releases skip
+  what they can't read. Releases up to 1.0.11 used their own version there
+  and are refused in the handshake (1.0.1–1.0.2 used `/2`, older builds
+  `/1`). Congestion control is iroh's default (Cubic); 1.1.0 alone used
+  BBR. The app checks GitHub releases at start and every
   30 minutes and updates itself, with no switch to turn it off: once no
   call, stream or watch is running, it downloads the new portable exe,
   renames the running one aside, puts the new one in its place and
   restarts. The new copy waits for the old one to exit, then deletes it.
-- **Discovery:** each peer publishes a signed record under its key in the
-  BitTorrent mainline DHT, holding only its home relay's URL, never its IP.
-  Peers look each other up there (n0's DNS lookup with `ZC_N0_LOOKUP=1`).
+- **Discovery:** n0's address lookup, as before 1.1.0, plus a signed
+  record under each peer's key in the BitTorrent mainline DHT, holding only
+  its home relay's URL, never its IP (1.1.0 publishes only there).
 - **Only peers whose keys you have accepted can connect** (allowlist). Strangers
   cannot open a connection at all.
 - Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
@@ -411,7 +414,7 @@ on_render(|card| {
   pieces and shawl fringe decorate cards; the toolbar's red rule has a row
   of coins. Colours: black, ivory, pomegranate red and berry, with gold.
 - Type: Verdana for text, Times New Roman for headings and the extruded
-  "ZEROCUKRU" masthead (katakana ゼロシュガー, "zero sugar", under it),
+  "ZEROCUKRU" masthead (katakana ゼロククル under it),
   Georgia italic for asides.
 - The footer has a scrolling ticker (it moves only while the window has
   focus), a member counter in odometer digits and small two-part badges.
@@ -428,9 +431,10 @@ on_render(|card| {
   passphrase is entered. With no account on the PC, the sign-in screen looks
   for account files in Documents, Desktop, Downloads (also under OneDrive)
   and on USB sticks, and offers the newest one.
-- The icon is a zero-sugar pomegranate soda can, drawn by
-  `app/assets/make_icon.py` (plain Python) into the `.ico` for the installer,
-  a `.res` linked into the exe and raw pixels for the window icon.
+- The icon is the pink "0" soda can from the logo art, cut out by
+  `app/assets/make_can_icon.py` (plain Python) into the `.ico` for the
+  installer, a `.res` linked into the exe and raw pixels for the window icon.
+  Inside the app the can is drawn in code (`theme::paint_can`).
 - Fonts are read from Windows at start: Verdana, Segoe UI and its icon font,
   Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Where one is
   missing, egui's own fonts stand in.

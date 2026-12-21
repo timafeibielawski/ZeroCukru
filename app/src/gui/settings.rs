@@ -615,7 +615,7 @@ impl Gui {
         note(
             ui,
             "new versions come from GitHub and go in by themselves (after a call or stream). \
-             only the same version talks to each other",
+             every version from 1.1.0 on talks to the others",
         );
         let status = match &self.update {
             super::Update::Idle => format!("you have {}", zerocukru::update::VERSION),

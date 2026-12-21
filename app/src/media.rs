@@ -291,6 +291,8 @@ pub struct MediaShared {
     screen_volume: AtomicU32,
     /// Per-person voice volume, saved by peer id.
     peer_voice_volumes: Mutex<HashMap<[u8; 32], f32>>,
+    /// Where each voice sits in the stereo picture, per group.
+    voice_pans: Mutex<HashMap<GroupId, HashMap<[u8; 32], f32>>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Our own outgoing stream, while sharing.
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
@@ -383,6 +385,7 @@ impl MediaShared {
             radio_volume: AtomicU32::new(0.6f32.to_bits()),
             screen_volume: AtomicU32::new(1.0f32.to_bits()),
             peer_voice_volumes: Mutex::new(HashMap::new()),
+            voice_pans: Mutex::new(HashMap::new()),
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
             loss: Mutex::new(HashMap::new()),
@@ -921,6 +924,13 @@ impl MediaShared {
                 .iter()
                 .map(|(peer, volume)| (*peer, loudness(*volume)))
                 .collect();
+            m.voice_pan = self
+                .voice_pans
+                .lock()
+                .unwrap()
+                .get(&g)
+                .cloned()
+                .unwrap_or_default();
         }
         *self.mixer.lock().unwrap() = Some(audio.mixer.clone());
         *self.audio.lock().unwrap() = Some(audio.settings.clone());
@@ -1277,6 +1287,17 @@ impl Media {
                 self.node.warm_up(*p);
             }
         }
+        // Seat everyone around us, the same way each time for the same
+        // people (they come sorted by id).
+        let pans: HashMap<[u8; 32], f32> = peers
+            .iter()
+            .zip(zc_voice::seats(peers.len()))
+            .map(|(p, pan)| (p.0, pan))
+            .collect();
+        if in_call {
+            self.shared.with_mixer(|m| m.voice_pan = pans.clone());
+        }
+        self.shared.voice_pans.lock().unwrap().insert(g, pans);
         *self.targets(g).lock().unwrap() = peers;
     }
 
@@ -1676,6 +1697,7 @@ impl Media {
                 m.voice_volume = crate::media::loudness(self.shared.voice_volume());
                 m.screen_volume = crate::media::loudness(self.shared.screen_volume());
                 m.deafened = self.shared.deafened();
+                m.screen_muted = self.shared.stream_muted();
             }
             *self.shared.mixer.lock().unwrap() = Some(mixer.clone());
             self.preview_audio = Some(audio);
