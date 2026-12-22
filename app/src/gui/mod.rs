@@ -294,6 +294,18 @@ pub struct Gui {
     /// A sound for each burst of incoming messages.
     message_sound: bool,
     sound_burst: Burst,
+    /// The random internet TV channel playing, if any (CH down).
+    tv: Option<TvState>,
+    tv_tex: Option<TextureHandle>,
+    tv_list: std::sync::Arc<std::sync::Mutex<Vec<zerocukru::tv::Channel>>>,
+    tv_fetching: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tv_picker: zerocukru::tv::Picker,
+    /// CH down was pressed before the channel list was ready.
+    tv_pending: bool,
+    /// The one-time note about contacting public stations was shown.
+    tv_note_shown: bool,
+    /// Chat message text size, as a multiple of the normal size.
+    pub(super) chat_text: f32,
     /// When each group last made a notification, and how many came since.
     notified: std::collections::HashMap<String, (std::time::Instant, u32)>,
     /// A picture standing in for a watched stream, for screenshots.
@@ -419,6 +431,12 @@ impl Gui {
         let close_to_tray = !prefs.contains("tray=off");
         let notify = !prefs.contains("notify=off");
         let message_sound = !prefs.contains("msound=off");
+        let tv_note_shown = prefs.contains("tvnote=on");
+        let chat_text = prefs
+            .lines()
+            .find_map(|l| l.strip_prefix("chattext="))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(1.0, |v| v.clamp(CHAT_TEXT_MIN, CHAT_TEXT_MAX));
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         // Updates are not optional: they keep everyone on the newest
         // features (1.1.0 and later still talk). Tests never reach out to GitHub.
@@ -493,6 +511,18 @@ impl Gui {
             notify,
             message_sound,
             sound_burst: Burst::default(),
+            tv: None,
+            tv_tex: None,
+            tv_list: Default::default(),
+            tv_fetching: Default::default(),
+            tv_picker: zerocukru::tv::Picker::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_nanos() as u64),
+            ),
+            tv_pending: false,
+            tv_note_shown,
+            chat_text,
             notified: Default::default(),
             #[cfg(test)]
             test_video: None,
@@ -530,16 +560,18 @@ impl Gui {
         }
     }
 
-    fn save_window_prefs(&self) {
+    pub(super) fn save_window_prefs(&self) {
         let on_off = |b: bool| if b { "on" } else { "off" };
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\ntvnote={}\nchattext={:.2}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
-                on_off(self.message_sound)
+                on_off(self.message_sound),
+                on_off(self.tv_note_shown),
+                self.chat_text
             ),
         );
     }
@@ -747,6 +779,10 @@ impl Gui {
         // Asking to watch something turns the TV on.
         if line.starts_with("/watch ") {
             self.tv_off = false;
+        }
+        // A stream or a share takes the player from the random TV.
+        if line.starts_with("/watch ") || line.starts_with("/share") {
+            self.tv_stop();
         }
         self.backend.send(ToBackend::Command(line));
     }
@@ -1921,12 +1957,15 @@ impl Gui {
         {
             self.command("/voice off");
         }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Use headphones: echo cancellation is not in yet.")
-                .small()
-                .color(theme::MUTED),
-        );
+        // Echo removal is on by default; the note shows only while it is.
+        if self.media.as_ref().is_some_and(|m| m.effects().echo) {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Echo removal is on")
+                    .small()
+                    .color(theme::MUTED),
+            );
+        }
     }
 
     /// Centres the groups, chat and members columns as one block on a wide
@@ -2306,11 +2345,169 @@ impl Gui {
             .cloned()
     }
 
+    /// The random TV off: ffmpeg killed, its sound gone.
+    fn tv_stop(&mut self) {
+        if self.tv.take().is_some()
+            && let Some(m) = &self.media
+        {
+            m.tv_stop();
+        }
+        self.tv_tex = None;
+        self.tv_pending = false;
+    }
+
+    /// CH down: a random free channel.
+    fn tv_next(&mut self, ctx: &egui::Context) {
+        if !self.tv_note_shown {
+            self.tv_note_shown = true;
+            self.save_window_prefs();
+            self.toast_now(
+                ctx,
+                "Random TV comes from public internet channel lists; the app will contact those stations directly.",
+            );
+        }
+        // The saved list first; a fresh one is fetched when it is old.
+        if self.tv_list.lock().unwrap().is_empty()
+            && let Some((list, _)) = zerocukru::tv::load_cache(&self.data_dir)
+        {
+            *self.tv_list.lock().unwrap() = list;
+        }
+        let stale = zerocukru::tv::load_cache(&self.data_dir)
+            .is_none_or(|(_, age)| age >= zerocukru::tv::CACHE_AGE);
+        if stale
+            && !self
+                .tv_fetching
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let (list, flag, dir, repaint) = (
+                self.tv_list.clone(),
+                self.tv_fetching.clone(),
+                self.data_dir.clone(),
+                ctx.clone(),
+            );
+            let _ = std::thread::Builder::new()
+                .name("zc-tv-list".into())
+                .spawn(move || {
+                    if let Ok(fresh) = zerocukru::tv::fetch_all() {
+                        zerocukru::tv::save_cache(&dir, &fresh);
+                        *list.lock().unwrap() = fresh;
+                    }
+                    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                    repaint.request_repaint();
+                });
+        }
+        self.tv_off = false;
+        self.tv_tune(ctx, 1);
+    }
+
+    /// Tunes a random channel; `tries` counts the attempts in a row.
+    fn tv_tune(&mut self, ctx: &egui::Context, tries: u8) {
+        let pick = {
+            let list = self.tv_list.lock().unwrap();
+            self.tv_picker.pick(&list).map(|i| (i, list[i].clone()))
+        };
+        let Some((i, channel)) = pick else {
+            // No list yet: static until it arrives (or fails).
+            self.tv_pending = self.tv_fetching.load(std::sync::atomic::Ordering::SeqCst);
+            self.tuned = Some((
+                std::time::Instant::now(),
+                if self.tv_pending {
+                    "SEARCHING\u{2026}"
+                } else {
+                    "NO SIGNAL"
+                }
+                .into(),
+            ));
+            return;
+        };
+        self.tv_pending = false;
+        if let Some(m) = &self.media {
+            m.tv_stop();
+        }
+        self.tv = None;
+        self.tv_tex = None;
+        // One thing on the player at a time.
+        self.stop_files();
+        if self.snapshot.watching.is_some() {
+            self.backend.send(ToBackend::Command("/unwatch".into()));
+        }
+        let number = i % 99 + 1;
+        let media = self.media.clone();
+        let repaint = ctx.clone();
+        let player = zerocukru::tv::Tv::start(
+            &channel.url,
+            move || repaint.request_repaint(),
+            move |seq, packet| {
+                if let Some(m) = &media {
+                    m.tv_push(seq, packet);
+                }
+            },
+        );
+        self.tuned = Some((
+            std::time::Instant::now(),
+            format!("CH {number:02} \u{b7} {}", shorten(&channel.name, 22)),
+        ));
+        self.tv = Some(TvState {
+            player,
+            name: channel.name,
+            since: std::time::Instant::now(),
+            got_frame: false,
+            tries,
+        });
+    }
+
+    /// Takes the pictures of the channel playing, and moves on to another
+    /// channel when it fails or shows nothing in time.
+    fn tv_poll(&mut self, ctx: &egui::Context) {
+        if self.tv_pending {
+            if !self.tv_list.lock().unwrap().is_empty() {
+                self.tv_tune(ctx, 1);
+            } else if !self.tv_fetching.load(std::sync::atomic::Ordering::SeqCst) {
+                // The list never came (offline, nothing saved).
+                self.tv_pending = false;
+                self.tuned = Some((std::time::Instant::now(), "NO SIGNAL".into()));
+            }
+        }
+        let Some(tv) = &mut self.tv else {
+            return;
+        };
+        let mut failed = false;
+        let mut last = None;
+        while let Ok(ev) = tv.player.events.try_recv() {
+            match ev {
+                zerocukru::tv::Event::Frame(f) => last = Some(f),
+                zerocukru::tv::Event::Failed(_) => failed = true,
+            }
+        }
+        if let Some(f) = last {
+            tv.got_frame = true;
+            let image = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba);
+            match &mut self.tv_tex {
+                Some(tex) => tex.set(image, TextureOptions::LINEAR),
+                None => self.tv_tex = Some(ctx.load_texture("tv", image, TextureOptions::LINEAR)),
+            }
+        }
+        let tries = tv.tries;
+        let silent = !tv.got_frame && tv.since.elapsed() >= zerocukru::tv::FIRST_FRAME;
+        if !tv.got_frame {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if failed || silent {
+            if tries >= zerocukru::tv::MAX_TRIES {
+                self.tv_stop();
+                self.tuned = Some((std::time::Instant::now(), "NO SIGNAL".into()));
+            } else {
+                self.tv_tune(ctx, tries + 1);
+            }
+        }
+    }
+
     /// The remote's power key. Off stops watching and closes any file;
     /// on brings the idle screen back.
     fn set_power(&mut self, off: bool) {
         self.tv_off = off;
         if off {
+            self.tv_stop();
             self.stop_files();
             if self.snapshot.watching.is_some() {
                 self.command("/unwatch");
@@ -2461,6 +2658,7 @@ impl Gui {
         };
         if file.is_some() {
             self.tv_off = false;
+            self.tv_stop();
         }
         let tv_off = self.tv_off;
         let watching = self.snapshot.watching.clone();
@@ -2488,7 +2686,12 @@ impl Gui {
         } else {
             (title, viewers)
         };
-        let live = file.is_some() || watching.is_some() || sharing.is_some();
+        let (title, viewers) = match &self.tv {
+            Some(t) if file.is_none() && !tv_off => (format!("TV \u{2014} {}", t.name), None),
+            _ => (title, viewers),
+        };
+        let tv_on = self.tv.is_some() && file.is_none() && !tv_off;
+        let live = file.is_some() || watching.is_some() || sharing.is_some() || tv_on;
         // The frame never depends on the source: the control row's room is
         // always kept, and the screen is exactly 16:9, so a 1080p or 720p
         // stream fills it; the frame hugs it (narrower when the room is
@@ -2603,7 +2806,10 @@ impl Gui {
                     },
                     None => "OFF".into(),
                 };
-                self.tuned = Some((std::time::Instant::now(), label));
+                // The random TV has its own channel text.
+                if self.tv.is_none() {
+                    self.tuned = Some((std::time::Instant::now(), label));
+                }
                 self.last_watch = watch_id;
             }
             let shown = if tv_off {
@@ -2611,6 +2817,20 @@ impl Gui {
                 self.preview_tex = None;
                 theme::bouncing_logo(&mut v, video.shrink(4.0), &mut self.bounce);
                 theme::crt_idle(&ui.painter_at(video), video, time);
+                false
+            } else if tv_on {
+                self.preview_tex = None;
+                match (&self.tv_tex, self.tv.as_ref().is_some_and(|t| t.got_frame)) {
+                    (Some(tex), true) => {
+                        let tex = tex.clone();
+                        v.centered_and_justified(|ui| draw_fitted(ui, &tex, video.size()));
+                    }
+                    _ => {
+                        // Connecting: static.
+                        theme::interference(&ui.painter_at(video), video, time);
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
+                }
                 false
             } else if watching.is_some() {
                 if self.pip {
@@ -2741,7 +2961,7 @@ impl Gui {
             }
             return;
         }
-        if watching.is_none() {
+        if watching.is_none() && !tv_on {
             return;
         }
         // Volume, mute, stop, channels and INFO are on the remote; only
@@ -3074,21 +3294,16 @@ impl Gui {
                 None => {}
             }
         }
-        if channel != 0 {
-            if live.is_empty() {
-                self.note("Nobody is streaming right now.".into(), false);
-            } else {
-                let now = watching
-                    .as_ref()
-                    .and_then(|id| live.iter().position(|m| &m.id == id));
-                let n = live.len() as i32;
-                let next = match now {
-                    Some(i) => (i as i32 + channel).rem_euclid(n),
-                    None if channel > 0 => 0,
-                    None => n - 1,
-                };
-                cmd = Some(format!("/watch {}", live[next as usize].id));
+        if channel > 0 {
+            // Up: the live streams, earliest first, round and round.
+            let ids: Vec<String> = live.iter().map(|m| m.id.clone()).collect();
+            match zerocukru::tv::next_stream(&ids, watching.as_deref(), 1) {
+                Some(i) => cmd = Some(format!("/watch {}", live[i].id)),
+                None => self.tuned = Some((std::time::Instant::now(), "NO STREAMS".into())),
             }
+        } else if channel < 0 {
+            // Down: a random free internet channel, on this PC only.
+            self.tv_next(ctx);
         }
         if let Some(c) = cmd {
             self.command(&c);
@@ -4403,9 +4618,13 @@ impl Gui {
                                             }
                                             done_editing = true;
                                         }
-                                    } else if let Some(action) =
-                                        Self::message_body(ui, m, previewing_audio, &self.thumbs)
-                                    {
+                                    } else if let Some(action) = Self::message_body(
+                                        ui,
+                                        m,
+                                        previewing_audio,
+                                        &self.thumbs,
+                                        self.chat_text,
+                                    ) {
                                         cmd = Some(action);
                                     }
                                     ui.label(
@@ -4464,6 +4683,7 @@ impl Gui {
         m: &MessageView,
         previewing_audio: bool,
         thumbs: &std::collections::HashMap<String, Thumb>,
+        text_scale: f32,
     ) -> Option<MessageAction> {
         let mut cmd = None;
         let own_menu = |ui: &mut egui::Ui,
@@ -4497,7 +4717,8 @@ impl Gui {
             }
         };
         let Some(file) = &m.file else {
-            let font = egui::TextStyle::Body.resolve(ui.style());
+            let mut font = egui::TextStyle::Body.resolve(ui.style());
+            font.size *= text_scale;
             let mut job = egui::text::LayoutJob::default();
             let pieces = links::pieces(&m.text);
             for piece in &pieces {
@@ -5798,6 +6019,15 @@ fn watermark(ui: &egui::Ui) {
     );
 }
 
+/// The random TV channel on the player.
+struct TvState {
+    player: zerocukru::tv::Tv,
+    name: String,
+    since: std::time::Instant,
+    got_frame: bool,
+    tries: u8,
+}
+
 fn draw_fitted(ui: &mut egui::Ui, tex: &TextureHandle, area: Vec2) -> Rect {
     let [w, h] = tex.resolution();
     let scale = (area.x / w as f32).min(area.y / h as f32);
@@ -5863,6 +6093,7 @@ impl eframe::App for Gui {
                 }
                 self.poll_thumbs(&ctx);
                 self.video_preview_window(&ctx);
+                self.tv_poll(&ctx);
                 self.poll_audio();
                 self.main_layout(ui);
                 self.dialogs(&ctx);
@@ -5882,6 +6113,10 @@ impl eframe::App for Gui {
 /// test to click it.
 #[cfg(test)]
 static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
+
+/// The chat text size setting's range, as multiples of the normal size.
+pub(super) const CHAT_TEXT_MIN: f32 = 0.85;
+pub(super) const CHAT_TEXT_MAX: f32 = 1.8;
 
 /// Room kept under the picture for the control row, whatever is playing.
 const TV_CONTROLS_H: f32 = 40.0;
@@ -6796,7 +7031,7 @@ mod tests {
         let thumbs = std::collections::HashMap::new();
         let mut action = None;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            action = Gui::message_body(ui, &msg, false, &thumbs);
+            action = Gui::message_body(ui, &msg, false, &thumbs, 1.0);
         });
         out.textures_delta.clear();
         assert!(matches!(action, Some(MessageAction::LoadThumb(_))));

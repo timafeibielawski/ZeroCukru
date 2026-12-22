@@ -1,584 +1,344 @@
-# ZeroCukru — Design
+# ZeroCukru design
 
-A lightweight, fully peer-to-peer chat, voice, streaming and file-sharing app for
-groups of friends, written in Rust. No central server: every client is a peer.
+This document explains how ZeroCukru is built: what each part does, why it
+works that way, and what is still missing. It describes version 1.2.
 
-Status: a first playable prototype of every feature (see §16.1 and §16.2).
-Open questions are listed at the end.
+ZeroCukru is a peer-to-peer chat, voice, streaming and file-sharing app for
+small groups of friends, written in Rust. There is no central server. Every
+PC in a group talks to the others directly.
 
----
 
 ## 1. Goals
 
-| Goal | Target |
-|---|---|
-| Lightweight | Native Rust binary, low idle CPU/RAM, no bundled browser engine |
-| Strong channel security | End-to-end encrypted groups with forward secrecy and post-compromise security |
-| Streaming | Screen/game share up to 1080p60 to friends |
-| Voice | Best perceived quality at the lowest practical bitrate |
-| Files | Verified, resumable file sharing between peers |
-| Radio | Shared music queue from links, heard in sync by the channel |
-| Platforms | Windows. Builds are made and tested for Windows only; the Linux code paths stay so others can build it, unsupported |
-| Group size | Up to ~25 members per group |
+- Light: one native program, low CPU and memory when idle, no web browser
+  inside.
+- Private: groups are end-to-end encrypted, and only members can connect.
+- Good voice: the clearest sound for the least data, even on bad internet.
+- Smooth streaming: screen and game sharing up to 1080p for friends in a
+  call.
+- Safe files: shared files are checked, stored encrypted and can't run by
+  accident.
+- Windows first. I only build and test on Windows. The Linux code stays in
+  the project for people who want to build it themselves.
+- Groups of up to about 25 people.
 
-Non-goals: community-scale servers (hundreds+ members), multi-device accounts.
+Not goals: big public communities with hundreds of members, or one account
+on several devices.
 
----
 
-## 2. Architecture
+## 2. How the code is organised
 
-```
-app (egui UI, worn old-web "zero sugar" theme)
- ├─ zc-chat    channel logs, sync, retention, history sharing
- ├─ zc-mail    1-on-1 mail-style messaging (Inbox/Outbox)
- ├─ zc-voice   capture → denoise → AEC → Opus → jitter buffer
- ├─ zc-video   capture → HW encode → simulcast → packetize → decode
- ├─ zc-radio   shared queue, DJ host, Opus music stream
- ├─ zc-files   encrypted vault, stored in pieces
- ├─ zc-style   profile/app style language + Rhai scripting sandbox
- ├─ zc-tree    forwarding tree for streams (video + radio)
- ├─ zc-core    identity, MLS groups, proposals & votes, invites
- ├─ zc-net     iroh endpoint, gossip, datagrams, peer allowlist
- └─ zc-platform  OS-specific backends (capture, encode, keystore, sandbox, export)
-```
+The project is a Rust workspace. The app itself lives in `app/`, and the
+reusable parts live in `crates/`:
 
-### Planned dependencies (added per milestone)
+- `app` – the window (egui), the remote-control TV, chat, settings and the
+  logic that ties everything together.
+- `zc-net` – connections between PCs (iroh), finding friends, keep-alives.
+- `zc-chat` – channel logs and catching up on missed messages.
+- `zc-voice` – microphone, voice clean-up, Opus, the jitter buffer and the
+  mixer.
+- `zc-video` – screen capture, H.264 encoding and decoding.
+- `zc-radio` – the shared radio and audio file playback.
+- `zc-files` – the encrypted file vault.
+- `zc-platform` – Windows-specific pieces: clipboard, tray icon, local time,
+  shortcuts.
+- `zc-core` – shared identity and group types.
 
-| Area | Crate |
-|---|---|
-| P2P transport, NAT traversal, relays | `iroh` |
-| Gossip | `iroh-gossip` |
-| File transfer | own piece protocol on the file streams (BLAKE3-verified, resumable, multi-source) |
-| Group E2E encryption | `openmls` (RFC 9420) |
-| Audio I/O | `cpal` |
-| Voice/music codec | Opus 1.5+ (`opus` bindings) |
-| Noise suppression | `nnnoiseless` |
-| Echo cancellation | own two-path frequency-domain filter (`realfft`) |
-| UI | `egui` / `eframe` with a custom renderer theme |
-| Scripting | `rhai` |
-| Key storage | `keyring` (DPAPI / Secret Service) |
+Three crates are empty placeholders for planned features: `zc-tree`
+(forwarding streams through viewers), `zc-mail` (one-to-one mail) and
+`zc-style` (custom profile and app styles).
 
----
 
 ## 3. Networking
 
-- Every peer is an `iroh` endpoint; its address is its Ed25519 public key.
-- All links are QUIC with TLS 1.3, authenticated by peer key.
-- Protocol names (ALPN) are fixed at `zerocukru/main/1.1.0` and
-  `zerocukru/join/1.1.0`, so 1.1.0 and every later release talk to each
-  other; new messages go at the end of their enums, and older releases skip
-  what they can't read. Releases up to 1.0.11 used their own version there
-  and are refused in the handshake (1.0.1–1.0.2 used `/2`, older builds
-  `/1`). Congestion control is iroh's default (Cubic); 1.1.0 alone used
-  BBR. The app checks GitHub releases at start and every
-  30 minutes and updates itself, with no switch to turn it off: once no
-  call, stream or watch is running, it downloads the new portable exe,
-  renames the running one aside, puts the new one in its place and
-  restarts. The new copy waits for the old one to exit, then deletes it.
-- **Discovery:** n0's address lookup, as before 1.1.0, plus a signed
-  record under each peer's key in the BitTorrent mainline DHT, holding only
-  its home relay's URL, never its IP (1.1.0 publishes only there).
-- **Only peers whose keys you have accepted can connect** (allowlist). Strangers
-  cannot open a connection at all.
-- Direct connections via hole-punching. About 10–20% of pairs (strict NAT,
-  carrier-grade NAT) need a **relay**; relays only see ciphertext, and users can
-  self-host one.
-- **Relay-only privacy mode** hides your IP from friends at the cost of latency.
-- Size and rate limits on every message type; all network parsers are fuzzed
-  (`cargo-fuzz`).
-
----
-
-## 4. Identity
-
-- One identity = one Ed25519 key pair = **one device**.
-- Keys are stored with DPAPI (Windows) or Secret Service (Linux).
-- **Backup:** passphrase-encrypted export file. Losing the device without a
-  backup loses the account; the group must vote the new identity in. The app
-  pushes users to make a backup on first run.
-
----
-
-## 5. Groups, channels and security
-
-### 5.1 Encryption
-- Each group (a set of channels) is an **MLS group** (`openmls`).
-- Forward secrecy and post-compromise security: removing a member rotates keys.
-- Voice, video and radio frames are encrypted per frame with keys exported from
-  the MLS epoch (SFrame-style), so forwarders never see plaintext.
-
-### 5.2 Message history
-- **Default:** a member can read only messages sent while they were a member.
-  This is enforced cryptographically by MLS.
-- **"Keep history for everyone"** is a per-channel setting, changed by group vote.
-  It covers only messages sent while the setting is on, so nobody's earlier
-  messages are exposed retroactively. A banner shows while it is on.
-- When on, an online member re-encrypts the shared history to each new member.
-
-### 5.3 Offline delivery
-- Every member stores the channel's encrypted log, including MLS commits.
-- When a member reconnects, any online member sends what they missed; it is
-  applied in order.
-- Retention: last 90 days by default (configurable). Files are kept by the
-  sender and by peers who opened them.
-- **Archive** (since 1.0.4): on start, messages older than 90 days move out of
-  the live log into `archive/<group>.zca` (one file per group): chunks of
-  postcard-encoded messages, deflated (level 8) and sealed with the profile's
-  key, each prefixed by its length. A torn last chunk is skipped. The chat
-  loads them only on request.
-- **File expiry**: shared files expire 30 days after sharing; the sharer drops
-  them from the vault and nobody can download them anymore.
-
-### 5.4 Governance: admins
-- Since 1.1 there are no votes. **Admins** run the group: only they make
-  invites, create, rename and delete channels (the last channel stays),
-  and make or unmake other admins.
-- Every change is still a **signed proposal**, spread like chat messages,
-  and every peer checks it itself: an admin's proposal takes effect at once,
-  anyone else's is refused (and refused locally before it is sent).
-- **The creator** is the member at the first leaf of the group's MLS tree,
-  where MLS puts whoever created the group, so every peer agrees on it.
-  Only the creator can delete the group (`DeleteGroup`), and nobody can
-  kick the creator or take their admin away. If the creator has left, any
-  admin may delete it.
-- **Gone groups reach members who were away** (1.0.10): a device that
-  deleted or left a group remembers it for 180 days, with the signed
-  deletion when it was deleted, and keeps its members allowed to connect. A
-  member who still has the group asks for catch-up as usual and is told it
-  is gone. If the deletion checks out (signed by the creator), the group is
-  removed. Otherwise the sender counts as having left, and once every other
-  member has, the group is removed.
-- Votes from older versions are still read from old profiles and ignored.
-- **Instant self-protection:** anyone can mute/block a person for themselves
-  immediately.
-- **Commit ordering without a server:** after a change is accepted, the
-  online member with the **lowest key ID** issues the MLS commit. If two
-  commits collide in the same epoch, every peer keeps the one with the
-  **lower hash** and the losing change is re-issued. The rule is
-  deterministic, so peers converge without coordination.
-
----
-
-## 6. Text chat
-
-- Each channel is a signed, append-only log synced over `iroh-gossip`.
-- Full mesh at ≤ 25 members; no special tuning needed.
-- **No automatic link previews** (fetching a URL would leak the reader's IP).
-
----
-
-## 7. Mail (1-on-1 messages)
-
-1-on-1 messaging works and looks like a classic mail client.
-
-- Folders: **Inbox, Sent, Outbox, Drafts**. Message list (subject, sender, date)
-  with a preview pane.
-- Messages have a subject, rich text, attachments (from the vault), reply,
-  forward and threaded conversations.
-- **Delivery:** a message waits in the **Outbox** until the recipient is online,
-  then moves to **Sent ✔**.
-- **Optional relay via mutual friends:** they hold a sealed blob encrypted to the
-  recipient's key and see only "a blob for key X".
-- Encryption: each conversation is a two-member MLS group (same code as channels).
-
----
-
-## 8. Voice
-
-- Opus 1.5+ (internally 48 kHz). The tuning knob is **bitrate**, not sample rate.
-- Fullband speech at **40 kbps** by default; adaptive range **12–40 kbps**
-  based on measured loss. Opus 1.5 neural enhancement (NoLACE) keeps 9–12 kbps
-  usable on bad links.
-- **DRED + in-band FEC** recover lost packets without retransmission.
-- **DTX**: near-zero traffic while silent.
-- Pipeline: `cpal` capture → `nnnoiseless` → WebRTC AEC → Opus → unreliable QUIC
-  datagrams → adaptive jitter buffer (60–240 ms, sized to each sender's
-  measured jitter; extra delay is trimmed by skipping quiet frames).
-- The encoder runs on every frame; the voice gate only decides what is sent.
-  It opens on RNNoise's voice probability or on sound that survives noise
-  suppression (RNNoise alone dropped soft syllables mid-sentence; checked
-  on speech with `gate_on_speech`). Since 1.0.4 the gate is soft: audio runs
-  through an 80 ms lookahead line, and when speech is detected the held
-  frames fade in from silence (squared ramp) before the word itself, so the
-  onset is never clipped and the opening has no click. After 600 ms of
-  hangover it fades out over 160 ms instead of cutting. The encoder sees
-  zeros while closed, so its state stays smooth. This follows the usual fix
-  for noise-gate front clipping: lookahead plus attack and release ramps.
-- Since 1.0.9 the mic runs the clean-up Discord and Teams default to, each
-  with its own switch in Settings (all on): 90 Hz rumble filter → echo
-  removal → RNNoise → automatic volume → voice focus → soft limiter → gate.
-  - Echo removal: what the mixer plays is tapped as a reference. The delay
-    from speaker to mic is found by matching loudness over time (up to
-    400 ms), then a partitioned frequency-domain adaptive filter (150 ms, 5 ms
-    blocks, Valin's double-talk-robust learning rate) subtracts the echo, and
-    a per-frequency suppressor turns down what it misses. As in Speex, a
-    foreground filter keeps the last good state, so talking over the other
-    side can't break it. When the delay moves, the filter shifts with it;
-    a move that would drop echo the filter has found is refused. Measured
-    on speech: echo 28 dB quieter after about 3 s, our voice kept within
-    1 dB while talking over it, about 75 µs of CPU a 5 ms block. Frames that
-    are only leftover echo are not sent.
-  - Automatic volume brings speech toward −20 dBFS (−12 to +20 dB, up
-    slowly, down fast) and learns only on speech frames.
-  - Voice focus: −2 dB at 350 Hz, +3.5 dB at 3 kHz, and a 3:1 soft-knee
-    compressor from −24 dBFS.
-  - The gate counts sound as loud only about 10 dB over a tracked noise
-    floor, so a fan doesn't hold it open.
-- Volume sliders map position to gain as `gain = position^2.85` (100% = 1.0,
-  max 200%). Loudness roughly doubles every +10 dB, so 150% gives about
-  +10 dB, which sounds twice as loud, 200% about +17 dB (three times), and
-  70% about −9 dB, close to half as loud. The same curve serves voices and streams.
-- Device rates are converted with a windowed-sinc resampler (no aliasing at
-  44.1 ↔ 48 kHz).
-- Playback has no hard edges: the first frame after silence fades in, and
-  concealed frames fade out step by step to silence on the last one (100 ms),
-  so packets stopping or resuming never pop.
-- The mix goes through a look-ahead limiter (5 ms look-ahead: the target
-  gain is min-held and averaged over the window, so the gain glides down
-  before a loud start; slow release; ceiling −1 dBFS). It turns everything
-  down together rather than bending loud samples, which made loud voices
-  crackle before 1.0.5; 1.0.5's instant attack still clicked at word starts
-  with the volume up (`talk_spurt_edges_end_to_end` checks the whole chain
-  at 200%).
-- Refresh asks members for their state with `StateQuery`; only coming
-  online sends the non-reply `Profile` that makes others forget what you
-  were doing (the 15-second automatic resync in 1.0.5 used that, and cut
-  calls and streams).
-- Deafen also mutes the microphone; unmuting while deafened undeafens.
-  Deafen silences voices and radio only; streams have their own mute.
-- Full mesh: 24 peers × ~24 kbps ≈ 0.6 Mbps upload worst case; DTX reduces this
-  since only a few people talk at once.
-
----
-
-## 9. Screen sharing (up to 1080p60)
-
-- Capture: Windows Graphics Capture; PipeWire + xdg-desktop-portal (Wayland) or
-  XShm (X11) on Linux.
-- Encode on the GPU: NVENC / AMF / QSV on Windows, VAAPI / NVENC on Linux.
-  **AV1** where supported (~3–5 Mbps at 1080p60), else **H.264** (~6–8 Mbps).
-  Software fallback (x264 / SVT-AV1) after a first-run encoder self-test.
-- **Simulcast:** 1080p60 and 720p30 layers sent together.
-- **Steady frame rate (built):** a fixed frame clock picks capture frames
-  (a frame may be taken a quarter-frame early; a late one doesn't shift the
-  clock). Scaling runs on the capture thread and encoding on its own, so a
-  frame costs the slower of the two. If this PC can't hold 25 fps, the
-  picture steps down (1080 → 900 → 720 → 540) and back up when there is
-  room. A slow link lowers the bitrate, never the frame rate.
-- **Real-time delivery (built):** voice datagrams and video frames are handed
-  from the network task straight to the mixer and decoder (`MediaSink`),
-  never queued behind chat, saving or the UI. The account is saved on its
-  own thread. File transfers use a lower QUIC stream priority.
-- **Diagnostics (built):** Settings → "Call and stream details" (or click the
-  fps label) shows frames captured, sent, received, decoded and shown per
-  second, scaling and encoding times, the encoder, and voice recovery and
-  buffer numbers.
-
-### 9.1 Forwarding tree (`zc-tree`)
-
-```
-            Streamer (uploads 2–3 copies)
-           /         |          \
-        Viewer A   Viewer B   Viewer C      ← each also forwards
-        /    \       |
-     V-D    V-E     V-F
-```
-
-- Fan-out 2–3 per node; the streamer's upload stays constant as viewers grow.
-- Peers advertise measured upload and whether they are direct or relayed.
-  Strong, direct peers sit near the top; weak or relayed peers are leaves.
-- Forwarders pass encrypted frames without decoding (≈ 5–20 ms per hop).
-- Frames are AEAD-encrypted and the stream is signed by the streamer, so
-  forwarders cannot read, inject or alter frames.
-- Each viewer has a **backup parent**; on parent loss it reattaches within about
-  a second and requests a keyframe. Parents that drop or delay packets get
-  replaced.
-- Forwarders send only the 720p30 layer to children that cannot keep up, without
-  re-encoding.
-- Build order: direct to each viewer (≤ 3) → tree → simulcast.
-
----
-
-## 10. Radio
-
-- Each voice channel has a shared **queue** (synced like chat). Anyone can paste
-  a link.
-- One peer is the **DJ host** (whoever started the radio). Only the host fetches
-  audio, via `yt-dlp` for supported sites, or direct audio links / vault files.
-- The host re-encodes to **Opus music mode, stereo, 96 kbps** and sends it over
-  the forwarding tree.
-- Playback is synchronized to the host's clock. Music is a separate track with
-  its own per-listener volume.
-- If the host leaves, the next peer in the queue takes over at the current track.
-- Safety: link site allowlist; `yt-dlp` signature verified before running; runs
-  inside the sandbox (§12.2).
-- Note: downloading from YouTube breaks its terms of service.
-
----
-
-## 11. File sharing and the vault
-
-- **Transfers in pieces** (`app/src/transfer.rs`), as torrent clients do:
-  - Files are 1 MiB pieces, each sealed on its own in the vault (`ZCV2`
-    format; older whole-file entries are converted on first use), so big
-    files (up to 8 GiB) never have to fit in memory.
-  - A download asks every group member for the piece list and pulls pieces
-    from all who have the file, a few at a time each. Only members of the
-    group, for a file shared there and not expired, are served.
-  - Each piece is checked against the list as it lands and kept, so a
-    dropped download resumes, even after a restart. The finished file must
-    match the BLAKE3 id in the group's message; the sharer's own piece list
-    wins over anyone else's, and members who send bad pieces are dropped.
-  - Upload and download limits (Settings), with a lower limit during a
-    call or a stream so voice keeps priority.
-- **Vault:** received files are stored encrypted at rest, named by hash with no
-  extension, so they cannot be executed by double-click.
-- **Export (Save as)** is the only way out of the vault:
-  - Windows: Mark-of-the-Web + Defender scan via `IAttachmentExecute`.
-  - Linux: written without the execute bit; optional ClamAV scan if installed.
-  - Warning on executable types (`.exe .bat .ps1 .lnk .msi .scr`, shell scripts…).
-- File name sanitizing: right-to-left override characters, double extensions,
-  path traversal.
-- Images have metadata (EXIF, incl. GPS) stripped before sending.
-
----
-
-## 12. Security model summary
-
-### 12.1 Threats and mitigations
-
-| Threat | Mitigation |
-|---|---|
-| Eavesdropping | QUIC/TLS per link + MLS end-to-end + per-frame media encryption |
-| Strangers connecting / spam | Peer key allowlist, rate and size limits |
-| Malicious files | Vault (non-executable, encrypted), MOTW + AV scan on export |
-| Decoder exploits (C codecs, images) | Decoders run in a sandboxed low-privilege process |
-| Malicious profile scripts | Rhai sandbox with op/memory/size limits (§13) |
-| IP leaks | No link previews, no remote fetches in styles, relay-only mode |
-| Tampered updates | Signed updates only |
-| Rogue forwarder | AEAD + signatures; backup parents |
-| Rogue member | Instant local mute/block; kick by vote |
-
-### 12.2 Sandbox
-
-- Windows: AppContainer, no file or network access.
-- Linux: Landlock + seccomp + namespaces.
-- Sandboxed: image/audio/video decoders, `yt-dlp`. A crash only restarts the
-  sandboxed process.
-
----
-
-## 13. Customization (`zc-style`)
-
-The same engine styles **profile cards** and **skins the whole app**.
-
-### 13.1 Style language (CSS-like subset)
-
-```css
-card {
-  background: gradient(#1a3a6b, #4fa3e0);
-  border: 2px glow #8fd3ff;
-  font: "Pixel" 14;
-  avatar-shape: rounded;
-}
-name { color: #fff; shadow: 0 1 4 #000a; }
-```
-
-- Property allowlist: colors, gradients, borders, glow, bundled fonts, vault
-  images, simple animations.
-- No `url()`, no network fetches of any kind.
-
-### 13.2 Scripting (Rhai)
-
-```rust
-// shows "Good morning!" before noon
-on_render(|card| {
-    if time().hour < 12 { card.status = "Good morning!"; }
-});
-```
-
-- No file, network or system access; can only modify its own card.
-- Limits: operations per frame, memory, 64 KB script size. On a limit hit the
-  script is stopped and the card falls back to its static style.
-- Built-in examples and a live editor.
-
----
-
-## 14. UI
-
-- A **zero-sugar soda home page from the golden age of the web**, aged: worn
-  black with a faded folk-shawl print (cabbage roses with gold leaves, coin
-  dots, soda fizz, scratches) tiled behind everything. Groups, voice, chat and
-  members sit in square boxes with gold trim and hard shadows. Section titles
-  are crimson-to-plum title strips in gold capitals. Gold coins, corner
-  pieces and shawl fringe decorate cards; the toolbar's red rule has a row
-  of coins. Colours: black, ivory, pomegranate red and berry, with gold.
-- Type: Verdana for text, Times New Roman for headings and the extruded
-  "ZEROCUKRU" masthead (katakana ゼロククル under it),
-  Georgia italic for asides.
-- The footer has a scrolling ticker (it moves only while the window has
-  focus), a member counter in odometer digits and small two-part badges.
-- With no groups yet, the window is a masonry board: two boxes start or join
-  a group, the others are pictures. All artwork is original and drawn in
-  code (a magazine cover, a pomegranate, a katakana poster, the soda can, the
-  rose print); no images, characters or brand marks from elsewhere are used.
-  The sign-in screen shows the same pictures around the card when the window
-  is wide enough.
-- Files: an attach button by the message box (the Windows "Open" box) and
-  drag-and-drop on the window share files; file messages carry Download,
-  Save to Downloads and Show in folder buttons.
-- Accounts: "Delete account…" removes the account from this PC after the
-  passphrase is entered. With no account on the PC, the sign-in screen looks
-  for account files in Documents, Desktop, Downloads (also under OneDrive)
-  and on USB sticks, and offers the newest one.
-- The icon is the app's own can (`theme::paint_icon_can`, the same drawing as
-  the logo and the bouncing TV can), rendered at each icon size by the ignored
-  test `icon_shot` and packed by `app/assets/make_can_icon.py` (plain Python)
-  into the `.ico` for the installer, a `.res` linked into the exe and raw
-  pixels for the window icon:
-  `ZC_ICON_DIR=<folder> cargo test --release -p zerocukru --bin zerocukru icon_shot -- --ignored`
-  then `python app/assets/make_can_icon.py <folder>`.
-- Fonts are read from Windows at start: Verdana, Segoe UI and its icon font,
-  Georgia, Times New Roman, Segoe UI Black and Yu Gothic. Where one is
-  missing, egui's own fonts stand in.
-- Built with `egui` and a custom theme renderer driven by `zc-style`.
-
----
-
-## 15. Platform layer (`zc-platform`)
-
-Traits with Windows and Linux backends:
-
-| Trait | Windows | Linux |
-|---|---|---|
-| Screen capture | Windows Graphics Capture | PipeWire portal / XShm |
-| Video encode | NVENC / AMF / QSV | VAAPI / NVENC |
-| Key store | DPAPI | Secret Service |
-| Sandbox | AppContainer | Landlock + seccomp |
-| File export | MOTW + Defender | no exec bit + ClamAV |
-| Window effects | DWM blur | KWin blur / fallback |
-
-Packaging: MSI and portable exe on Windows. No Linux packages are made; the
-Linux column above is what someone building it themselves would get.
-CI builds and tests Windows on every change.
-
----
-
-## 16. Milestones
-
-1. Identity, invites, E2E text chat, file vault
-2. Voice
-3. File sharing with Save-as scanning
-4. Screen share (direct → tree → simulcast)
-5. Radio
-6. Sandboxed decoders and `yt-dlp`
-
----
-
-### 16.1 Milestone 1 status (done, terminal front end)
-
-Working: identity with passphrase-protected profile and backup; MLS groups;
-invites approved by vote with single-use, signed, expiring tickets; peer
-allowlist; signed chat log with offline catch-up (missed commits and messages)
-that respects the history rule; encrypted file vault with safe export.
-
-Known gaps, scheduled for later milestones:
-
-- Kick, channel and history-sharing votes are counted but not yet applied.
-- The member who accepts a join commits it directly; the lowest-key committer
-  rule (§5.4) and fork resolution are not wired in yet, so two members adding
-  people at the same moment could split the group.
-- Export adds Mark-of-the-Web; the Defender / ClamAV scan is not wired in yet.
-- Windows remembers the account per user with DPAPI, so the passphrase is
-  only asked once per PC; Linux still asks on every start (no keystore yet).
-  To move an account, Export account bundles the sealed identity and state
-  into one file that the passphrase opens on the other PC.
-- The default network preset uses n0's public relays and publishes the
-  peer's current address to n0's DNS lookup service. Relay-only privacy mode
-  and self-hosted relays come later.
-- Profiles beyond a display name (styles, scripts) come with `zc-style`.
-
-### 16.2 Prototype of milestones 2–5 (direct, no tree yet)
-
-Everything below runs straight between members over QUIC connections whose
-keys are bound to member identities, so it is end-to-end encrypted without an
-extra layer. Who is in voice, who shares a screen, the radio queue and display
-names are signalled inside MLS group messages (`GroupPayload::Signal`).
-
-- **Voice** (`zc-voice`): libopus 1.6 (`opusic-sys`, built with cmake) at
-  40 kbit/s, DTX and VBR: steadiness before richness. A per-call tuner
-  (`tune.rs`) picks clean / moderate / bad from the worst listener's loss
-  and round trip: DRED off, 400 ms or 1 s (32 kbit/s when bad), with
-  hysteresis. Lost frames come back from FEC, then DRED, then deep PLC. RNNoise suppression and its voice activity detection,
-  plus what sound survives suppression, gate the mic, with 100 ms pre-roll
-  and 600 ms hangover; adaptive jitter
-  buffer with FEC recovery and concealment that waits for late packets
-  rather than skipping them and lets quiet frames go to shrink again; sinc
-  resampling; full mesh over unreliable QUIC datagrams.
-  Each listener reports its loss once a second; for a lossy listener the
-  speaker adds copies of the last one or two frames to each packet
-  (redundancy, ~1% loss → 1 copy, ~4% → 2). Tuned with the loss simulator
-  in `zc-voice` (`cargo run --release -p zc-voice --example netsim`), which
-  replays Opus through LAN, Wi-Fi, 4G, relay and bad links: on busy Wi-Fi
-  and 4G it cuts audible breaks by about 2-3× against 0.2.1.
-- **Screen sharing** (`zc-video`): a chosen screen or a single window (its
-  own Windows Graphics Capture session, so covering windows stay private;
-  other systems poll the window), OpenH264
-  in screen-content mode at 1080p30 (6 Mbit/s). Picture quality comes before
-  delay: each frame is one QUIC stream, sent directly to each viewer, and a
-  viewer may fall up to a second (30 frames) behind before skipping to the
-  next keyframe. Only a backlog over 0.4 s that lasts half a second steps
-  the bitrate down (by 15%, to 15% at worst); it climbs back once every link
-  keeps up for a second. A share is open to the group or private to the
-  call: the streamer refuses viewers outside the call and drops those who
-  leave it.
-  OpenH264 is built with NASM assembly (about 6× faster encoding); window
-  capture waits only for what is left of each frame interval.
-  Sound goes along (Windows 10 2004+ process loopback, Opus music at
-  96 kbit/s as datagrams): a shared window sends only its app's sound, a
-  shared screen everything except ZeroCukru, so viewers never hear the
-  call back. Viewers outside the call get speakers just for the share.
-- **Link quality**: each member in voice shows signal bars; hovering gives
-  the round trip, whether the link is direct or relayed, and how much of
-  their voice is lost.
-- **Finding friends again**: each node listens on the same UDP port every
-  run (kept in the profile as `net.port`), and every message refreshes
-  where its sender was reached from, so members who restart, or whose
-  address changes, still meet without relays or lookups.
-- **Watching**: the player sits under the members list, with mute, volume,
-  Hide, Theater (the column slides out to about 62% of the window),
-  Pop out (an always-on-top picture-in-picture window) and full screen. It
-  shows the frames arriving per second and a meter for the stream's sound. Measured on this PC: a shared window sends
-  every frame its app draws; a 1440p screen at 1080p60 sends every frame
-  capture delivers (capture only delivers when the screen changes).
-- **Video encoding**: the graphics card's H.264 encoder (NVENC, AMF or
-  Quick Sync through Media Foundation, low-delay variable bitrate,
-  Constrained Baseline so every decoder copes), trying each one Windows
-  lists; openh264 on the CPU otherwise, or if the card's encoder fails
-  mid-share. On an RTX 5070 laptop, sharing the 1440p screen at 1080p60
-  takes about 1.1 CPU cores instead of 2.4. The CPU path splits each frame
-  into one slice per thread (openh264 only encodes slices in parallel):
-  15 ms instead of 21 ms for a busy 1080p frame. Both paths scale and
-  convert to YUV in one pass, and send nothing when a redraw is
-  identical to the last picture. `ZC_SOFTWARE_VIDEO=1` forces the CPU.
-- **Radio** (`zc-radio`): the member who adds the first link becomes the DJ,
-  fetches it (direct audio links, or anything `yt-dlp` can open if installed),
-  decodes it with Symphonia and streams it as 96 kbit/s Opus to everyone in
-  voice. Others' links are queued at the DJ.
-- **Files**: a download asks the sharer, who sends the file only if they
-  shared it in that group; the receiver checks its size and BLAKE3 id before
-  it enters their vault. Save exports to Downloads with Mark-of-the-Web.
-
-Known gaps:
-
-- No echo cancellation yet: use headphones.
-- Streams go from the sharer to every viewer; the forwarding tree (§9.1) and
-  simulcast come next. Fine for a few viewers on a good upload.
-- Decoders run in-process; the sandbox (§12.2) comes with milestone 6.
-- H.264 via OpenH264 is built from source. Cisco's patent licence only covers
-  its own binaries; shipping our own build is a known licensing question.
-
-## 17. Open questions
-
-1. Adding a friend: invite link, QR code, short code, or all three?
-2. Notifications: tray balloons, sounds, do-not-disturb rules.
+Every PC is an iroh endpoint. Its address is its Ed25519 public key. All
+connections use QUIC with TLS 1.3, and both sides check each other's key.
+
+Only keys from your groups are allowed to connect. A stranger's connection
+is refused before anything else happens. A separate "join" protocol accepts
+one short request from someone who holds a valid invite.
+
+Finding friends works in four ways at the same time:
+
+1. Our own lookup service (since 1.2), a small free web service in the
+   same signed format iroh uses. It only accepts a record signed by that
+   key, only if it is newer than the stored one, and records hold a relay
+   address, never an IP. Old records are deleted after 30 days.
+2. n0's address lookup service (n0 makes the iroh library), kept as a
+   backup.
+3. The BitTorrent mainline DHT. Each PC publishes a small signed note under
+   its key with the address of its relay. The note never includes its IP.
+4. Memory. The app listens on the same UDP port every time, and remembers
+   where each friend was last reached from. Most reconnects need no lookup.
+
+Two PCs first try to connect directly by punching through their routers.
+When that fails (about 10–20% of pairs, behind strict routers), traffic
+goes through a relay. Relays only see encrypted bytes. For now these are
+n0's free public relays; anyone can run their own.
+
+Congestion control is the standard Cubic. I tried BBR in 1.1.0. It was much
+better in simulated tests but lost more packets on real home internet, so
+1.1.1 went back.
+
+Idle connections send a keep-alive every 30 seconds and give up after 90
+seconds of silence. When the app closes normally it tells friends it is
+going offline, so they see it at once.
+
+Compatibility: the protocol names are fixed at `zerocukru/main/1.1.0` and
+`zerocukru/join/1.1.0`, so every version from 1.1.0 onwards can talk to
+every other. Messages are encoded with postcard, and new message types are
+only ever added at the end of their list, so older versions skip what they
+don't know. Versions up to 1.0.11 used their own version number as the
+protocol name and can only talk to themselves.
+
+Updates: the app checks GitHub releases at start and every 30 minutes. When
+nobody is in a call or a stream, it downloads the new version, swaps it in
+and restarts.
+
+
+## 4. Accounts
+
+One account is one Ed25519 key pair on one PC. It is saved in a file sealed
+with your passphrase, and Windows remembers it for you with DPAPI, so you
+only type the passphrase once per PC.
+
+You can export the account to a single file and open it on another PC with
+the passphrase. If you lose your PC without a backup, the account is gone,
+so the app asks you to make a backup.
+
+
+## 5. Groups and security
+
+Each group is an MLS group (using `openmls`). MLS gives forward secrecy:
+when someone leaves, the keys change, and they can't read
+anything sent afterwards. New members can only read messages sent after
+they joined.
+
+Admins run the group. Only admins can make invites, create, rename or delete
+channels, and make other people admins. Every change is a signed proposal,
+and every PC checks it on its own, so nobody can sneak in a change they
+aren't allowed to make. The person who created the group can't be kicked
+and is the only one who can delete it.
+
+Without a server, someone still has to decide the order of changes. The
+rule: the online member with the lowest key ID writes the change into the
+group. If two changes collide, every PC keeps the one with the lower hash.
+Because the rule is the same everywhere, all PCs agree without talking it
+over.
+
+When a group is deleted or someone leaves while others are offline, the PC
+remembers it for 180 days, so members who come back later are told.
+
+
+## 6. Chat
+
+Each channel is a signed log that only grows. When you come back online,
+any member who is online sends you what you missed, in order.
+
+Messages older than 90 days move into an encrypted archive file per group,
+which only loads when you ask for it. Shared files expire after 30 days.
+
+Messages can be edited and deleted by their author. Photos and GIFs show
+inline. Web links become clickable, but only http and https links open, and
+the app never fetches a link by itself, because that would reveal your IP
+to the website.
+
+Each message carries the time it was sent, shown in your own time zone.
+
+Presence: online, listening (the window is in the background and you're not
+in a call or watching anything) and offline.
+
+Notifications use the tray icon's Windows notifications and respect Focus
+Assist. Clicking one opens that chat. A soft sound plays for new messages,
+at most once every 3 seconds.
+
+
+## 7. Voice
+
+Microphone to speaker, the sound goes through these steps:
+
+1. A 90 Hz filter removes rumble.
+2. Echo removal. What your speakers play is used as a reference, the delay
+   to the mic is found, and an adaptive filter subtracts the echo. In tests
+   the echo ends up about 28 dB quieter after 3 seconds, while your own
+   voice stays within 1 dB.
+3. Noise removal with RNNoise.
+4. Automatic volume. It aims for an even level, learns only from speech,
+   and doesn't boost a noisy room. It turns sudden shouts down quickly.
+5. Voice focus. A small boost where speech is clear (around 3 kHz), a gentle
+   compressor, and a de-esser that softens sharp "s" sounds only when they
+   are strong.
+6. A soft limiter, so nothing clips.
+7. The voice gate. It decides when you are talking. It listens 80 ms ahead
+   and fades in before the word, so the first syllable is never cut. After
+   you stop, it waits 600 ms and then fades out.
+
+Each step can be switched off in Settings, except the rumble filter, limiter
+and gate.
+
+The sound is then compressed with Opus 1.6 (the official libopus) at about
+40 kbit/s and sent as small packets that are never re-sent. Silence sends
+almost nothing.
+
+Bad connections are handled in a few ways:
+
+- Each listener reports how many packets they lose. The speaker's app picks
+  one of three settings for the worst listener in the call: clean (normal
+  quality), moderate (adds about 400 ms of deep redundancy) or bad (about
+  1 second of deep redundancy and a slightly lower bitrate). It changes only
+  after a few seconds, so it doesn't flip back and forth.
+- Deep redundancy (DRED) hides a compressed summary of the last moments of
+  speech inside each packet, so the receiver can rebuild what was lost.
+  Older versions just ignore it.
+- For a lossy listener, the speaker also adds copies of the last one or two
+  frames to each packet.
+- The receiver's jitter buffer waits a little for late packets (60–240 ms,
+  depending on how jittery each person is). If a packet is still missing, it
+  is rebuilt from redundancy, and if that fails, the decoder fills the gap
+  with its neural guess.
+- Pauses between words don't count as lost packets.
+
+In tests with 8% bursty loss, the patched-over part of the audio dropped
+from 8.7% to 3.4%, for about 4 kbit/s more data.
+
+On the listening side, every voice gets its own volume and mute in the mixer.
+Voices are placed slightly left and right, alternating, like people around a
+table. A look-ahead limiter on the final mix keeps loud voices from
+crackling. Deafen silences voices and also mutes your mic.
+
+
+## 8. Screen sharing
+
+Only people in the voice call can share or watch. The streamer's PC refuses
+anyone who isn't in the call, and stops sending to someone the moment they
+leave.
+
+Capture uses Windows Graphics Capture. You can share a whole screen or a
+single window; a single window is captured on its own, so other windows on
+top of it stay private.
+
+Encoding uses the graphics card's H.264 encoder through Media Foundation
+(NVIDIA, AMD or Intel), or OpenH264 on the processor if the card can't.
+Sharing a 1440p screen at 1080p60 took about 1.1 CPU cores with the
+graphics card, against 2.4 on the processor.
+
+The frame rate stays steady. If the PC or the connection can't keep up, the
+picture gets smaller (1080p, 900p, 720p, 540p) instead of choppier. When
+frames start to pile up, the sender drops to 60% speed for a moment to clear
+the queue, because a late frame is worse than a missing one.
+
+The app's sound goes along: a shared window sends only that program's sound,
+and a shared screen sends everything except ZeroCukru itself, so viewers
+never hear the call echo back.
+
+Right now the streamer sends a separate copy to each viewer. That's fine for
+a few viewers on a decent upload. Forwarding through viewers is planned
+(see section 13).
+
+
+## 9. The TV, player and radio
+
+Streams play on a retro TV with a remote control. The TV screen is always
+16:9 and never changes size, whatever is on it. Other shapes get black bars.
+
+- ON/OFF turns the TV on (it tunes the first stream) or off (screensaver).
+- CH▲ goes through the streams of people in the call, in the order they
+  started.
+- CH▼ tunes a random free internet TV channel. Only you watch it; nothing is
+  sent to the call. The channel list comes from public lists, filtered to
+  cartoons, kids' shows and sci-fi, horror and mystery series. Adult channels
+  and re-streams of paid TV brands are filtered out. Dead channels are
+  skipped automatically. The first time you use it, the app tells you that
+  it will contact those TV stations directly.
+- VOL and MUTE control the TV's sound. INFO opens the stats panel.
+
+Double-clicking a stream opens it in a small always-on-top window.
+
+The same player plays shared videos and music. You can click or drag the
+time bar to jump, Space plays and pauses, and the arrow keys jump 5
+seconds. Videos and the internet TV are decoded by ffmpeg, which has to be
+installed.
+
+The radio: paste a song link, and the first person to add one becomes the
+DJ. Their PC fetches the audio and streams it to everyone in the call at
+96 kbit/s.
+
+
+## 10. Files
+
+Files are split into 1 MB pieces. A download asks every member who has the
+file and takes pieces from all of them, a few at a time. Each piece is
+checked as it arrives and saved, so a download continues after a crash or
+restart. The finished file has to match the BLAKE3 hash in the group
+message. Members who send bad pieces are dropped. Files can be up to 8 GB.
+
+File transfers run at a lower priority than voice and video, and you can set
+upload and download limits, with a lower limit during calls.
+
+Received files go into the vault: stored encrypted, named by their hash and
+without an extension, so they can't be opened by a double-click. "Save as"
+is the only way out. It marks the file as coming from the internet, so
+Windows checks it, warns about programs and scripts, and cleans up tricky
+file names (hidden right-to-left characters, double extensions, paths that
+try to escape the folder).
+
+
+## 11. The window
+
+The look is an old-web "zero sugar" soda page: worn black, a faded rose
+print, square boxes with gold trim, red title strips and gold coins. All
+artwork is drawn in code; no outside images or brand marks are used.
+
+The window has its own title bar with minimise, maximise and close, and can
+be dragged, snapped and resized from every edge. It opens at 993 × 998 and
+can't be made smaller than that.
+
+The layout from left to right: members, channels and voice, the mixer, and
+the TV underneath; the chat is on the right. When space is short, toolbar
+buttons shrink to icons, but the logo always stays.
+
+Settings slide in from the right and are split into sections (Sound, Voice,
+Chat, Window, Files, Updates) with jump links at the top.
+
+The icon is the app's own soda can, drawn in code and rendered into the
+icon files by a test. After an update, old Start menu, desktop and taskbar
+shortcuts are pointed at the new icon.
+
+
+## 12. Security summary
+
+- Eavesdropping: QUIC with TLS on every connection, plus MLS end-to-end
+  encryption for groups.
+- Strangers and spam: only group keys can connect; messages have size and
+  rate limits.
+- Dangerous files: the encrypted vault, no extensions, and Windows' checks
+  when saving.
+- Leaking your IP: no link previews, and the DHT note holds only your relay,
+  not your IP.
+- A bad member: anyone can mute a person for themselves at once. Removing a
+  member from a group isn't built yet.
+- Internet TV: ffmpeg is only allowed to use web protocols, so a channel
+  list can't make it open files on your PC.
+
+
+## 13. Known gaps and plans
+
+- Streams: each viewer gets a copy straight from the streamer, which limits
+  how many people can watch on a slow upload. The plan is a forwarding tree,
+  where each viewer passes the stream on to two or three others, plus a
+  smaller second version of the stream for slow viewers.
+- Decoders: video and pictures are decoded inside the app. The plan is a
+  separate locked-down helper process (a Windows AppContainer), so a broken
+  or malicious stream can't reach your files.
+- H.264 licensing: the app ships its own build of OpenH264. Cisco's patent
+  licence only covers Cisco's own binaries. The plan is to use Windows'
+  built-in H.264 for everything and to download Cisco's official file only
+  where Windows doesn't have one.
+- Relays still depend on n0. Lookup no longer does (our own service and
+  the DHT both work without it), but the free plan it runs on can't host a
+  relay. The plan is our own relay later, plus finding friends on the same
+  local network.
+- ffmpeg has to be installed separately for videos and the internet TV.
+- Not built yet: removing a member from a group, stripping location data
+  from shared photos, one-to-one mail, custom profile styles, and sharing
+  old history with new members.

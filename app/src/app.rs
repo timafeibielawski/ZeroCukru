@@ -2637,7 +2637,7 @@ impl App {
         self.media.shared.chime(true);
         self.send_signal(g, &Signal::Voice { on: true }, None)?;
         Ok(vec![format!(
-            "Joined voice in \"{}\". Use headphones: echo cancellation is not in yet.",
+            "Joined voice in \"{}\".",
             self.group_label(g)
         )])
     }

@@ -1,182 +1,208 @@
 # ZeroCukru
 
-A peer-to-peer, Discord-like communication app for groups of friends on
-Windows: text chat with channels, voice calls, screen and game streaming, and
-file sharing. There is no company server in the middle. Every member's PC is
-part of the network.
+ZeroCukru is a chat app for small groups of friends, a bit like Discord, but
+without a company server in the middle. You get text channels, voice calls,
+screen sharing, a shared TV and file sharing. Every friend's PC is part of
+the network, and the messages go straight from one PC to another.
 
-*Zero cukru* is Polish for "zero sugar": everything you need to talk, nothing
-added on top.
+The name is Polish for "zero sugar": everything you need to talk, and
+nothing added on top.
 
-## The idea
+It runs on Windows. It is made for groups of up to about 25 people.
 
-I built ZeroCukru because most group-chat apps are a building you rent a
-room in. Your messages, voice
-and streams go through the company's servers, which store them, can read
-much of them, and can change the rules, the price or the features whenever
-they like.
 
-I wanted to start from the other end. A group is just the people in it:
+## Why I made it
 
-- **Your PCs are the network.** Messages, voice and video go straight from
-  one member to another. Nobody runs a server for the group, and nothing
-  depends on a company staying in business.
-- **Only members get in.** Each account is a key pair on one device. A PC
-  only accepts connections from keys the group has let in, so a stranger
-  can't even open a connection.
-- **Everything is end-to-end encrypted.** Groups use MLS (RFC 9420), the
-  standard behind modern secure group messaging. When someone leaves, the
-  keys change, so they can't read what comes next.
-- **Admins run the group.** Only admins make invites and add or remove
-  channels. Only the person who created a group can delete it, and nobody
-  can throw them out.
-- **Small and fast.** A native Rust program with no built-in web browser.
-  It is made for groups of up to about 25 people.
+Most chat apps work like renting a room in someone else's building. Your
+messages and calls pass through their servers, they keep copies, and they
+can change the rules or the price whenever they want.
 
-## What it does
+I wanted to try the other way around. In ZeroCukru a group is just the
+people in it:
 
-- Encrypted group chats with channels, invites and offline catch-up:
-  when you come back online, any member who is online sends you what you
-  missed.
-- Voice calls with the clean-up Discord and Teams use: echo removal, noise
-  suppression, automatic volume and a soft voice gate, all switchable.
-- Screen, window or game streaming up to 1080p at a steady 25–30 fps, with a
-  live viewer count.
-- File sharing in verified, resumable pieces, downloaded from every member
-  who has the file.
-- Automatic updates: a new version replaces the program in place and
-  restarts, with no installer to click through.
+- Your PCs are the network. Nobody has to run a server for the group.
+- Only members can connect. Every account is a key, and a PC only talks to
+  keys its groups have let in. A stranger can't even start a connection.
+- Everything is end-to-end encrypted. Groups use MLS, the same standard
+  modern secure messengers use. When someone leaves, the keys change, so
+  they can't read anything that comes after.
+- Admins run the group. They make invites and manage channels. The person
+  who created the group can't be kicked out, and only they can delete it.
+- It's a small native program written in Rust, with no web browser built in.
+
+
+## What you can do with it
+
+Chat
+- Text channels with invites. When you come back online, any friend who is
+  online sends you what you missed.
+- Edit and delete your own messages. Every message shows the time it was
+  sent, with "Today" and "Yesterday" lines between days.
+- Photos and GIFs show right in the chat. Web links are clickable.
+- Paste a screenshot or files with Ctrl+V to send them.
+- Windows notifications and a soft sound for new messages.
+- Adjustable chat text size.
+- Friends show as online (green), listening (yellow, the app is in the
+  background) or offline.
+
+Voice
+- Voice calls with the usual clean-up: echo removal, noise removal,
+  automatic volume and "voice focus". Each one can be switched off.
+- A mixer where you can turn each person up, down or off just for you.
+- Voices are placed slightly left and right, like people around a table.
+- The sound stays clear on bad connections (more about that below).
+
+Screen sharing and the TV
+- Share a screen, a window or a game with the people in your call. Only
+  people in the call can watch.
+- Streams play on a small retro TV with a remote control. The up channel
+  key goes through your friends' streams. The down key tunes to a random
+  free internet TV channel with cartoons or sci-fi shows, which only you
+  see.
+- The same player plays shared videos and music, with a time bar you can
+  click and drag.
+- Double-click a stream to pop it out into a small window.
+
+Files
+- Share files of up to 8 GB. They download in pieces from every member who
+  has them, and a broken download continues where it stopped.
+- Received files are stored encrypted and can't be run by accident. Saving
+  one out marks it as "from the internet", so Windows checks it.
+
+Other
+- A shared radio: paste a song link and everyone in the call hears it.
+- A stats panel (the INFO key on the remote) that shows connection quality,
+  voice loss and stream numbers. "Copy stats" helps with bug reports.
+- The app updates itself. A new version installs when you're not in a call.
+
 
 ## Try it
 
-Download the Windows installer or portable app from the
-[releases page](https://github.com/timafeibielawski/ZeroCukru/releases).
-Create an account, make a group, and send a friend an invite. The app is
-unsigned, so Windows may show a SmartScreen warning.
+Download the installer or the portable version from the releases page:
+https://github.com/timafeibielawski/ZeroCukru/releases
 
-To build it yourself with Rust:
+Make an account, create a group and send a friend an invite. The app isn't
+signed yet, so Windows SmartScreen may warn you: click "More info", then
+"Run anyway".
 
-```sh
-cargo run --release -p zerocukru --bin zerocukru
-```
+Playing shared videos and the internet TV needs ffmpeg installed.
 
-Windows is the only platform I build and test. The Linux code is still there
-for anyone who wants to build it themselves, without support.
+To build it yourself you need Rust, NASM and CMake:
 
-## How the communication works
+    cargo run --release -p zerocukru --bin zerocukru
+
+I only build and test on Windows. The Linux code is still in the project for
+anyone who wants to try it, but I don't support it.
+
+
+## How it works
 
 ### Finding each other
 
-Every PC has an address that is its public key, not an IP. To reach a friend,
-the app has to find out where that key is right now, which changes whenever
-they move between home, work or a phone hotspot.
+Every PC's address is its public key, not an IP address. To call a friend,
+the app first has to find out where that key is right now, because it
+changes when they move between home, school or a phone hotspot.
 
-ZeroCukru looks it up two ways: through n0's address lookup (the one iroh
-ships with), and in the **BitTorrent mainline DHT**, the same worldwide,
-serverless directory that torrent clients use. Millions of computers each
-hold a small part of the DHT, so no one owns it and it can't be switched
-off. Each PC publishes a small signed record under its key. The record
-holds the address of the relay it is reachable through, never its own IP.
-In my test, two fresh PCs found each other through the DHT alone in 2.8
-seconds.
+The app looks in three places at once: our own small lookup service, the
+lookup service of n0 (the company behind the networking library I use) as a
+backup, and the BitTorrent DHT, a huge shared directory that torrent apps
+use. Our service only accepts notes signed by the key they belong to. Nobody owns the DHT, so it can't be turned
+off. Each PC puts a small signed note there saying which relay it can be
+reached through. The note never contains its IP address.
 
-### Connecting directly
+The app also remembers where friends were last time, and uses the same
+network port every time it starts, so friends usually find each other again
+without any lookup.
 
-Once two PCs know about each other, they try to connect directly, punching
-through home routers (NAT hole-punching). Most pairs succeed. Then the
-traffic goes straight between the two PCs over QUIC, encrypted with
-TLS 1.3 and checked against the friend's key.
+### Connecting
 
-About 10–20% of pairs sit behind strict or carrier-grade NAT and can't
-connect directly. For them, traffic goes through a **relay**. A relay only
-passes along encrypted bytes and can't read them. The relays are public ones
-run by n0, the makers of the iroh networking library, at no charge. Anyone
-can run their own instead.
+Two PCs first try to connect directly, through their home routers. This
+works for most people. The connection uses QUIC, which is encrypted with
+TLS 1.3, and each side checks the other's key.
 
-### The protocol (as of 1.1.1)
+For about 10 to 20 percent of people, the router doesn't allow a direct
+connection. Their traffic goes through a relay instead. A relay only passes
+encrypted data along and can't read it. Right now the relays are n0's free
+public ones, but anyone can run their own.
 
-- **One connection per friend.** iroh's QUIC with standard Cubic congestion
-  control, TLS 1.3, and the friend's key checked on both ends. Lookup goes
-  through n0's address lookup and the DHT at the same time; whichever
-  answers first wins.
-- **Two protocol names.** `zerocukru/main/1.1.0` carries all group traffic
-  and only lets in keys the group knows. `zerocukru/join/1.1.0` takes one
-  short request from someone holding an invite. Both names are frozen at
-  1.1.0, so every version from 1.1.0 on talks to every other.
-- **Messages that age well.** Everything is encoded with postcard, and new
-  kinds of message are only ever added at the end. An older version skips
-  what it can't read instead of failing. In 1.1.1 that covers group
-  renames and a stream's start time (for the tape counter): a 1.1.0 PC
-  simply doesn't show them until it updates.
-- Versions up to 1.0.11 used their own version as the protocol name, so
-  they only talk to themselves.
+An idle connection only sends a small "still here" message every 30
+seconds, so the app uses almost no data when nobody is talking.
 
-### The delivery pipelines
+### Staying compatible
 
-| What | Pipeline |
-|---|---|
-| Chat, invites, admin changes | Reliable QUIC streams, encrypted by the group's MLS keys. Missed messages are sent by whoever is online when you come back. |
-| Voice | Mic → echo removal, noise suppression, auto volume, look-ahead gate → Opus 1.6 at about 40 kbit/s, tuned per call to the worst listener's loss and delay → unreliable datagrams. A lost packet is rebuilt (deep redundancy, then neural concealment), never waited for. On your side every voice gets its own volume and mute, then a place in the room: people sit alternately left and right, spread evenly per side. |
-| Screen sharing | Capture → H.264 on the graphics card (or the CPU) → encrypted per frame → split into datagrams → a forwarding tree, where each viewer passes encrypted frames on to 2–3 others, so the streamer's upload stays flat. When frames start queuing the sender drains to 60% of the rate; on slow links it lowers resolution, not frame rate. |
-| Files | BLAKE3-checked pieces at lower priority, so they never slow a call, downloaded from every member who has them. Videos, audio and pictures open in the app's own player. |
-| Updates | The app checks GitHub releases, downloads the new version, and swaps itself once you're not in a call or a stream. |
+All versions from 1.1.0 onwards can talk to each other. When I add a new
+kind of message, it always goes at the end of the list, and an older
+version just skips messages it doesn't understand. Versions up to 1.0.11
+can only talk to themselves.
 
-## Practical discoveries
+### What happens to each kind of data
 
-Things I learned while building it, most of them by measuring.
+Chat messages, invites and admin changes go over reliable connections and
+are encrypted with the group's keys. Whoever is online sends missed messages
+to people who come back.
 
-**BBR looked better on paper than at home.** QUIC normally uses Cubic
-congestion control, which treats every lost packet as a sign of overload
-and cuts the sending rate. On simulated lossy links **BBR**, which measures
-the real bandwidth and delay instead, did far better, so 1.1.0 used it.
-Between real PCs it lost more packets, so 1.1.1 went back to Cubic and the
-pre-1.1.0 network setup, keeping the DHT as an extra way to find each other:
+Voice goes from the microphone through the clean-up steps, then into the
+Opus 1.6 codec at about 40 kbit/s, and out as small packets that are never
+re-sent. If a packet is lost, the receiver rebuilds the missing sound
+instead of waiting for it. Each listener reports how much they lose, and
+the speaker's app adjusts to the worst listener in the call.
 
-| Simulated link | Cubic | BBR |
-|---|---|---|
-| 12 Mbit/s, 1% loss | 1.1–1.5 Mbit/s, 26.6–30 fps | 6 Mbit/s 1080p, 29.3–29.9 fps |
-| 20 Mbit/s, 0.5% loss | 21.4 fps | 28.1 fps |
+Screen sharing captures the screen, compresses it to H.264 on the graphics
+card (or the processor if the card can't), and sends it to each viewer in
+the call. If the connection gets slow, the picture gets smaller, but the
+frame rate stays smooth.
 
-**The graphics card won't slow down.** NVIDIA's built-in Windows H.264
-encoder ignores every bitrate, quality and quantizer setting. It never sends
-less than about 4.5 Mbit/s. So on a slow link the app lowers the
-**resolution** instead (1080 → 900 → 720 → 540), and switches to the CPU
-encoder if the card still sends too much. The frame rate stays put. On a
-4 Mbit/s link this took streams from about 15 fps to 26–30 fps.
+Files travel in 1 MB pieces with a checksum each, at a lower priority than
+voice, so downloads never make a call stutter.
 
-**Late is worse than missing.** For live video, a frame that arrives late
-is useless. When frames start queuing, the sender briefly drops to 60% of
-the rate to clear the queue, rather than letting delay pile up.
 
-**Voice pops come from hard edges.** Every click I chased came from sound
-starting or stopping too sharply: the gate opening, a packet lost, the
-limiter reacting. The fix each time was a short fade. The gate looks 80 ms
-ahead and fades in before the word, so the start of a sentence is never cut.
+## Things I learned while building it
 
-**Why I use the DHT and not a company's directory.** I compared how
-others solve "finding each other":
+The graphics card won't go slower. NVIDIA's Windows encoder ignores every
+bitrate setting and never sends less than about 4.5 Mbit/s. So on a slow
+connection the app shrinks the picture (1080p, then 900p, 720p, 540p)
+instead, and switches to the processor if needed. On a 4 Mbit/s link this
+took streams from about 15 frames per second to 26–30.
 
-- **Discord, Teams:** everything goes through their servers.
-- **Radmin VPN, Hamachi:** a central server introduces PCs, then they
-  connect directly or through the company's relays.
-- **Steam:** Valve's network (Steam Datagram Relay) does discovery, NAT
-  punching and relays. That's why P2P games still need Steam running.
-- **BitTorrent:** a DHT that nobody owns, plus direct connections.
+Late is worse than missing. For live video, a frame that arrives late is
+useless. When frames start piling up, the sender briefly drops to 60% speed
+to clear the queue.
 
-ZeroCukru follows the BitTorrent model for discovery, and keeps a relay
-only as a fallback for PCs that can't connect directly.
+Clicks in voice come from sudden edges. Every click I chased came from
+sound starting or stopping too sharply. The fix was always a short fade.
+The voice gate also listens 80 ms ahead, so the start of a word is never
+cut off.
 
-The full design, with the encryption, admins, voice chain and streaming
-tree, is in [docs/DESIGN.md](docs/DESIGN.md).
+Silence isn't packet loss. The loss meter used to count the pauses between
+words as lost packets, because nothing arrived. Now it ignores gaps where
+the speaker simply wasn't talking.
+
+The newer congestion control wasn't better at home. BBR looked much better
+than the standard Cubic in my simulated tests, but on real home internet it
+lost more packets. So I went back to Cubic.
+
+Two kinds of repair don't stack. Opus has normal error correction and a
+newer "deep redundancy" that rebuilds up to a second of lost speech. With
+both on, the codec gave deep redundancy almost no room. Deep redundancy
+alone worked much better: at 8% packet loss, the patched-over sound went
+from 8.7% of the audio to 3.4%.
+
+How other apps find each other. Discord and Teams send everything through
+their own servers. Hamachi and Radmin VPN use a central server to introduce
+PCs. Steam uses Valve's own network for finding and relaying. BitTorrent
+uses a DHT that nobody owns. ZeroCukru follows BitTorrent for finding
+people, and only uses a relay when a direct connection is impossible.
+
+More details are in [docs/DESIGN.md](docs/DESIGN.md).
+
 
 ## License
 
-ZeroCukru is under the [Functional Source License 1.1](LICENSE), with
-Apache 2.0 as the future licence (FSL-1.1-ALv2).
+ZeroCukru uses the [Functional Source License 1.1](LICENSE), which turns
+into Apache 2.0 later (FSL-1.1-ALv2).
 
-- You may read, use, change and share the code for anything except a
-  competing commercial product or service.
-- Two years after each version is released, that version also becomes
-  available under the Apache License 2.0, with no limits.
-- Versions released before the switch (up to 1.0.11) stay under
-  AGPL-3.0-or-later.
+- You can read, use, change and share the code for anything except a
+  competing commercial product.
+- Two years after each version comes out, that version is also available
+  under the Apache License 2.0, with no limits.
+- Versions up to 1.0.11 stay under AGPL-3.0-or-later.

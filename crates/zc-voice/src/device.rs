@@ -31,7 +31,7 @@ const LOOKAHEAD: usize = 5;
 /// start of the word, so nothing is cut.
 const ONSET_FRAMES: u32 = 3;
 /// Once the hangover runs out, the sound fades away over this many frames
-/// (160 ms) instead of stopping dead.
+/// (40 ms) instead of stopping dead.
 const FADE_OUT: u32 = 8;
 const VOICE_PROBABILITY: f32 = 0.5;
 
@@ -679,7 +679,8 @@ fn encoder_loop(
                     .store(echo.delay_ms() as u32, Ordering::Relaxed);
             }
             let mut voice = 1.0f32;
-            if !settings.raw_mic.load(Ordering::Relaxed) {
+            let denoising = !settings.raw_mic.load(Ordering::Relaxed);
+            if denoising {
                 voice = 0.0;
                 // RNNoise works on 10 ms blocks in 16-bit range.
                 for block in frame.chunks_mut(half) {
@@ -708,7 +709,7 @@ fn encoder_loop(
                 (voice, if stands_out { level } else { 0.0 })
             };
             if !settings.auto_volume_off.load(Ordering::Relaxed) {
-                agc.process(&mut frame, voice >= 0.6 && stands_out);
+                agc.process_in_noise(&mut frame, voice >= 0.6 && stands_out, floor.floor());
                 settings.auto_gain.store(
                     (agc.gain_db() * 10.0 + 1000.0).max(0.0) as u32,
                     Ordering::Relaxed,
@@ -1413,6 +1414,64 @@ mod tests {
         );
         assert!(gains[15].0 > gains[18].0 && gains[18].2, "{gains:?}");
         assert!(!gains[20].2, "{gains:?}");
+    }
+
+    /// What the mic path keeps of quiet word endings and how much room is
+    /// left between words, on real speech with a fan behind it (no
+    /// network). Per 20 ms frame, output level against the clean input's:
+    /// "tails" is the quiet speech frames relative to loud ones (1.0 = kept
+    /// as is), "pause" the level between words against loud speech.
+    /// ZC_SPEECH_WAV=<wav>.
+    #[test]
+    #[ignore]
+    fn quiet_tails_and_pauses() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        for (fan, gain) in [(0.004f32, 0.3f32), (0.02, 0.3), (0.06, 0.3), (0.02, 0.1)] {
+            let sent = send_speech(&speech, VoiceEffects::default(), fan, gain);
+            let mut dec = crate::opus::Decoder::new().unwrap();
+            let frames = speech.len() / FRAME;
+            let mut out = vec![0f32; frames * FRAME];
+            // The mic path runs LOOKAHEAD frames behind.
+            for (seq, p) in &sent {
+                let i = (*seq as usize).saturating_sub(1 + LOOKAHEAD);
+                if i < frames {
+                    let pcm: Vec<f32> = dec
+                        .decode(Some(p), false)
+                        .iter()
+                        .step_by(2)
+                        .copied()
+                        .collect();
+                    out[i * FRAME..i * FRAME + FRAME.min(pcm.len())]
+                        .copy_from_slice(&pcm[..FRAME.min(pcm.len())]);
+                }
+            }
+            let (mut loud, mut tail, mut pause) = (vec![], vec![], vec![]);
+            for i in 0..frames {
+                let r = crate::rms(&speech[i * FRAME..(i + 1) * FRAME]) * gain;
+                let o = crate::rms(&out[i * FRAME..(i + 1) * FRAME]);
+                if r > 0.03 {
+                    loud.push(o / r);
+                } else if (0.002..0.01).contains(&r) {
+                    tail.push(o / r);
+                } else if r < 0.0005 {
+                    pause.push(o);
+                }
+            }
+            let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+            let l = mean(&loud);
+            println!(
+                "fan {fan:<5} voice x{gain}: tails {:.2} ({} frames), pause {:.1} dB re loud speech ({} frames)",
+                mean(&tail) / l,
+                tail.len(),
+                20.0 * (mean(&pause) / (l * 0.03 * gain.max(0.01)).max(1e-9))
+                    .max(1e-9)
+                    .log10(),
+                pause.len()
+            );
+        }
     }
 
     /// Compares gate rules on real speech: ZC_SPEECH_WAV=<16-bit 48 kHz wav>.

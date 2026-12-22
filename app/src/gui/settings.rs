@@ -502,6 +502,23 @@ fn tick(ui: &mut egui::Ui, on: &mut bool, label: &str, seed: u32) -> egui::Respo
     resp
 }
 
+/// The Settings sections, in page order, for the jump links at the top.
+const SECTIONS: [&str; 6] = ["Sound", "Voice", "Chat", "Window", "Files", "Updates"];
+
+/// Underlined red-pen words that act as a button.
+fn link(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .font(hand(19.0))
+                .color(RED_PEN)
+                .underline(),
+        )
+        .sense(Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).font(hand(17.0)).color(PENCIL));
 }
@@ -611,52 +628,27 @@ impl Gui {
     }
 
     fn updates_notes(&mut self, ui: &mut egui::Ui) {
-        let h = heading(ui, "Updates", 70);
-        star(
-            ui.painter(),
-            pos2(h.right() + 22.0, h.center().y),
-            8.0,
-            71,
-            RED_PEN,
-        );
-        note(
-            ui,
-            "new versions come from GitHub and go in by themselves (after a call or stream). \
-             every version from 1.1.0 on talks to the others",
-        );
         let status = match &self.update {
-            super::Update::Idle => format!("you have {}", zerocukru::update::VERSION),
-            super::Update::Checking(_) => "looking...".into(),
+            super::Update::Idle => format!("Version {}", zerocukru::update::VERSION),
+            super::Update::Checking(_) => "Checking...".into(),
             super::Update::UpToDate => {
-                format!("{} is the newest. nice", zerocukru::update::VERSION)
+                format!("Version {} is the newest", zerocukru::update::VERSION)
             }
-            super::Update::Found(r) => format!("{} goes in after this call or stream", r.version),
-            super::Update::Applying(r, _) => format!("getting {}...", r.version),
-            super::Update::Failed(e) => format!("couldn't check: {e}"),
+            super::Update::Found(r) => format!("{} installs after this call", r.version),
+            super::Update::Applying(r, _) => format!("Getting {}...", r.version),
+            super::Update::Failed(e) => format!("Couldn't check: {e}"),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(status).font(hand(19.0)).color(INK));
+            ui.label(RichText::new(status).font(hand(20.0)).color(INK));
             let busy = matches!(
                 self.update,
                 super::Update::Checking(_) | super::Update::Applying(..)
             );
-            if !busy
-                && ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new("look now")
-                                .font(hand(18.0))
-                                .color(RED_PEN)
-                                .underline(),
-                        )
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
+            if !busy && link(ui, "check now").clicked() {
                 self.check_updates_now(ui.ctx());
             }
         });
+        note(ui, "Updates install by themselves.");
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -727,25 +719,39 @@ impl Gui {
     }
 
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
-        let title = ui
-            .label(
-                RichText::new("Settings ~ my lil notebook")
-                    .font(hand(36.0))
-                    .color(INK),
-            )
-            .rect;
-        underline(ui.painter(), title.left_bottom(), title.width(), 21, INK);
-        ui.add_space(14.0);
+        // Jump links to each section, so nothing is a long scroll away.
+        let jump_id = egui::Id::unique("settings-jump");
+        let mut jump: Option<&'static str> = ui.ctx().data(|d| d.get_temp(jump_id));
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in SECTIONS.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("\u{00B7}").font(hand(20.0)).color(PENCIL));
+                }
+                if link(ui, name).clicked() {
+                    jump = Some(name);
+                }
+            }
+        });
+        ui.add_space(10.0);
+        let mut section = |ui: &mut egui::Ui, name: &'static str, seed: u32| {
+            let h = heading(ui, name, seed);
+            if jump == Some(name) {
+                ui.scroll_to_rect(h.expand(4.0), Some(egui::Align::TOP));
+                jump = None;
+            }
+            h
+        };
 
         // ---- sound
-        let h = heading(ui, "Sound", 30);
+        let h = section(ui, "Sound", 30);
         headphones_doodle(
             ui.painter(),
             pos2(h.right() + 44.0, h.center().y + 2.0),
             0.9,
             31,
         );
-        match self.media.clone() {
+        let media = self.media.clone();
+        match &media {
             // The design screenshot shows the menus with made-up devices.
             None if cfg!(test) && std::env::var("ZC_SHOT_MENU").is_ok() => {
                 let mics: Vec<zc_voice::DeviceInfo> = ["Headset Microphone", "Webcam Mic"]
@@ -755,10 +761,10 @@ impl Gui {
                         name: n.to_string(),
                     })
                     .collect();
-                device_pick(ui, "zc-mic", "Microphone:", &None, &mics);
-                device_pick(ui, "zc-speakers", "Speakers / headphones:", &None, &mics);
+                device_pick(ui, "zc-mic", "Microphone", &None, &mics);
+                device_pick(ui, "zc-speakers", "Speakers", &None, &mics);
             }
-            None => note(ui, "(sign in first, then pick your mic + speakers here)"),
+            None => note(ui, "Sign in to pick your mic and speakers."),
             Some(media) => {
                 if self.devices.is_none() {
                     self.devices = Some((zc_voice::input_devices(), zc_voice::output_devices()));
@@ -766,17 +772,13 @@ impl Gui {
                 let (inputs, outputs) = self.devices.clone().unwrap_or_default();
                 let mut choice = media.devices();
                 let mut changed = false;
-                if let Some(c) = device_pick(ui, "zc-mic", "Microphone:", &choice.input, &inputs) {
+                if let Some(c) = device_pick(ui, "zc-mic", "Microphone", &choice.input, &inputs) {
                     choice.input = c;
                     changed = true;
                 }
-                if let Some(c) = device_pick(
-                    ui,
-                    "zc-speakers",
-                    "Speakers / headphones:",
-                    &choice.output,
-                    &outputs,
-                ) {
+                if let Some(c) =
+                    device_pick(ui, "zc-speakers", "Speakers", &choice.output, &outputs)
+                {
                     choice.output = c;
                     changed = true;
                 }
@@ -785,129 +787,73 @@ impl Gui {
                     // Applies at once if a call or a watched stream is open.
                     self.command("/voice restart");
                 }
-                ui.horizontal(|ui| {
-                    note(ui, "plugged something in?");
-                    if ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new("look again")
-                                    .font(hand(18.0))
-                                    .color(RED_PEN)
-                                    .underline(),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.devices = None;
-                        self.command("/voice restart");
-                    }
-                });
-                if let Some(v) = super::volume_slider(
-                    ui,
-                    RichText::new("Voices:").font(hand(21.0)).color(INK),
-                    media.voice_volume(),
-                ) {
-                    media.set_voice_volume(v);
+                if link(ui, "refresh device list").clicked() {
+                    self.devices = None;
+                    self.command("/voice restart");
                 }
-                if let Some(v) = super::volume_slider(
-                    ui,
-                    RichText::new("Streams:").font(hand(21.0)).color(INK),
-                    media.screen_volume(),
-                ) {
-                    media.set_screen_volume(v);
-                }
-                note(ui, "(2 on the slider is 100%, all the way is 200%)");
-                ui.add_space(8.0);
+            }
+        }
+        ui.add_space(14.0);
+
+        // ---- voice
+        section(ui, "Voice", 36);
+        match &media {
+            None => note(ui, "Sign in first."),
+            Some(media) => {
                 let mut fx = media.effects();
                 let before = fx;
                 tick(ui, &mut fx.noise, "Remove background noise", 32);
-                tick(
-                    ui,
-                    &mut fx.echo,
-                    "Remove echo (for speakers instead of headphones)",
-                    33,
-                );
-                tick(
-                    ui,
-                    &mut fx.auto_volume,
-                    "Even out my mic volume automatically",
-                    34,
-                );
-                tick(
-                    ui,
-                    &mut fx.focus,
-                    "Voice focus (clearer, more even voice)",
-                    35,
-                );
-                note(
-                    ui,
-                    "like discord and teams. echo removal learns your room in the first few seconds",
-                );
+                tick(ui, &mut fx.echo, "Remove echo", 33);
+                tick(ui, &mut fx.auto_volume, "Even out my volume", 34);
+                tick(ui, &mut fx.focus, "Voice focus", 35);
                 if fx != before {
                     media.set_effects(fx);
                 }
             }
         }
-        ui.add_space(16.0);
+        ui.add_space(14.0);
 
-        // ---- files
-        if let Some(media) = self.media.clone() {
-            heading(ui, "File speed", 40);
-            let mut speed = media.speed();
-            let before = speed;
-            let kbs = |ui: &mut egui::Ui, label: &str, v: &mut u32| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).font(hand(21.0)).color(INK));
-                    ui.add(
-                        egui::DragValue::new(v)
-                            .range(0..=1_000_000)
-                            .speed(50.0)
-                            .suffix(" KB/s"),
-                    );
-                    if *v == 0 {
-                        ui.label(RichText::new("(no limit)").font(hand(17.0)).color(PENCIL));
-                    }
-                });
-            };
-            kbs(ui, "Upload:", &mut speed.up);
-            kbs(ui, "Download:", &mut speed.down);
-            tick(
-                ui,
-                &mut speed.slow_when_busy,
-                "Slow files down while I'm in a call or a stream",
-                41,
+        // ---- chat
+        section(ui, "Chat", 60);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Text size").font(hand(21.0)).color(INK));
+            let mut size = self.chat_text;
+            let r = ui.add(
+                egui::Slider::new(&mut size, super::CHAT_TEXT_MIN..=super::CHAT_TEXT_MAX)
+                    .show_value(false)
+                    .step_by(0.05),
             );
-            if speed.slow_when_busy {
-                kbs(ui, "  ...to:", &mut speed.busy);
+            ui.label(
+                RichText::new(format!("{:.0}%", size * 100.0))
+                    .font(hand(19.0))
+                    .color(INK),
+            );
+            if r.double_clicked() {
+                size = 1.0;
             }
-            note(
-                ui,
-                "0 = no limit. files come in pieces from everyone who has them, and pick up where they stopped",
-            );
-            if speed != before {
-                media.set_speed(speed);
+            if size != self.chat_text {
+                self.chat_text = size;
             }
-            ui.add_space(16.0);
+            // Saved once the slider is let go, not on every step.
+            if r.drag_stopped() || r.double_clicked() || (r.changed() && !r.dragged()) {
+                self.save_window_prefs();
+            }
+        })
+        .response
+        .on_hover_text("Double-click the slider for 100%");
+        let mut notify = self.notify;
+        if tick(ui, &mut notify, "Notify me about new messages", 62).clicked() {
+            self.set_notify(notify);
         }
-        if self.media.is_some() {
-            heading(ui, "Call and stream details", 44);
-            tick(
-                ui,
-                &mut self.diagnostics,
-                "Show live numbers while I talk, share or watch",
-                45,
-            );
-            note(
-                ui,
-                "frames and sound at each step, so you can tell a slow PC from a slow network",
-            );
-            ui.add_space(16.0);
+        let mut sound = self.message_sound;
+        if tick(ui, &mut sound, "Sound for new messages", 63).clicked() {
+            self.message_sound = sound;
+            self.save_window_prefs();
         }
+        ui.add_space(14.0);
 
         // ---- window
-        let h = heading(ui, "Window", 50);
+        let h = section(ui, "Window", 50);
         tray_doodle(
             ui.painter(),
             pos2(h.right() + 52.0, h.center().y - 2.0),
@@ -915,61 +861,79 @@ impl Gui {
             51,
         );
         let mut tray = self.close_to_tray;
-        if tick(
-            ui,
-            &mut tray,
-            "Keep running in the tray when I close the window",
-            61,
-        )
-        .clicked()
-        {
+        if tick(ui, &mut tray, "Keep running in the tray when closed", 61).clicked() {
             self.set_close_to_tray(tray);
         }
-        note(
-            ui,
-            "calls + downloads keep going. click the can by the clock to come back, right-click it to quit",
-        );
         if self.close_to_tray && self.tray.is_none() && self.app_window.is_some() {
             ui.label(
-                RichText::new("hmm, Windows wouldn't give me a tray icon, so closing quits")
+                RichText::new("Windows gave no tray icon, so closing quits.")
                     .font(hand(17.0))
                     .color(RED_PEN),
             );
         }
+        ui.add_space(14.0);
 
-        let mut notify = self.notify;
-        if tick(ui, &mut notify, "Notify me about new messages", 62).clicked() {
-            self.set_notify(notify);
+        // ---- files
+        section(ui, "Files", 40);
+        match &media {
+            None => note(ui, "Sign in first."),
+            Some(media) => {
+                let mut speed = media.speed();
+                let before = speed;
+                let kbs = |ui: &mut egui::Ui, label: &str, v: &mut u32| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).font(hand(21.0)).color(INK));
+                        ui.add(
+                            egui::DragValue::new(v)
+                                .range(0..=1_000_000)
+                                .speed(50.0)
+                                .suffix(" KB/s")
+                                .custom_formatter(|n, _| {
+                                    if n == 0.0 {
+                                        "no limit".into()
+                                    } else {
+                                        format!("{n:.0} KB/s")
+                                    }
+                                }),
+                        );
+                    });
+                };
+                kbs(ui, "Upload limit", &mut speed.up);
+                kbs(ui, "Download limit", &mut speed.down);
+                tick(
+                    ui,
+                    &mut speed.slow_when_busy,
+                    "Slow files down during calls",
+                    41,
+                );
+                if speed.slow_when_busy {
+                    kbs(ui, "      to", &mut speed.busy);
+                }
+                if speed != before {
+                    media.set_speed(speed);
+                }
+            }
         }
-        let mut sound = self.message_sound;
-        if tick(ui, &mut sound, "Play a sound for new messages", 63).clicked() {
-            self.message_sound = sound;
-            self.save_window_prefs();
-        }
-        if self.notify
-            && self.tray.is_some()
-            && ui
-                .small_button("Test notification")
-                .on_hover_text("Shows one sample note, to check Windows lets it through")
-                .clicked()
-            && let Some(t) = &self.tray
-        {
-            t.notify_for(
-                "ZeroCukru \u{2014} #general / Test",
-                "Can: this is what a new message looks like.",
-                None,
-            );
-        }
-        note(
-            ui,
-            "a note by the tray can when someone writes while you're away or in another chat",
+        ui.add_space(14.0);
+
+        // ---- updates
+        let h = section(ui, "Updates", 70);
+        star(
+            ui.painter(),
+            pos2(h.right() + 22.0, h.center().y),
+            8.0,
+            71,
+            RED_PEN,
         );
-
-        ui.add_space(16.0);
         self.updates_notes(ui);
-
-        ui.add_space(18.0);
-        note(ui, "~ zero sugar, all fizz (version's in the corner)");
         ui.add_space(8.0);
+        ui.ctx().data_mut(|d| match jump {
+            Some(j) => {
+                d.insert_temp(jump_id, j);
+            }
+            None => {
+                d.remove::<&'static str>(jump_id);
+            }
+        });
     }
 }

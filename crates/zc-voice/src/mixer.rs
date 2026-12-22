@@ -14,6 +14,9 @@ pub enum TrackKind {
     Preview,
     /// The sound of a screen share being watched.
     Screen,
+    /// An internet TV channel, played on this PC only; follows the
+    /// remote's volume and mute, and deafen silences it.
+    Tv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -150,11 +153,11 @@ impl Default for Mixer {
 /// How far a voice may sit off centre, on a -10..10 scale (10 is one
 /// speaker only): a little, so it feels like a room, not a headset trick.
 pub const PAN_MIN: f32 = 2.0;
-pub const PAN_MAX: f32 = 5.0;
+pub const PAN_MAX: f32 = 3.0;
 
 /// Seats everyone in a call around you, on the -10..10 pan scale: the
 /// first on the left, the second on the right, and so on, so the two sides
-/// stay even. Each side spreads its people evenly from 2 to 5; one person
+/// stay even. Each side spreads its people evenly from 2 to 3; one person
 /// on a side sits at 2. Nobody sits in the middle.
 pub fn seats(count: usize) -> Vec<f32> {
     let left = count.div_ceil(2);
@@ -235,6 +238,7 @@ impl Mixer {
                         // A file played here goes quiet with the stream's mute.
                         TrackKind::Preview => (radio_volume, &mut out, deafened || screen_muted),
                         TrackKind::Screen => (screen_volume, &mut out, screen_muted),
+                        TrackKind::Tv => (screen_volume, &mut out, deafened || screen_muted),
                     };
                     let (gl, gr) = match key.kind {
                         TrackKind::Voice => {
@@ -339,19 +343,19 @@ mod tests {
     fn seats_spread_evenly_on_both_sides() {
         assert_eq!(super::seats(1), vec![-2.0]);
         assert_eq!(super::seats(2), vec![-2.0, 2.0]);
-        assert_eq!(super::seats(3), vec![-2.0, 2.0, -5.0]);
-        let eight = super::seats(8);
-        let mut left: Vec<f32> = eight.iter().copied().filter(|p| *p < 0.0).collect();
-        let mut right: Vec<f32> = eight.iter().copied().filter(|p| *p > 0.0).collect();
+        assert_eq!(super::seats(3), vec![-2.0, 2.0, -3.0]);
+        let six = super::seats(6);
+        let mut left: Vec<f32> = six.iter().copied().filter(|p| *p < 0.0).collect();
+        let mut right: Vec<f32> = six.iter().copied().filter(|p| *p > 0.0).collect();
         left.sort_by(f32::total_cmp);
         right.sort_by(f32::total_cmp);
-        assert_eq!(left, vec![-5.0, -4.0, -3.0, -2.0]);
-        assert_eq!(right, vec![2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(left, vec![-3.0, -2.5, -2.0]);
+        assert_eq!(right, vec![2.0, 2.5, 3.0]);
     }
 
     #[test]
     fn a_seated_voice_leans_to_its_side() {
-        let (l, r) = super::pan_gains(-5.0);
+        let (l, r) = super::pan_gains(-3.0);
         assert!(l > r && r > 0.3, "{l} {r}");
         let (l, r) = super::pan_gains(0.0);
         assert!((l - 1.0).abs() < 1e-5 && (r - 1.0).abs() < 1e-5);

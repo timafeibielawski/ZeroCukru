@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use bytes::Bytes;
+use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{Connection, presets};
 pub use iroh::endpoint::{RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -202,6 +203,10 @@ fn key_of(peer: PeerId) -> Result<PublicKey> {
     PublicKey::from_bytes(&peer.0).map_err(|_| Error::BadAddress)
 }
 
+/// Our own address lookup (a Cloudflare Worker), in the same signed format
+/// as n0's. It stores only each key's relay, never an IP.
+pub const OWN_LOOKUP: &str = "https://zerocukru-net.timafei-bielawski.workers.dev/pkarr";
+
 impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
     /// id equals our [`PeerId`].
@@ -212,8 +217,21 @@ impl Node {
                 // own congestion control (Cubic). 1.1.0 tried BBR and the
                 // DHT alone and lost more packets. The DHT stays as a second
                 // lookup, because 1.1.0 copies publish only there.
+                // Since 1.2.0 our own lookup too: all three are asked at
+                // once, so n0 and the DHT are the backup if it is down.
+                let own = || -> Result<iroh::RelayUrl> {
+                    OWN_LOOKUP.parse().map_err(|_| Error::BadAddress)
+                };
                 Endpoint::builder(presets::N0)
                     .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
+                    // Every 15 minutes rather than iroh's 5 (a new address is
+                    // still saved at once): three times as many people fit in
+                    // the free plan's 100,000 requests a day.
+                    .address_lookup(
+                        PkarrPublisher::builder(own()?.into())
+                            .republish_interval(Duration::from_secs(15 * 60)),
+                    )
+                    .address_lookup(PkarrResolver::builder(own()?.into()))
             } else {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             };
@@ -793,6 +811,58 @@ mod tests {
             .accept(b"zerocukru/main/1.0.2", Old(reached.clone()))
             .spawn();
         (router, reached)
+    }
+
+    /// Our own lookup alone is enough: A publishes only to it, B looks up
+    /// only there, and B reaches A knowing nothing but A's id.
+    /// `cargo test --release -p zc-net found_through_own_lookup -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn found_through_own_lookup() {
+        #[derive(Debug, Clone)]
+        struct Hi;
+        impl ProtocolHandler for Hi {
+            async fn accept(&self, c: Connection) -> std::result::Result<(), AcceptError> {
+                c.closed().await;
+                Ok(())
+            }
+        }
+        let own = || -> iroh::RelayUrl { OWN_LOOKUP.parse().unwrap() };
+        let a = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Default)
+            .address_lookup(PkarrPublisher::builder(own().into()))
+            .bind()
+            .await
+            .unwrap();
+        a.online().await;
+        let a_id = a.id();
+        let _router = Router::builder(a).accept(b"zc-own-lookup", Hi).spawn();
+        let b = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Default)
+            .address_lookup(PkarrResolver::builder(own().into()))
+            .bind()
+            .await
+            .unwrap();
+        b.online().await;
+        let t = std::time::Instant::now();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), b.connect(a_id, b"zc-own-lookup"))
+                .await
+            {
+                Ok(Ok(c)) => {
+                    println!("connected through our own lookup in {:?}", t.elapsed());
+                    c.close(0u32.into(), b"done");
+                    break;
+                }
+                other => {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(60),
+                        "never found: {other:?}"
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
     }
 
     /// Two nodes on the real internet find each other by peer id alone,

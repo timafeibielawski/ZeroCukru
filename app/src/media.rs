@@ -283,6 +283,15 @@ pub enum Internal {
     },
 }
 
+/// One packet of the TV's sound with the levels to play it at.
+struct TvPacket {
+    seq: u32,
+    packet: Vec<u8>,
+    volume: f32,
+    muted: bool,
+    deafened: bool,
+}
+
 /// What the window reads many times a second, without going through the
 /// app: talk levels, the latest video frame, and the call controls.
 pub struct MediaShared {
@@ -299,6 +308,8 @@ pub struct MediaShared {
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
     local_previewing: AtomicBool,
+    /// Feeds the TV's sound to a speaker of its own when there is no call.
+    tv_out: Mutex<Option<std::sync::mpsc::Sender<TvPacket>>>,
     /// Position and length (ms) of the file playing on this PC.
     preview_progress: Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
     /// The microphone and speakers picked in settings.
@@ -403,6 +414,7 @@ impl MediaShared {
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
             local_previewing: AtomicBool::new(false),
+            tv_out: Mutex::new(None),
             preview_progress: Mutex::new(None),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
@@ -1019,6 +1031,59 @@ impl MediaShared {
         if let Some(cue) = &cues()[usize::from(!join)] {
             self.with_mixer(|m| m.chime(cue.clone()));
         }
+    }
+
+    /// A packet of the internet TV's sound. In a call it joins the call's
+    /// mixer; otherwise a speaker is opened for it on its own thread.
+    pub fn tv_push(&self, seq: u32, packet: Vec<u8>) {
+        let key = TrackKey {
+            peer: [0xEE; 32],
+            kind: TrackKind::Tv,
+        };
+        if let Some(m) = self.mixer.lock().unwrap().clone() {
+            m.lock().unwrap().push(key, seq, &packet);
+            return;
+        }
+        let mut out = self.tv_out.lock().unwrap();
+        if out.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<TvPacket>();
+            let devices = self.devices();
+            let _ = std::thread::Builder::new()
+                .name("zc-tv-speaker".into())
+                .spawn(move || {
+                    let Ok(audio) = Audio::playback(&devices) else {
+                        return;
+                    };
+                    while let Ok(p) = rx.recv() {
+                        let mut m = audio.mixer.lock().unwrap();
+                        // The remote's volume and mute, and deafen, as of now.
+                        m.deafened = p.deafened;
+                        m.screen_volume = p.volume;
+                        m.screen_muted = p.muted;
+                        m.push(key, p.seq, &p.packet);
+                    }
+                });
+            *out = Some(tx);
+        }
+        if let Some(tx) = &*out {
+            let _ = tx.send(TvPacket {
+                seq,
+                packet,
+                volume: loudness(self.screen_volume()),
+                muted: self.stream_muted(),
+                deafened: self.deafened(),
+            });
+        }
+    }
+
+    /// The TV is off: its sound goes too.
+    pub fn tv_stop(&self) {
+        *self.tv_out.lock().unwrap() = None;
+        let key = TrackKey {
+            peer: [0xEE; 32],
+            kind: TrackKind::Tv,
+        };
+        self.with_mixer(|m| m.remove(&key));
     }
 
     /// The cue for a message from someone else. Out of a call there is no

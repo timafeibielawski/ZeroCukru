@@ -55,6 +55,14 @@ impl Biquad {
         )
     }
 
+    /// Passes a band around `hz` (0 dB at the centre), cuts the rest.
+    pub fn band_pass(hz: f32, q: f32) -> Self {
+        let w = std::f32::consts::TAU * hz / RATE;
+        let alpha = w.sin() / (2.0 * q);
+        let c = w.cos();
+        Self::new([alpha, 0.0, -alpha], 1.0 + alpha, [-2.0 * c, 1.0 - alpha])
+    }
+
     pub fn process(&mut self, x: &mut [f32]) {
         for v in x {
             let y = self.b[0] * *v + self.z[0];
@@ -80,6 +88,13 @@ const AGC_MIN_DB: f32 = -12.0;
 /// Per 20 ms frame: turns up slowly, down faster.
 const AGC_UP_DB: f32 = 0.12;
 const AGC_DOWN_DB: f32 = 0.6;
+/// A burst this far over the target (shouting) is brought down at once.
+const AGC_BURST_DB: f32 = 6.0;
+const AGC_BURST_DOWN_DB: f32 = 3.0;
+/// Turning speech up also turns up the noise under it: the boost is kept
+/// to what the room allows, none at all when speech stands less than this
+/// far over the noise floor, the full range from this plus `AGC_MAX_DB`.
+const AGC_MIN_SNR_DB: f32 = 12.0;
 
 impl Default for AutoGain {
     fn default() -> Self {
@@ -94,12 +109,31 @@ impl AutoGain {
 
     /// `speech` says whether this frame is someone talking.
     pub fn process(&mut self, frame: &mut [f32], speech: bool) {
+        self.process_in_noise(frame, speech, 0.0);
+    }
+
+    /// Like `process`, with the room's noise floor (rms, before gain; 0 if
+    /// unknown): the boost never lifts speech to less than
+    /// `AGC_MIN_SNR_DB` over the noise.
+    pub fn process_in_noise(&mut self, frame: &mut [f32], speech: bool, floor: f32) {
         let before = self.gain_db;
         if speech {
-            let level = db(crate::rms(frame)) + self.gain_db;
+            let raw = db(crate::rms(frame));
+            let level = raw + self.gain_db;
             let want = AGC_TARGET_DB - level;
-            self.gain_db += want.clamp(-AGC_DOWN_DB, AGC_UP_DB);
+            let down = if want < -AGC_BURST_DB {
+                AGC_BURST_DOWN_DB
+            } else {
+                AGC_DOWN_DB
+            };
+            self.gain_db += want.clamp(-down, AGC_UP_DB);
             self.gain_db = self.gain_db.clamp(AGC_MIN_DB, AGC_MAX_DB);
+            if floor > 0.0 {
+                let snr = raw - db(floor);
+                let cap = (snr - AGC_MIN_SNR_DB).clamp(0.0, AGC_MAX_DB);
+                // Only ever stops turning up; never forces the gain below 0.
+                self.gain_db = self.gain_db.min(cap.max(before.min(0.0)));
+            }
         }
         // Glide across the frame: no steps.
         let n = frame.len() as f32;
@@ -116,19 +150,70 @@ impl AutoGain {
 pub struct VoiceFocus {
     boxy: Biquad,
     presence: Biquad,
+    deess: DeEsser,
     env: f32,
+}
+
+/// Sibilance (the "s" and "sh" sounds, 5-9 kHz) is turned down only when
+/// it is strong: a dynamic cut, so ordinary speech is left alone.
+pub struct DeEsser {
+    /// Two band-pass stages: steep enough that voiced sound at 4 kHz and
+    /// below does not reach the detector.
+    band: [Biquad; 2],
+    env: f32,
+}
+
+/// Band level (linear, about -26 dBFS) above which it starts acting.
+const DEESS_THRESHOLD: f32 = 0.05;
+/// Deepest cut of the band, as a gain (about -8 dB).
+const DEESS_MIN_GAIN: f32 = 0.4;
+
+impl Default for DeEsser {
+    fn default() -> Self {
+        Self {
+            band: [
+                Biquad::band_pass(6_700.0, 1.6),
+                Biquad::band_pass(6_700.0, 1.6),
+            ],
+            env: 0.0,
+        }
+    }
+}
+
+impl DeEsser {
+    pub fn process(&mut self, frame: &mut [f32]) {
+        let mut band = frame.to_vec();
+        for stage in &mut self.band {
+            stage.process(&mut band);
+        }
+        let attack = (-1.0 / (0.001 * RATE)).exp();
+        let release = (-1.0 / (0.030 * RATE)).exp();
+        for (v, s) in frame.iter_mut().zip(band) {
+            let x = s.abs();
+            let k = if x > self.env { attack } else { release };
+            self.env = k * self.env + (1.0 - k) * x;
+            if self.env > DEESS_THRESHOLD {
+                let g = (DEESS_THRESHOLD / self.env).powf(0.6).max(DEESS_MIN_GAIN);
+                *v -= s * (1.0 - g);
+            }
+        }
+    }
 }
 
 const COMP_THRESHOLD_DB: f32 = -24.0;
 const COMP_RATIO: f32 = 3.0;
 const COMP_KNEE_DB: f32 = 6.0;
+/// Makeup is kept small: auto volume has already set the level, and the
+/// presence lift adds a little; more would push peaks into the limiter.
 const COMP_MAKEUP_DB: f32 = 3.0;
+const PRESENCE_DB: f32 = 3.5;
 
 impl Default for VoiceFocus {
     fn default() -> Self {
         Self {
             boxy: Biquad::peak(350.0, 1.0, -2.0),
-            presence: Biquad::peak(3_000.0, 0.9, 3.5),
+            presence: Biquad::peak(3_000.0, 0.9, PRESENCE_DB),
+            deess: DeEsser::default(),
             env: 0.0,
         }
     }
@@ -138,6 +223,7 @@ impl VoiceFocus {
     pub fn process(&mut self, frame: &mut [f32]) {
         self.boxy.process(frame);
         self.presence.process(frame);
+        self.deess.process(frame);
         let attack = (-1.0 / (0.005 * RATE)).exp();
         let release = (-1.0 / (0.120 * RATE)).exp();
         for v in frame.iter_mut() {
@@ -278,6 +364,107 @@ mod tests {
         // A steady fan is learned and no longer counts as loud.
         assert!(!n.push(0.01));
         assert!(n.push(0.1));
+    }
+
+    #[test]
+    fn auto_volume_does_not_boost_into_noise() {
+        // Quiet speech (-37 dBFS) over a floor 11 dB below it: the room
+        // allows no boost at all.
+        let mut agc = AutoGain::default();
+        for _ in 0..500 {
+            agc.process_in_noise(&mut tone(220.0, 0.02, 960), true, 0.0045);
+        }
+        assert!(agc.gain_db() < 0.5, "{}", agc.gain_db());
+        // The same speech in a quiet room is turned up.
+        let mut agc = AutoGain::default();
+        for _ in 0..500 {
+            agc.process_in_noise(&mut tone(220.0, 0.02, 960), true, 0.0001);
+        }
+        assert!(agc.gain_db() > 8.0, "{}", agc.gain_db());
+        // A medium room allows a medium boost, never more than the SNR does.
+        let mut agc = AutoGain::default();
+        for _ in 0..500 {
+            agc.process_in_noise(&mut tone(220.0, 0.02, 960), true, 0.0016);
+        }
+        let g = agc.gain_db();
+        assert!(g > 1.0 && g < 12.0, "{g}");
+    }
+
+    #[test]
+    fn a_shout_is_brought_down_within_a_few_frames() {
+        let mut agc = AutoGain::default();
+        for _ in 0..500 {
+            agc.process(&mut tone(220.0, 0.02, 960), true);
+        }
+        let boosted = agc.gain_db();
+        assert!(boosted > 10.0);
+        // 35 dB louder at once.
+        let mut frames = 0;
+        while agc.gain_db() > 0.0 && frames < 100 {
+            agc.process(&mut tone(220.0, 0.9, 960), true);
+            frames += 1;
+        }
+        assert!(
+            frames <= 8,
+            "{frames} frames to come down from {boosted:.1} dB"
+        );
+    }
+
+    #[test]
+    fn de_esser_leaves_speech_without_hiss_alone() {
+        // Voiced sound, nothing up at 5-9 kHz.
+        let voiced = |x: &mut [f32]| {
+            let mut d = DeEsser::default();
+            d.process(x);
+        };
+        for hz in [150.0, 400.0, 1_000.0, 2_500.0, 4_000.0] {
+            let g = gain_db(&mut |x| voiced(x), hz);
+            assert!(g.abs() < 0.5, "{hz} Hz changed by {g} dB");
+        }
+        // A weak 7 kHz (below the threshold) is also left alone.
+        let mut x = tone(7_000.0, 0.02, 48_000);
+        DeEsser::default().process(&mut x);
+        let g = db(crate::rms(&x[24_000..]) / crate::rms(&tone(7_000.0, 0.02, 24_000)));
+        assert!(g.abs() < 0.5, "{g}");
+    }
+
+    #[test]
+    fn de_esser_tames_strong_sibilance() {
+        let mut x = tone(7_000.0, 0.4, 48_000);
+        DeEsser::default().process(&mut x);
+        let g = db(crate::rms(&x[24_000..]) / crate::rms(&tone(7_000.0, 0.4, 24_000)));
+        assert!(g < -3.0 && g > -9.0, "{g}");
+    }
+
+    #[test]
+    fn focus_chain_with_a_shout_rarely_reaches_the_limiter() {
+        // Auto volume, voice focus and the limiter in a row on speech that
+        // goes from soft to a shout: peaks stay under the limiter's knee
+        // apart from the first frames of the burst.
+        let mut agc = AutoGain::default();
+        let mut focus = VoiceFocus::default();
+        let mut over = 0;
+        let mut total = 0;
+        for i in 0..1_500 {
+            let amp = if i < 700 {
+                0.03
+            } else if i < 760 {
+                0.6
+            } else {
+                0.1
+            };
+            let mut f = tone(220.0, amp, 960);
+            agc.process(&mut f, true);
+            focus.process(&mut f);
+            total += 1;
+            if f.iter().any(|v| v.abs() > 0.9) {
+                over += 1;
+            }
+        }
+        assert!(
+            over * 100 < total * 4,
+            "{over} of {total} frames hit the limiter"
+        );
     }
 
     #[test]

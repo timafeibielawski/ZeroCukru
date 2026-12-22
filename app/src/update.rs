@@ -90,7 +90,7 @@ fn curl() -> PathBuf {
     Path::new(&root).join("System32").join("curl.exe")
 }
 
-fn run_curl(args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn run_curl(args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(curl());
     cmd.args(["-fsSL", "-A", "ZeroCukru-updater"]).args(args);
     #[cfg(windows)]
