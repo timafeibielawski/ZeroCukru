@@ -437,6 +437,15 @@ impl Gui {
             .find_map(|l| l.strip_prefix("chattext="))
             .and_then(|v| v.trim().parse::<f32>().ok())
             .map_or(1.0, |v| v.clamp(CHAT_TEXT_MIN, CHAT_TEXT_MAX));
+        // The TV's picture delay lives with the player; it is only kept here.
+        let tv_delay = prefs
+            .lines()
+            .find_map(|l| l.strip_prefix("tvdelay="))
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(zerocukru::tv::DEFAULT_PICTURE_DELAY_MS, |v| {
+                v.min(zerocukru::tv::MAX_PICTURE_DELAY_MS)
+            });
+        zerocukru::tv::PICTURE_DELAY_MS.store(tv_delay, std::sync::atomic::Ordering::Relaxed);
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         // Updates are not optional: they keep everyone on the newest
         // features (1.1.0 and later still talk). Tests never reach out to GitHub.
@@ -565,13 +574,14 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\ntvnote={}\nchattext={:.2}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\ntvnote={}\nchattext={:.2}\ntvdelay={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
                 on_off(self.message_sound),
                 on_off(self.tv_note_shown),
-                self.chat_text
+                self.chat_text,
+                zerocukru::tv::PICTURE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed)
             ),
         );
     }
@@ -2449,6 +2459,7 @@ impl Gui {
         ));
         self.tv = Some(TvState {
             player,
+            url: channel.url,
             name: channel.name,
             since: std::time::Instant::now(),
             got_frame: false,
@@ -2493,6 +2504,12 @@ impl Gui {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if failed || silent {
+            // It did not play: off the list for today, here and on disk.
+            let bad = tv.url.clone();
+            let mut list = self.tv_list.lock().unwrap();
+            list.retain(|c| c.url != bad);
+            zerocukru::tv::save_cache(&self.data_dir, &list);
+            drop(list);
             if tries >= zerocukru::tv::MAX_TRIES {
                 self.tv_stop();
                 self.tuned = Some((std::time::Instant::now(), "NO SIGNAL".into()));
@@ -6057,6 +6074,7 @@ fn watermark(ui: &egui::Ui) {
 /// The random TV channel on the player.
 struct TvState {
     player: zerocukru::tv::Tv,
+    url: String,
     name: String,
     since: std::time::Instant,
     got_frame: bool,

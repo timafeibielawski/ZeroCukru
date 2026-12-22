@@ -254,6 +254,19 @@ Streams play on a retro TV with a remote control. The TV screen is always
   it will contact those TV stations directly.
 - VOL and MUTE control the TV's sound. INFO opens the stats panel.
 
+How the internet TV plays: one ffmpeg reads the channel and gives out
+both the picture and the sound, each counted from the same starting
+moment, so picture number 250 and the sound at 10 seconds belong
+together. The app reads up to 2 seconds ahead, which rides over network
+hiccups instead of freezing, and starts once 1 second is waiting. One clock
+then sends each bit of sound when it is due, and shows each picture a
+little later (120 ms by default), because the sound still waits in the
+speakers' buffer before you hear it. "TV picture delay" in Settings changes
+that. Before a channel is kept, the app loads its playlist down to the
+start of a real video piece, so channels behind a login, an error page or
+DRM never make the list; a channel that still fails to play is dropped
+from the list for the day.
+
 Double-clicking a stream or the internet TV opens it in a small
 always-on-top window; double-clicking that window puts it back.
 

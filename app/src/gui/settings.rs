@@ -793,6 +793,39 @@ impl Gui {
                 }
             }
         }
+        // The internet TV's picture against its sound.
+        ui.horizontal(|ui| {
+            use std::sync::atomic::Ordering::Relaxed;
+            use zerocukru::tv::{DEFAULT_PICTURE_DELAY_MS, MAX_PICTURE_DELAY_MS, PICTURE_DELAY_MS};
+            ui.label(
+                RichText::new("TV picture delay")
+                    .font(hand(21.0))
+                    .color(INK),
+            );
+            let mut ms = PICTURE_DELAY_MS.load(Relaxed);
+            let r = ui.add(
+                egui::Slider::new(&mut ms, 0..=MAX_PICTURE_DELAY_MS)
+                    .show_value(false)
+                    .step_by(10.0),
+            );
+            ui.label(
+                RichText::new(format!("{ms} ms"))
+                    .font(hand(19.0))
+                    .color(INK),
+            );
+            if r.double_clicked() {
+                ms = DEFAULT_PICTURE_DELAY_MS;
+            }
+            PICTURE_DELAY_MS.store(ms, Relaxed);
+            if r.drag_stopped() || r.double_clicked() || (r.changed() && !r.dragged()) {
+                self.save_window_prefs();
+            }
+        })
+        .response
+        .on_hover_text(
+            "More if mouths move before you hear them, less if the sound comes first. \
+             Double-click the slider for the default.",
+        );
         ui.add_space(14.0);
 
         // ---- voice

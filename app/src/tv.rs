@@ -7,23 +7,25 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// How long the saved channel list is trusted.
 pub const CACHE_AGE: Duration = Duration::from_secs(24 * 3600);
-/// Give a channel this long to show a first picture.
-pub const FIRST_FRAME: Duration = Duration::from_secs(8);
+/// Give a channel this long to show a first picture (Pluto's, with the
+/// sound as a separate track, take about 12 s to open, then 1 s is
+/// buffered).
+pub const FIRST_FRAME: Duration = Duration::from_secs(20);
 /// Channels tried in a row before giving up.
 pub const MAX_TRIES: u8 = 5;
 /// The picture ffmpeg makes: other shapes get black bars inside it.
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 360;
 
-// A new name for the cartoons-only list, so an older wider list is not used.
-const CACHE_FILE: &str = "tv-cartoons-en.txt";
+// A new name whenever the choosing changes, so an older list is not used.
+const CACHE_FILE: &str = "tv-cartoons-v2.txt";
 /// How many of the fastest channels are kept.
 pub const KEEP_BEST: usize = 25;
 /// A channel whose playlist takes longer than this to load is dropped.
@@ -151,6 +153,10 @@ pub fn parse_m3u(text: &str, source: Source) -> Vec<Channel> {
                 .trim()
                 .to_string();
             pending = Some((name, attr(info, "group-title").unwrap_or("").to_string()));
+        } else if line.starts_with("#EXTVLCOPT") || line.starts_with("#KODIPROP") {
+            // It only plays with special headers (a referrer, a browser's
+            // name, a licence key): ffmpeg would be turned away.
+            pending = None;
         } else if line.starts_with('#') || line.is_empty() {
             continue;
         } else if let Some((name, group)) = pending.take()
@@ -337,9 +343,7 @@ fn best_connected(list: Vec<Channel>) -> Vec<Channel> {
                         return;
                     };
                     let t = std::time::Instant::now();
-                    let ok = crate::update::run_curl(&["--max-time", &timeout, "-L", &c.url])
-                        .is_ok_and(|body| body.starts_with(b"#EXTM3U"));
-                    if ok {
+                    if probe(&c.url, &timeout) {
                         done.lock().unwrap().push((t.elapsed(), c));
                     }
                 }
@@ -371,6 +375,99 @@ fn show(name: &str) -> String {
     parts.iter().take(n).copied().collect::<Vec<_>>().join(" ")
 }
 
+/// True when the channel really plays: its playlist, the first quality's
+/// playlist and the start of a video piece all load, none of them a login
+/// or error page, and nothing is DRM-locked.
+fn probe(url: &str, timeout: &str) -> bool {
+    // A playlist and where it really came from (after redirects), since
+    // the addresses in it are relative to that.
+    let get = |u: &str| -> Option<(Vec<u8>, String)> {
+        let mut body = crate::update::run_curl(&[
+            "--max-time",
+            timeout,
+            "-L",
+            "-w",
+            "\n#ZC-FROM %{url_effective}",
+            u,
+        ])
+        .ok()?;
+        let at = body.windows(10).rposition(|w| w == b"\n#ZC-FROM ")?;
+        let from = String::from_utf8_lossy(&body[at + 10..]).trim().to_string();
+        body.truncate(at);
+        body.starts_with(b"#EXTM3U").then_some((body, from))
+    };
+    let Some((mut list, mut base)) = get(url) else {
+        return false;
+    };
+    // A list of qualities: follow the first.
+    if let Some(variant) = first_uri_after(&list, "#EXT-X-STREAM-INF") {
+        match get(&join_url(&base, &variant)) {
+            Some((l, from)) => (list, base) = (l, from),
+            None => return false,
+        }
+    }
+    let text = String::from_utf8_lossy(&list);
+    if text.contains("SAMPLE-AES") || text.contains("com.widevine") || text.contains("FAIRPLAY") {
+        return false;
+    }
+    let Some(piece) = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+    else {
+        return false;
+    };
+    let piece = join_url(&base, piece);
+    // Only the start of the piece: enough to know it is video, not a page.
+    match crate::update::run_curl(&["--max-time", timeout, "-L", "-r", "0-16383", &piece]) {
+        Ok(body) => is_media(&body),
+        Err(_) => false,
+    }
+}
+
+/// The first address line after a line starting with `tag`.
+fn first_uri_after(list: &[u8], tag: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(list);
+    let mut seen = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with(tag) {
+            seen = true;
+        } else if seen && !line.is_empty() && !line.starts_with('#') {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+/// `rel` as seen from the playlist at `base`.
+fn join_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let base = base.split(['?', '#']).next().unwrap_or(base);
+    if let Some(path) = rel.strip_prefix('/') {
+        // From the site's root: keep scheme and host.
+        let host_end = base
+            .find("://")
+            .and_then(|i| base[i + 3..].find('/').map(|j| i + 3 + j))
+            .unwrap_or(base.len());
+        return format!("{}/{path}", &base[..host_end]);
+    }
+    match base.rfind('/') {
+        Some(i) => format!("{}/{rel}", &base[..i]),
+        None => rel.to_string(),
+    }
+}
+
+/// Video data rather than a web page or an error message.
+fn is_media(body: &[u8]) -> bool {
+    let start = body.trim_ascii_start();
+    !body.is_empty()
+        && !start.starts_with(b"<")
+        && !start.starts_with(b"{")
+        && !start.starts_with(b"#EXTM3U")
+}
+
 /// Fastest first, at most [`PER_SHOW`] of each show and [`KEEP_BEST`] in all.
 fn rank(list: &mut Vec<(Duration, Channel)>) {
     list.sort_by_key(|(t, _)| *t);
@@ -385,6 +482,28 @@ fn rank(list: &mut Vec<(Duration, Channel)>) {
 
 // ---- playing ---------------------------------------------------------------
 
+/// How far the picture is held back behind the sound sent to the speakers,
+/// in ms: the sound waits in the speaker's buffer before it is heard, the
+/// picture would not. Settings changes it.
+pub static PICTURE_DELAY_MS: AtomicU32 = AtomicU32::new(DEFAULT_PICTURE_DELAY_MS);
+pub const DEFAULT_PICTURE_DELAY_MS: u32 = 120;
+pub const MAX_PICTURE_DELAY_MS: u32 = 600;
+
+/// Picture rate ffmpeg is asked for.
+const FPS: u64 = 25;
+const FRAME_US: u64 = 1_000_000 / FPS;
+/// One sound frame: 20 ms of 48 kHz stereo.
+const AUDIO_FRAME_US: u64 = 20_000;
+/// Read at most this far ahead of what is playing: it rides over network
+/// hiccups (a picture is 0.9 MB, so 2 s is about 46 MB at most).
+const AHEAD_US: u64 = 2_000_000;
+/// Start (and restart after running dry) once this much is waiting.
+const START_US: u64 = 1_000_000;
+/// A channel whose sound never connects plays without it after this.
+/// ffmpeg connects only once it has opened the channel, which some take
+/// 7 s to do; giving up sooner makes ffmpeg quit.
+const NO_SOUND_AFTER: Duration = Duration::from_secs(20);
+
 pub enum Event {
     Frame(zc_video::Image),
     /// The picture stopped or never came.
@@ -398,6 +517,54 @@ pub struct Tv {
     pub events: Receiver<Event>,
 }
 
+/// What the readers have taken from ffmpeg and the clock has not played.
+#[derive(Default)]
+struct Queue {
+    /// Pictures, the first being number `video_first`.
+    video: VecDeque<Vec<u8>>,
+    video_first: u64,
+    video_done: bool,
+    /// 20 ms sound frames, the first being number `audio_first`.
+    audio: VecDeque<Vec<f32>>,
+    audio_first: u64,
+    audio_done: bool,
+    /// The sound never connected: play the picture alone.
+    no_sound: bool,
+}
+
+impl Queue {
+    fn video_end_us(&self) -> u64 {
+        (self.video_first + self.video.len() as u64) * FRAME_US
+    }
+    fn audio_end_us(&self) -> u64 {
+        (self.audio_first + self.audio.len() as u64) * AUDIO_FRAME_US
+    }
+}
+
+struct Shared {
+    stop: AtomicBool,
+    queue: Mutex<Queue>,
+    /// Where playback is, in µs of the channel's own time.
+    pos_us: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    /// Waits while `end_us` is far enough ahead of playback. False once
+    /// stopped.
+    fn wait_room(&self, end_us: impl Fn(&Queue) -> u64) -> bool {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let end = end_us(&self.queue.lock().unwrap());
+            if end < self.pos_us.load(Ordering::Relaxed) + AHEAD_US {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 fn quiet(mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
@@ -408,13 +575,33 @@ fn quiet(mut cmd: Command) -> Command {
     cmd
 }
 
-fn ffmpeg(url: &str) -> Command {
+/// One ffmpeg for both: the picture on its output pipe, the sound over a
+/// local socket. Both are counted from the channel's own time zero (the
+/// picture padded to it, gaps in the sound filled with silence), so a
+/// picture number and a sound frame number give the same moment.
+fn ffmpeg(url: &str, sound_port: u16) -> Command {
     let mut cmd = quiet(Command::new("ffmpeg"));
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         // The list is not trusted: web streams only, never a local file.
         .args(["-protocol_whitelist", "http,https,tcp,tls,crypto"])
-        .args(["-rw_timeout", "10000000", "-re", "-i"])
+        // No "-reconnect": servers that can't resume a download halfway
+        // (Pluto's) make it loop forever. The 2 s buffer rides over drops.
+        .args(["-rw_timeout", "10000000"])
+        // Free channels splice ads in as pieces with odd names; the
+        // whitelist above already keeps it to web addresses.
+        .args(["-extension_picky", "0"])
+        .arg("-i")
         .arg(url)
+        .args(["-map", "0:v:0", "-vf"])
+        .arg(format!(
+            "fps={FPS}:start_time=0,\
+             scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,\
+             pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:black"
+        ))
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .args(["-map", "0:a:0?", "-af", "aresample=async=1:first_pts=0"])
+        .args(["-f", "s16le", "-ar", "48000", "-ac", "2"])
+        .arg(format!("tcp://127.0.0.1:{sound_port}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -422,43 +609,22 @@ fn ffmpeg(url: &str) -> Command {
 }
 
 impl Tv {
-    /// `on_packet(seq, opus)` gets the sound as 20 ms Opus packets;
-    /// `repaint` is called when a picture arrives.
+    /// `on_packet(seq, opus)` gets the sound as 20 ms Opus packets, each
+    /// when it is due; `repaint` is called when a picture is due.
     pub fn start(
         url: &str,
         repaint: impl Fn() + Send + Sync + 'static,
-        mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
+        on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
     ) -> Tv {
         let stop = Arc::new(AtomicBool::new(false));
         let children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, events) = sync_channel(2);
-
-        // Picture.
+        let url = url.to_string();
         {
-            let (stop, children, url) = (stop.clone(), children.clone(), url.to_string());
+            let (stop, children) = (stop.clone(), children.clone());
             let _ = std::thread::Builder::new()
-                .name("zc-tv-video".into())
-                .spawn(move || {
-                    let mut cmd = ffmpeg(&url);
-                    cmd.args(["-an", "-vf"])
-                        .arg(format!(
-                            "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,\
-                             pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,fps=25"
-                        ))
-                        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
-                    run_video(cmd, &stop, &children, &tx, &repaint);
-                });
-        }
-        // Sound.
-        {
-            let (stop, children, url) = (stop.clone(), children.clone(), url.to_string());
-            let _ = std::thread::Builder::new()
-                .name("zc-tv-audio".into())
-                .spawn(move || {
-                    let mut cmd = ffmpeg(&url);
-                    cmd.args(["-vn", "-f", "s16le", "-ar", "48000", "-ac", "2", "pipe:1"]);
-                    run_audio(cmd, &stop, &children, &mut on_packet);
-                });
+                .name("zc-tv".into())
+                .spawn(move || play(&url, &stop, &children, &tx, repaint, on_packet));
         }
         Tv {
             stop,
@@ -478,92 +644,198 @@ impl Drop for Tv {
     }
 }
 
-/// Starts `cmd` and hands its output pipe back, with the child kept where
-/// `Tv::drop` can kill it.
-fn launch(
-    mut cmd: Command,
-    stop: &AtomicBool,
-    children: &Mutex<Vec<Child>>,
-) -> Result<std::process::ChildStdout, String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| "TV needs FFmpeg (ffmpeg) available in PATH.".to_string())?;
-    let out = child.stdout.take().ok_or("no output from ffmpeg")?;
-    let mut kids = children.lock().unwrap();
-    if stop.load(Ordering::Relaxed) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("stopped".into());
-    }
-    kids.push(child);
-    Ok(out)
-}
-
-fn run_video(
-    cmd: Command,
-    stop: &AtomicBool,
+fn play(
+    url: &str,
+    stop: &Arc<AtomicBool>,
     children: &Mutex<Vec<Child>>,
     tx: &SyncSender<Event>,
-    repaint: &(impl Fn() + ?Sized),
+    repaint: impl Fn() + Send + Sync + 'static,
+    mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
 ) {
-    let mut out = match launch(cmd, stop, children) {
-        Ok(o) => o,
-        Err(e) => {
-            if !stop.load(Ordering::Relaxed) {
-                let _ = tx.send(Event::Failed(e));
-                repaint();
-            }
-            return;
+    let fail = |why: &str| {
+        if !stop.load(Ordering::Relaxed) {
+            let _ = tx.send(Event::Failed(why.into()));
+            repaint();
         }
     };
-    let len = WIDTH * HEIGHT * 4;
-    loop {
-        let mut rgba = vec![0u8; len];
-        if out.read_exact(&mut rgba).is_err() {
-            if !stop.load(Ordering::Relaxed) {
-                let _ = tx.send(Event::Failed("the channel stopped".into()));
-                repaint();
-            }
-            return;
-        }
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        return fail("no local port for the sound");
+    };
+    let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+        return fail("no local port for the sound");
+    };
+    let mut child = match ffmpeg(url, port).spawn() {
+        Ok(c) => c,
+        Err(_) => return fail("TV needs FFmpeg (ffmpeg) available in PATH."),
+    };
+    let Some(mut out) = child.stdout.take() else {
+        let _ = child.kill();
+        return fail("no output from ffmpeg");
+    };
+    {
+        let mut kids = children.lock().unwrap();
         if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
             return;
         }
-        // A full queue means the window is behind: drop this picture.
-        let _ = tx.try_send(Event::Frame(zc_video::Image {
-            width: WIDTH,
-            height: HEIGHT,
-            rgba,
-        }));
-        repaint();
+        kids.push(child);
     }
-}
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        queue: Mutex::new(Queue::default()),
+        pos_us: std::sync::atomic::AtomicU64::new(0),
+    });
 
-fn run_audio(
-    cmd: Command,
-    stop: &AtomicBool,
-    children: &Mutex<Vec<Child>>,
-    on_packet: &mut impl FnMut(u32, Vec<u8>),
-) {
-    let Ok(mut out) = launch(cmd, stop, children) else {
-        return;
+    // Picture reader.
+    let video = {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let len = WIDTH * HEIGHT * 4;
+            loop {
+                if !shared.wait_room(Queue::video_end_us) {
+                    return;
+                }
+                let mut rgba = vec![0u8; len];
+                if out.read_exact(&mut rgba).is_err() {
+                    shared.queue.lock().unwrap().video_done = true;
+                    return;
+                }
+                shared.queue.lock().unwrap().video.push_back(rgba);
+            }
+        })
     };
-    let Ok(mut encoder) = zc_voice::Encoder::new(zc_voice::Mode::Music, 2, 96_000) else {
-        return;
+    // Sound reader: ffmpeg connects once it starts writing.
+    let audio = {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let since = std::time::Instant::now();
+            let mut conn = loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((c, _)) => break c,
+                    Err(_) if since.elapsed() < NO_SOUND_AFTER => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        shared.queue.lock().unwrap().no_sound = true;
+                        return;
+                    }
+                }
+            };
+            let _ = conn.set_nonblocking(false);
+            let mut bytes = vec![0u8; zc_voice::FRAME * 4];
+            loop {
+                if !shared.wait_room(Queue::audio_end_us) {
+                    return;
+                }
+                if conn.read_exact(&mut bytes).is_err() {
+                    shared.queue.lock().unwrap().audio_done = true;
+                    return;
+                }
+                let frame: Vec<f32> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+                    .collect();
+                shared.queue.lock().unwrap().audio.push_back(frame);
+            }
+        })
     };
-    let mut bytes = vec![0u8; zc_voice::FRAME * 4];
+
+    // The clock: sound goes out when due, the picture a little later so
+    // the two are heard and seen together.
+    let encoder = zc_voice::Encoder::new(zc_voice::Mode::Music, 2, 96_000).ok();
+    let mut encoder = encoder;
     let mut seq = 0u32;
-    while out.read_exact(&mut bytes).is_ok() && !stop.load(Ordering::Relaxed) {
-        let frame: Vec<f32> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
-            .collect();
-        if let Ok(packet) = encoder.encode(&frame) {
-            on_packet(seq, packet);
-            seq = seq.wrapping_add(1);
+    let mut playing = false;
+    let mut last = std::time::Instant::now();
+    let started = std::time::Instant::now();
+    let mut ended = false;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = std::time::Instant::now();
+        let mut q = shared.queue.lock().unwrap();
+        let pos = shared.pos_us.load(Ordering::Relaxed);
+        let sound_gone = q.no_sound || q.audio_done || started.elapsed() > NO_SOUND_AFTER * 2;
+        let video_ahead = q.video_end_us().saturating_sub(pos);
+        let audio_ahead = q.audio_end_us().saturating_sub(pos);
+        if !playing {
+            // Enough picture waiting (and sound, if any), or the sound has
+            // filled its room and must move on so ffmpeg is not held up.
+            let enough_video = video_ahead >= START_US || q.video_done;
+            let enough_audio = audio_ahead >= START_US || sound_gone;
+            if (enough_video && enough_audio) || audio_ahead >= AHEAD_US - 100_000 {
+                playing = true;
+                last = now;
+            } else {
+                continue;
+            }
         }
+        let pos = pos + now.duration_since(last).as_micros() as u64;
+        last = now;
+        shared.pos_us.store(pos, Ordering::Relaxed);
+
+        // Sound that is due. Sound that came too late to play in time is
+        // dropped rather than rushed out in a burst.
+        while q.audio_first * AUDIO_FRAME_US <= pos {
+            let Some(frame) = q.audio.pop_front() else {
+                break;
+            };
+            q.audio_first += 1;
+            if q.audio_first * AUDIO_FRAME_US + 100_000 < pos {
+                continue;
+            }
+            if let Some(Ok(packet)) = encoder.as_mut().map(|e| e.encode(&frame)) {
+                on_packet(seq, packet);
+                seq = seq.wrapping_add(1);
+            }
+        }
+        // The newest picture that is due; older ones are skipped.
+        let delay = u64::from(
+            PICTURE_DELAY_MS
+                .load(Ordering::Relaxed)
+                .min(MAX_PICTURE_DELAY_MS),
+        ) * 1000;
+        let due = pos.saturating_sub(delay);
+        let mut shown = None;
+        while q.video_first * FRAME_US <= due {
+            let Some(f) = q.video.pop_front() else {
+                break;
+            };
+            q.video_first += 1;
+            shown = Some(f);
+        }
+        if q.video.is_empty() && q.video_done {
+            ended = true;
+        }
+        // Ran dry: wait for more rather than playing a frozen picture,
+        // unless the sound is full and must keep going.
+        if q.video.is_empty() && !q.video_done && audio_ahead < AHEAD_US - 100_000 {
+            playing = false;
+        }
+        drop(q);
+        if let Some(rgba) = shown {
+            let _ = tx.try_send(Event::Frame(zc_video::Image {
+                width: WIDTH,
+                height: HEIGHT,
+                rgba,
+            }));
+            repaint();
+        }
+        if ended {
+            break;
+        }
+    }
+    shared.stop.store(true, Ordering::Relaxed);
+    let _ = video.join();
+    let _ = audio.join();
+    if ended {
+        fail("the channel stopped");
     }
 }
 
@@ -596,7 +868,8 @@ file:///c:/secret.mp4\n";
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(names, ["Toon Time", "Skyline Kids, the best"]);
+        // Skyline needs special headers (#EXTVLCOPT), so it goes too.
+        assert_eq!(names, ["Toon Time"]);
     }
 
     #[test]
@@ -632,6 +905,124 @@ file:///c:/secret.mp4\n";
         assert!(!list.is_empty());
     }
 
+    /// Plays a real channel for 12 s: pictures and sound both arrive, at
+    /// their own pace (25 a second and 50 a second) once started.
+    /// `cargo test --release -p zerocukru --lib live_channel_plays -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_channel_plays() {
+        // ZC_TV_URL tries one channel instead of the list.
+        let list = match std::env::var("ZC_TV_URL") {
+            Ok(url) => vec![Channel {
+                name: "chosen".into(),
+                url,
+            }],
+            Err(_) => fetch_all().unwrap(),
+        };
+        let packets = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+        let mut played = false;
+        for c in list.iter().take(3) {
+            let p = packets.clone();
+            p.lock().unwrap().clear();
+            let tv = Tv::start(
+                &c.url,
+                || {},
+                move |_, _| p.lock().unwrap().push(std::time::Instant::now()),
+            );
+            let start = std::time::Instant::now();
+            let mut frames = Vec::new();
+            let mut failed = None;
+            while start.elapsed() < Duration::from_secs(20) {
+                match tv.events.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Frame(_)) => frames.push(std::time::Instant::now()),
+                    Ok(Event::Failed(e)) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            drop(tv);
+            let sound = packets.lock().unwrap().clone();
+            println!(
+                "{}: {} pictures, {} sound packets, failed: {:?}",
+                c.name,
+                frames.len(),
+                sound.len(),
+                failed
+            );
+            if frames.len() < 50 || sound.len() < 100 {
+                continue;
+            }
+            // Pace over the last 4 s: real time, not a rush.
+            let rate = |t: &[std::time::Instant]| {
+                let end = *t.last().unwrap();
+                t.iter()
+                    .filter(|x| end.duration_since(**x) < Duration::from_secs(4))
+                    .count() as f32
+                    / 4.0
+            };
+            let (fps, pps) = (rate(&frames), rate(&sound));
+            println!("  {fps:.1} pictures/s, {pps:.1} sound packets/s");
+            assert!((20.0..=30.0).contains(&fps), "{fps}");
+            assert!((45.0..=55.0).contains(&pps), "{pps}");
+            played = true;
+            break;
+        }
+        assert!(played, "none of the first three channels played");
+    }
+
+    /// Every channel on today's list, played until its first pictures and
+    /// sound (or [`FIRST_FRAME`] passes): which ones work.
+    /// `cargo test --release -p zerocukru --lib live_every_channel -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_every_channel() {
+        let list = fetch_all().unwrap();
+        let mut bad = Vec::new();
+        for c in &list {
+            let sound = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let s = sound.clone();
+            let tv = Tv::start(
+                &c.url,
+                || {},
+                move |_, _| {
+                    s.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            let start = std::time::Instant::now();
+            let (mut frames, mut failed) = (0, None);
+            while start.elapsed() < FIRST_FRAME
+                && (frames < 25 || sound.load(Ordering::Relaxed) < 50)
+            {
+                match tv.events.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Event::Frame(_)) => frames += 1,
+                    Ok(Event::Failed(e)) => {
+                        failed = Some(e);
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            let sound = sound.load(Ordering::Relaxed);
+            let ok = frames >= 25 && sound >= 50;
+            println!(
+                "{} {:<40} {:>3} pictures {:>3} sound  {:.1}s {}",
+                if ok { "OK  " } else { "BAD " },
+                c.name,
+                frames,
+                sound,
+                start.elapsed().as_secs_f32(),
+                failed.unwrap_or_default()
+            );
+            if !ok {
+                bad.push(c.name.clone());
+            }
+        }
+        println!("{} of {} play", list.len() - bad.len(), list.len());
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
     #[test]
     fn the_fastest_channels_are_kept_first() {
         let mut timed: Vec<(Duration, Channel)> = list(KEEP_BEST + 5)
@@ -643,6 +1034,33 @@ file:///c:/secret.mp4\n";
         assert_eq!(timed.len(), KEEP_BEST);
         assert!(timed.windows(2).all(|w| w[0].0 <= w[1].0));
         assert_eq!(timed[0].0, Duration::ZERO);
+    }
+
+    #[test]
+    fn playlist_addresses_are_joined_like_a_player_does() {
+        let base = "https://cdn.example/live/master.m3u8?token=1";
+        assert_eq!(
+            join_url(base, "hd/index.m3u8"),
+            "https://cdn.example/live/hd/index.m3u8"
+        );
+        assert_eq!(join_url(base, "/seg/1.ts"), "https://cdn.example/seg/1.ts");
+        assert_eq!(
+            join_url(base, "https://other.example/a.ts"),
+            "https://other.example/a.ts"
+        );
+        let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhigh.m3u8\n";
+        assert_eq!(
+            first_uri_after(master, "#EXT-X-STREAM-INF").as_deref(),
+            Some("low.m3u8")
+        );
+    }
+
+    #[test]
+    fn a_login_page_is_not_video() {
+        assert!(is_media(&[0x47, 0x40, 0x11, 0x10]));
+        assert!(!is_media(b"  <!DOCTYPE html><title>Sign in</title>"));
+        assert!(!is_media(b"{\"error\":\"unauthorized\"}"));
+        assert!(!is_media(b""));
     }
 
     #[test]
