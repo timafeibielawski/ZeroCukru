@@ -244,15 +244,18 @@ Streams play on a retro TV with a remote control. The TV screen is always
 - ON/OFF turns the TV on (it tunes the first stream) or off (screensaver).
 - CH▲ goes through the streams of people in the call, in the order they
   started.
-- CH▼ tunes a random free internet TV channel. Only you watch it; nothing is
-  sent to the call. The channel list comes from public lists, filtered to
-  cartoons, kids' shows and sci-fi, horror and mystery series. Adult channels
-  and re-streams of paid TV brands are filtered out. Dead channels are
-  skipped automatically. The first time you use it, the app tells you that
+- CH▼ tunes a random free English cartoon channel. Only you watch it;
+  nothing is sent to the call. The channel list comes from public lists,
+  filtered to English cartoons. Adult channels, re-streams of paid TV brands,
+  and channels that are blocked abroad or only on part of the day are
+  dropped. Then every channel is speed-tested, and only the 25 fastest are
+  kept, at most two of any one show. The list is refreshed once a day.
+  Channels that fail while playing are skipped automatically. The first time you use it, the app tells you that
   it will contact those TV stations directly.
 - VOL and MUTE control the TV's sound. INFO opens the stats panel.
 
-Double-clicking a stream opens it in a small always-on-top window.
+Double-clicking a stream or the internet TV opens it in a small
+always-on-top window; double-clicking that window puts it back.
 
 The same player plays shared videos and music. You can click or drag the
 time bar to jump, Space plays and pauses, and the arrow keys jump 5

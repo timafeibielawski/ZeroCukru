@@ -2818,6 +2818,16 @@ impl Gui {
                 theme::bouncing_logo(&mut v, video.shrink(4.0), &mut self.bounce);
                 theme::crt_idle(&ui.painter_at(video), video, time);
                 false
+            } else if tv_on && self.pip {
+                self.preview_tex = None;
+                v.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Playing in picture-in-picture")
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                });
+                false
             } else if tv_on {
                 self.preview_tex = None;
                 match (&self.tv_tex, self.tv.as_ref().is_some_and(|t| t.got_frame)) {
@@ -2884,9 +2894,9 @@ impl Gui {
                 }
             }
         }
-        if file.is_none() && watching.is_some() && !tv_off && !self.pip {
-            // Streams only: double-click pops it out; the pop-out window
-            // brings it back the same way.
+        if file.is_none() && (watching.is_some() || tv_on) && !tv_off && !self.pip {
+            // Streams and the random TV: double-click pops it out; the
+            // pop-out window brings it back the same way.
             let hit = ui.interact(video, egui::Id::unique("player-stream"), Sense::click());
             if hit.double_clicked() {
                 self.pip = true;
@@ -3374,19 +3384,33 @@ impl Gui {
     fn pip_window(&mut self, ctx: &egui::Context) {
         // A chat file on the player pushes the stream out here too.
         let pushed = self.file_showing();
-        if !(self.pip || pushed) || self.snapshot.watching.is_none() || self.fullscreen {
+        if !(self.pip || pushed) || self.fullscreen {
+            return;
+        }
+        // The random TV pops out like a stream (not while a file pushes
+        // the player aside: that is for streams).
+        let tv = !pushed && self.snapshot.watching.is_none() && self.tv.is_some();
+        if self.snapshot.watching.is_none() && !tv {
+            // Nothing left to show: the next thing on the TV stays on it.
+            self.pip = false;
             return;
         }
         // The stream's own shape and size: the window keeps the one and
         // never grows past the other.
-        let (sw, sh) = self
-            .video
-            .as_ref()
-            .map(|(_, t)| {
-                let [w, h] = t.resolution();
-                (w.max(16) as f32, h.max(9) as f32)
-            })
-            .unwrap_or((1280.0, 720.0));
+        let (sw, sh) = if tv {
+            (
+                zerocukru::tv::WIDTH as f32 * 2.0,
+                zerocukru::tv::HEIGHT as f32 * 2.0,
+            )
+        } else {
+            self.video
+                .as_ref()
+                .map(|(_, t)| {
+                    let [w, h] = t.resolution();
+                    (w.max(16) as f32, h.max(9) as f32)
+                })
+                .unwrap_or((1280.0, 720.0))
+        };
         let ppp = ctx.pixels_per_point();
         let (sw, sh) = (sw / ppp, sh / ppp);
         let ratio = sw / sh;
@@ -3397,8 +3421,13 @@ impl Gui {
             .as_ref()
             .map(|w| w.0.clone())
             .unwrap_or_default();
+        let title = match (&self.tv, tv) {
+            (Some(t), true) => format!("{} · ZeroCukru", t.name),
+            _ => format!("{name}'s screen · ZeroCukru"),
+        };
+        let tv_tex = if tv { self.tv_tex.clone() } else { None };
         let builder = egui::ViewportBuilder::default()
-            .with_title(format!("{name}'s screen · ZeroCukru"))
+            .with_title(title)
             .with_inner_size([start_w, start_w / ratio])
             .with_min_inner_size([sw.min(240.0), sw.min(240.0) / ratio])
             .with_max_inner_size([sw, sh])
@@ -3437,7 +3466,13 @@ impl Gui {
                     .show(ui, |ui| {
                         let area = ui.available_size();
                         let rect = ui.max_rect();
-                        self.draw_video(ui, area);
+                        if !tv {
+                            self.draw_video(ui, area);
+                        } else if let Some(tex) = &tv_tex {
+                            ui.centered_and_justified(|ui| draw_fitted(ui, tex, area));
+                        } else {
+                            theme::interference(ui.painter(), rect, ui.input(|i| i.time));
+                        }
                         let pick = ui.interact(
                             rect,
                             ui.make_persistent_id("pip-move"),

@@ -1,6 +1,7 @@
-//! Random internet TV for the remote's CH-down key: free public channels
-//! from iptv-org's category playlists, played on this PC only (nothing goes
-//! to the call). ffmpeg decodes the picture and the sound.
+//! Random internet TV for the remote's CH-down key: free public English
+//! cartoon channels from iptv-org's category playlists, the best-connected
+//! ones only, played on this PC only (nothing goes to the call). ffmpeg
+//! decodes the picture and the sound.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -21,8 +22,12 @@ pub const MAX_TRIES: u8 = 5;
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 360;
 
-// A new name for the English-only list, so an older mixed list is not used.
-const CACHE_FILE: &str = "tv-channels-en.txt";
+// A new name for the cartoons-only list, so an older wider list is not used.
+const CACHE_FILE: &str = "tv-cartoons-en.txt";
+/// How many of the fastest channels are kept.
+pub const KEEP_BEST: usize = 25;
+/// A channel whose playlist takes longer than this to load is dropped.
+const PROBE_TIME: Duration = Duration::from_secs(4);
 
 /// LEGALITY FILTER. These brands are paid channels. The free lists carry
 /// re-streams of them that the owners never licensed for this, so they are
@@ -36,7 +41,16 @@ const PAY_TV_BRANDS: &[&str] = &[
     "cartoon network",
     "disney channel",
     "nickelodeon",
+    "nick",
+    "nicktoons",
     "boomerang",
+    "cartoonito",
+    "tooncast",
+    "boing",
+    "toonami",
+    "cartoon cartoons",
+    "metv",
+    "minimax",
     "syfy",
     "amc",
     "fx",
@@ -47,27 +61,25 @@ const PAY_TV_BRANDS: &[&str] = &[
 /// Adult material is never kept (same legality filter).
 const ADULT_WORDS: &[&str] = &["xxx", "adult", "nsfw", "porn", "erotic"];
 
-/// From the "series" list only these kinds are kept; animation and kids
-/// are kept whole.
-const SERIES_TAGS: &[&str] = &[
-    "sci fi",
-    "scifi",
-    "science fiction",
-    "horror",
-    "mystery",
-    "supernatural",
-    "fantasy",
-    "thriller",
+/// From the kids list only cartoons are kept; the animation list is kept
+/// whole.
+const CARTOON_WORDS: &[&str] = &[
+    "cartoon",
+    "cartoons",
+    "toon",
+    "toons",
+    "animated",
+    "animation",
+    "anime",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Animation,
     Kids,
-    Series,
 }
 
-pub const PLAYLISTS: [(Source, &str); 3] = [
+pub const PLAYLISTS: [(Source, &str); 2] = [
     (
         Source::Animation,
         "https://iptv-org.github.io/iptv/categories/animation.m3u",
@@ -75,10 +87,6 @@ pub const PLAYLISTS: [(Source, &str); 3] = [
     (
         Source::Kids,
         "https://iptv-org.github.io/iptv/categories/kids.m3u",
-    ),
-    (
-        Source::Series,
-        "https://iptv-org.github.io/iptv/categories/series.m3u",
     ),
 ];
 
@@ -161,7 +169,9 @@ pub fn parse_m3u(text: &str, source: Source) -> Vec<Channel> {
 fn keep(name: &str, group: &str, source: Source) -> bool {
     let n = words(name);
     let g = words(group);
-    if name.is_empty() || name.to_lowercase().contains("geo-blocked") {
+    let lower = name.to_lowercase();
+    // Blocked abroad, or off air part of the day: not worth a try.
+    if name.is_empty() || lower.contains("geo-blocked") || lower.contains("not 24/7") {
         return false;
     }
     if ADULT_WORDS.iter().any(|w| n.contains(w) || g.contains(w)) {
@@ -171,8 +181,10 @@ fn keep(name: &str, group: &str, source: Source) -> bool {
         return false;
     }
     match source {
-        Source::Animation | Source::Kids => true,
-        Source::Series => SERIES_TAGS.iter().any(|t| n.contains(t) || g.contains(t)),
+        Source::Animation => true,
+        Source::Kids => CARTOON_WORDS
+            .iter()
+            .any(|w| has_word(&n, w) || has_word(&g, w)),
     }
 }
 
@@ -297,6 +309,7 @@ pub fn fetch_all() -> Result<Vec<Channel>, String> {
             Err(e) => last_err = e,
         }
     }
+    let all = best_connected(all);
     if all.is_empty() {
         Err(if last_err.is_empty() {
             "no channels found".into()
@@ -306,6 +319,68 @@ pub fn fetch_all() -> Result<Vec<Channel>, String> {
     } else {
         Ok(all)
     }
+}
+
+/// Loads each channel's playlist (a few at a time) and keeps the
+/// [`KEEP_BEST`] that answered fastest with a real HLS playlist, fastest
+/// first. Dead, slow and broken channels are gone before anyone tunes in.
+fn best_connected(list: Vec<Channel>) -> Vec<Channel> {
+    let timeout = PROBE_TIME.as_secs().to_string();
+    let jobs = Arc::new(Mutex::new(list.into_iter().collect::<VecDeque<_>>()));
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (jobs, done, timeout) = (jobs.clone(), done.clone(), timeout.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let Some(c) = jobs.lock().unwrap().pop_front() else {
+                        return;
+                    };
+                    let t = std::time::Instant::now();
+                    let ok = crate::update::run_curl(&["--max-time", &timeout, "-L", &c.url])
+                        .is_ok_and(|body| body.starts_with(b"#EXTM3U"));
+                    if ok {
+                        done.lock().unwrap().push((t.elapsed(), c));
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        let _ = w.join();
+    }
+    let mut done = std::mem::take(&mut *done.lock().unwrap());
+    rank(&mut done);
+    done.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Channels of one show kept at most (one service carries a dozen
+/// regional copies of the same show).
+const PER_SHOW: usize = 2;
+
+/// Which show a channel is: its first two words ("South Park"), or three
+/// for a service's own channels ("Pluto TV Anime").
+fn show(name: &str) -> String {
+    let all = words(name);
+    let parts: Vec<&str> = all.split_whitespace().collect();
+    let n = if parts.len() >= 2 && parts[1] == "tv" {
+        3
+    } else {
+        2
+    };
+    parts.iter().take(n).copied().collect::<Vec<_>>().join(" ")
+}
+
+/// Fastest first, at most [`PER_SHOW`] of each show and [`KEEP_BEST`] in all.
+fn rank(list: &mut Vec<(Duration, Channel)>) {
+    list.sort_by_key(|(t, _)| *t);
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    list.retain(|(_, c)| {
+        let n = seen.entry(show(&c.name)).or_default();
+        *n += 1;
+        *n <= PER_SHOW
+    });
+    list.truncate(KEEP_BEST);
 }
 
 // ---- playing ---------------------------------------------------------------
@@ -525,25 +600,82 @@ file:///c:/secret.mp4\n";
     }
 
     #[test]
-    fn series_keeps_only_the_wanted_kinds() {
+    fn kids_keeps_only_cartoons_and_drops_part_time_channels() {
         let text = "#EXTM3U\n\
-#EXTINF:-1 group-title=\"Series\",Pluto TV Sci-Fi\nhttps://s/1.m3u8\n\
-#EXTINF:-1 group-title=\"Movies;Series\",Mystery Files\nhttps://s/2.m3u8\n\
-#EXTINF:-1 group-title=\"Series\",Cooking Daily\nhttps://s/3.m3u8\n\
-#EXTINF:-1 group-title=\"Horror;Series\",Night Channel\nhttps://s/4.m3u8\n\
-#EXTINF:-1 group-title=\"Series\",Syfy Horror\nhttps://s/5.m3u8\n\
-#EXTINF:-1 group-title=\"Series\",Supernatural Hour\nhttps://s/6.m3u8\n";
-        let names: Vec<String> = parse_m3u(text, Source::Series)
+#EXTINF:-1 group-title=\"Kids\",Pluto TV Retro Toons\nhttps://k/1.m3u8\n\
+#EXTINF:-1 group-title=\"Kids\",Baby Songs\nhttps://k/2.m3u8\n\
+#EXTINF:-1 group-title=\"Animation;Kids\",Story Time\nhttps://k/3.m3u8\n\
+#EXTINF:-1 group-title=\"Kids\",Cartoon Classics [Not 24/7]\nhttps://k/4.m3u8\n\
+#EXTINF:-1 group-title=\"Kids\",Nicktoons (United States)\nhttps://k/5.m3u8\n\
+#EXTINF:-1 group-title=\"Kids\",Mr Bean Animated\nhttps://k/6.m3u8\n";
+        let names: Vec<String> = parse_m3u(text, Source::Kids)
             .into_iter()
             .map(|c| c.name)
             .collect();
         assert_eq!(
             names,
+            ["Pluto TV Retro Toons", "Story Time", "Mr Bean Animated"]
+        );
+    }
+
+    /// The real lists, probed: what CH-down would pick from today.
+    /// `cargo test --release -p zerocukru --lib live_cartoon_list -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_cartoon_list() {
+        let t = std::time::Instant::now();
+        let list = fetch_all().unwrap();
+        println!("{} channels in {:?}", list.len(), t.elapsed());
+        for c in &list {
+            println!("  {}", c.name);
+        }
+        assert!(!list.is_empty());
+    }
+
+    #[test]
+    fn the_fastest_channels_are_kept_first() {
+        let mut timed: Vec<(Duration, Channel)> = list(KEEP_BEST + 5)
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (Duration::from_millis(((i * 37) % 50) as u64 * 10), c))
+            .collect();
+        rank(&mut timed);
+        assert_eq!(timed.len(), KEEP_BEST);
+        assert!(timed.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert_eq!(timed[0].0, Duration::ZERO);
+    }
+
+    #[test]
+    fn one_show_never_fills_the_list() {
+        let names = [
+            "South Park: Stan Collection",
+            "South Park Armageddon DK",
+            "South Park",
+            "Pluto TV Anime",
+            "Pluto TV Retro Toons GB",
+            "Naruto (1080p)",
+        ];
+        let mut timed: Vec<(Duration, Channel)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let c = Channel {
+                    name: n.to_string(),
+                    url: format!("https://x/{i}"),
+                };
+                (Duration::from_millis(i as u64), c)
+            })
+            .collect();
+        rank(&mut timed);
+        let kept: Vec<&str> = timed.iter().map(|(_, c)| c.name.as_str()).collect();
+        assert_eq!(
+            kept,
             [
-                "Pluto TV Sci-Fi",
-                "Mystery Files",
-                "Night Channel",
-                "Supernatural Hour"
+                "South Park: Stan Collection",
+                "South Park Armageddon DK",
+                "Pluto TV Anime",
+                "Pluto TV Retro Toons GB",
+                "Naruto (1080p)"
             ]
         );
     }

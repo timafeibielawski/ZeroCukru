@@ -57,11 +57,12 @@ Screen sharing and the TV
   people in the call can watch.
 - Streams play on a small retro TV with a remote control. The up channel
   key goes through your friends' streams. The down key tunes to a random
-  free internet TV channel with cartoons or sci-fi shows, which only you
-  see.
+  free English cartoon channel, picked from the best-connected ones, which
+  only you see.
 - The same player plays shared videos and music, with a time bar you can
   click and drag.
-- Double-click a stream to pop it out into a small window.
+- Double-click a stream or the internet TV to pop it out into a small
+  window.
 
 Files
 - Share files of up to 8 GB. They download in pieces from every member who
