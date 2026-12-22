@@ -1508,6 +1508,24 @@ impl Gui {
                                 {
                                     self.dialog = Some(share_dialog(self.share_private));
                                 }
+                                // Straight to the camera: no picker for the
+                                // usual one camera.
+                                if theme::primary(
+                                    ui,
+                                    in_group && self.snapshot.in_call,
+                                    label(icon::CAMERA, "Camera"),
+                                    0.0,
+                                )
+                                .on_hover_text(if self.snapshot.in_call {
+                                    "Stream your camera to the call"
+                                } else {
+                                    "Join the voice call to stream your camera"
+                                })
+                                .on_disabled_hover_text("Join the voice call to stream your camera")
+                                .clicked()
+                                {
+                                    self.command("/share camera");
+                                }
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1684,7 +1702,7 @@ impl Gui {
                         if compact { "Stop" } else { "Stop sharing" },
                     ))
                 } else {
-                    btn(l(icon::SCREEN, "Share screen"))
+                    btn(l(icon::SCREEN, "Share screen")) + btn(l(icon::CAMERA, "Camera"))
                 };
             let me = if name {
                 theme::with_icon(icon::CONTACT, &self.snapshot.me)
@@ -5379,6 +5397,9 @@ impl Gui {
                                                 format!("/share {q} window {id}")
                                             }
                                             zc_video::Source::MainScreen => format!("/share {q}"),
+                                            zc_video::Source::Camera(n) => {
+                                                format!("/share {q} camera {n}")
+                                            }
                                         };
                                         send = Some(ToBackend::Command(line));
                                         chosen_private = Some(*private);

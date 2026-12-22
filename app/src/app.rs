@@ -2658,32 +2658,21 @@ impl App {
         vec!["Left voice.".into()]
     }
 
-    /// `/share [open|private] [screen <id> | window <id>]`; the main screen
-    /// when no source is given. Always 1080p 30 fps. `private`: only people
-    /// in the call may watch.
+    /// `/share [open|private] [screen <id> | window <id> | camera [<n>]]`; the
+    /// main screen when no source is given. Always 1080p 30 fps at most.
+    /// `private`: only people in the call may watch.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
+        let source = share_source(arg);
+        let camera = matches!(source, Ok(Source::Camera(_)));
         if self.media.call_group() != Some(g) {
-            return Err("Join the voice call to share your screen".into());
+            let what = if camera { "camera" } else { "screen" };
+            return Err(format!("Join the voice call to share your {what}").into());
         }
         let q = Quality::FULL_HD_30;
-        let mut source = Source::MainScreen;
-        let usage = "usage: /share [open|private] [screen <id> | window <id>]";
-        let mut words = arg.split_whitespace();
-        while let Some(w) = words.next() {
-            let mut id = || {
-                words
-                    .next()
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .ok_or(usage)
-            };
-            match w {
-                "screen" => source = Source::Screen(id()?),
-                "window" => source = Source::Window(id()?),
-                // Old words: every stream is for the call only now.
-                "private" | "open" => {}
-                _ => return Err(usage.into()),
-            }
+        let source = source?;
+        if camera && zc_video::cameras().is_empty() {
+            return Err("no camera found".into());
         }
         let no_sound = self
             .media
@@ -2710,6 +2699,7 @@ impl App {
         self.send_screen_since(g, None)?;
         let what = match source {
             Source::Window(_) => "a window",
+            Source::Camera(_) => "your camera",
             _ => "your screen",
         };
         let who = if private {
@@ -2717,8 +2707,9 @@ impl App {
         } else {
             "Members"
         };
+        let with_sound = if camera { "" } else { " with its sound" };
         let mut lines = vec![format!(
-            "Sharing {what} at {} with its sound. {who} can click Watch.",
+            "Sharing {what} at {}{with_sound}. {who} can click Watch.",
             q.label()
         )];
         if let Some(e) = no_sound {
@@ -3379,7 +3370,7 @@ Commands:
   /download <id>      fetch a shared file; /save <id> writes it to Downloads
   /name <name>        set the name others see
   /voice [off]        join (or leave) voice in the current group
-  /share [open|private] [screen <id> | window <id>], /unshare
+  /share [open|private] [screen <id> | window <id> | camera [<n>]], /unshare
                       share your screen or one window at 1080p 30 fps;
                       private: only people in the call can watch
   /watch <member id>, /unwatch          watch a member's screen
@@ -3428,6 +3419,46 @@ fn decode_saved(plain: &[u8]) -> AppResult<Saved> {
         },
     };
     Ok(saved)
+}
+
+/// What `/share`'s arguments ask for.
+fn share_source(arg: &str) -> Result<Source, &'static str> {
+    let usage = "usage: /share [open|private] [screen <id> | window <id> | camera [<n>]]";
+    let mut source = Source::MainScreen;
+    let mut words = arg.split_whitespace().peekable();
+    while let Some(w) = words.next() {
+        let mut id = || {
+            words
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or(usage)
+        };
+        match w {
+            "screen" => source = Source::Screen(id()?),
+            "window" => source = Source::Window(id()?),
+            "camera" => {
+                let n = words.next_if(|v| v.parse::<u32>().is_ok());
+                source = Source::Camera(n.and_then(|v| v.parse().ok()).unwrap_or(0));
+            }
+            // Old words: every stream is for the call only now.
+            "private" | "open" => {}
+            _ => return Err(usage),
+        }
+    }
+    Ok(source)
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn camera_argument() {
+        assert_eq!(share_source("camera"), Ok(Source::Camera(0)));
+        assert_eq!(share_source("private camera 1"), Ok(Source::Camera(1)));
+        assert_eq!(share_source("camera private"), Ok(Source::Camera(0)));
+        assert!(share_source("camera x").is_err());
+    }
 }
 
 #[cfg(test)]

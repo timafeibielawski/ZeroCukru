@@ -14,6 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+mod camera;
+#[cfg(windows)]
 mod hw;
 
 use openh264::OpenH264API;
@@ -51,6 +53,8 @@ pub enum Source {
     Screen(u32),
     /// One window, by id; other windows covering it are not captured.
     Window(u32),
+    /// A webcam, by its place in [`cameras`].
+    Camera(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +113,25 @@ pub fn sources() -> Vec<SourceInfo> {
         }
     }
     out
+}
+
+/// Webcams that can be shared. Not part of [`sources`]: a camera has its own
+/// button.
+pub fn cameras() -> Vec<SourceInfo> {
+    #[cfg(windows)]
+    let names = camera::names();
+    #[cfg(not(windows))]
+    let names = Vec::<String>::new();
+    (0..)
+        .zip(names)
+        .map(|(i, title)| SourceInfo {
+            source: Source::Camera(i),
+            title,
+            detail: "Camera".into(),
+            width: 0,
+            height: 0,
+        })
+        .collect()
 }
 
 /// The sharer's view of their own stream. Frames are only made while
@@ -326,6 +349,8 @@ enum Grabber {
     Window(wgc_window::WindowCapture),
     #[cfg(not(windows))]
     Window(xcap::Window),
+    #[cfg(windows)]
+    Camera(camera::CameraCapture),
 }
 
 /// The frame clock: a fixed grid of due times. A frame is taken up to a
@@ -397,6 +422,14 @@ mod clock_tests {
 impl Grabber {
     fn open(source: Source, fps: u32) -> Result<Self> {
         let monitor = match source {
+            #[cfg(windows)]
+            Source::Camera(i) => {
+                return camera::CameraCapture::new(i)
+                    .map(Grabber::Camera)
+                    .map_err(cap);
+            }
+            #[cfg(not(windows))]
+            Source::Camera(_) => return Err(cap("camera sharing works on Windows only")),
             #[cfg(windows)]
             Source::Window(id) => {
                 return wgc_window::WindowCapture::new(id)
@@ -479,6 +512,38 @@ impl Grabber {
                         height: f.height,
                         data: f.raw,
                         bgra: false,
+                    }),
+                    None => Grab::Idle,
+                }
+            }
+            #[cfg(windows)]
+            Grabber::Camera(c) => {
+                let mut newest = None;
+                loop {
+                    let now = Instant::now();
+                    if newest.is_some() && now >= clock.opens() {
+                        break;
+                    }
+                    let until = if newest.is_some() {
+                        clock.opens()
+                    } else {
+                        clock.closes()
+                    };
+                    if now >= until {
+                        break;
+                    }
+                    match c.recv_timeout(until - now) {
+                        Ok(Some(f)) => newest = Some(f),
+                        Ok(None) => {}
+                        Err(why) => return Grab::Ended(why),
+                    }
+                }
+                match newest {
+                    Some(f) => Grab::Frame(Raw {
+                        width: f.width,
+                        height: f.height,
+                        data: f.data,
+                        bgra: true,
                     }),
                     None => Grab::Idle,
                 }

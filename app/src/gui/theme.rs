@@ -90,6 +90,7 @@ pub mod icon {
     pub const SPEAKER: char = '\u{E767}';
     pub const HANG_UP: char = '\u{E778}';
     pub const SCREEN: char = '\u{E7F4}';
+    pub const CAMERA: char = '\u{E714}';
     pub const STOP: char = '\u{E71A}';
     pub const PLAY: char = '\u{E768}';
     pub const PAUSE: char = '\u{E769}';

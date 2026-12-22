@@ -55,6 +55,7 @@ Voice
 Screen sharing and the TV
 - Share a screen, a window or a game with the people in your call. Only
   people in the call can watch.
+- The camera button next to it streams your webcam in one click.
 - Streams play on a small retro TV with a remote control. The up channel
   key goes through your friends' streams. The down key tunes to a random
   free English cartoon channel, picked from the best-connected ones, which

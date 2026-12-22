@@ -217,6 +217,11 @@ Capture uses Windows Graphics Capture. You can share a whole screen or a
 single window; a single window is captured on its own, so other windows on
 top of it stay private.
 
+A camera is read through Media Foundation's source reader, which turns the
+webcam's own format into plain pictures. From there it goes through the
+same encoder and pacing as a screen. It sends no sound of its own, since
+your microphone is already in the call.
+
 Encoding uses the graphics card's H.264 encoder through Media Foundation
 (NVIDIA, AMD or Intel), or OpenH264 on the processor if the card can't.
 Sharing a 1440p screen at 1080p60 took about 1.1 CPU cores with the

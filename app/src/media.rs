@@ -1818,6 +1818,9 @@ impl Media {
             zc_video::Source::Window(id) => Target::App(
                 zc_video::window_process(id).ok_or("can't tell which app owns that window")?,
             ),
+            // The mic is already in the call; the PC's sound has no place
+            // beside a camera.
+            zc_video::Source::Camera(_) => return Ok(None),
             _ => Target::AllButUs,
         };
         let node = self.node.clone();
