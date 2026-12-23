@@ -4,6 +4,7 @@
 pub mod app;
 pub mod archive;
 mod flight;
+pub mod guard;
 pub mod media;
 #[cfg(test)]
 mod netem;
@@ -37,6 +38,8 @@ pub struct Args {
     pub restore: Option<PathBuf>,
     /// The portable exe this one updated from, to delete once it has quit.
     pub replace: Option<PathBuf>,
+    /// Start hidden in the tray.
+    pub tray: bool,
 }
 
 pub fn parse_args(usage: &str) -> AppResult<Args> {
@@ -45,12 +48,14 @@ pub fn parse_args(usage: &str) -> AppResult<Args> {
         local: false,
         restore: None,
         replace: None,
+        tray: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--data" => args.data = it.next().ok_or("--data needs a folder")?.into(),
             "--local" => args.local = true,
+            "--tray" => args.tray = true,
             "--replace" => args.replace = Some(it.next().ok_or("--replace needs an exe")?.into()),
             "--restore" => {
                 args.restore = Some(it.next().ok_or("--restore needs an account file")?.into())

@@ -92,8 +92,17 @@ don't know. Versions up to 1.0.11 used their own version number as the
 protocol name and can only talk to themselves.
 
 Updates: the app checks GitHub releases at start and every 30 minutes. When
-nobody is in a call or a stream, it downloads the new version, swaps it in
-and restarts.
+nobody is in a call or a stream, it downloads the new version. It swaps it in
+and restarts while the window is in the tray or minimised (coming back in the
+tray), or when an open window hasn't been used for 10 minutes. The update
+button does it right away.
+
+Running in the background: the installed app starts with Windows, hidden in
+the tray, through the user's own Run key. A second windowless copy of the exe
+waits for the app to end and starts it again in the tray if it crashed, with
+growing pauses and at most five times in a row. Quitting and "End task" stay
+closed. Starting the app while it is in the tray opens its window. One folded
+away setting turns all of this off. Portable copies only get the crash part.
 
 
 ## 4. Accounts
@@ -295,8 +304,8 @@ print, square boxes with gold trim, red title strips and gold coins. All
 artwork is drawn in code; no outside images or brand marks are used.
 
 The window has its own title bar with minimise, maximise and close, and can
-be dragged, snapped and resized from every edge. It opens at 993 × 998 and
-can't be made smaller than that.
+be dragged, snapped and resized from every edge. It opens at 1184 × 998 and
+can't be made smaller than 993 × 998.
 
 The layout from left to right: members, channels and voice, the mixer, and
 the TV underneath; the chat is on the right. When space is short, toolbar

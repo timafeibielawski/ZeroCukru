@@ -33,14 +33,29 @@ fn already_running() -> bool {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() {
+    // A second copy that only watches the app for crashes.
+    if let Some(pid) = zerocukru::guard::asked_to_watch() {
+        zerocukru::guard::watch(pid);
+        return;
+    }
     // After an update or a restart, the copy that started us may still be
     // closing.
     #[cfg(windows)]
     zerocukru::update::wait_for_previous();
     #[cfg(windows)]
     if already_running() {
-        return Ok(());
+        // Started by hand while it sits in the tray: open that one. It may
+        // still be starting itself.
+        if !std::env::args().any(|a| a == "--tray") {
+            for _ in 0..50 {
+                if zc_platform::tray::show_running() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        return;
     }
     // Without a console there is nowhere to print argument errors, so bad
     // arguments fall back to the defaults.
@@ -49,31 +64,42 @@ fn main() -> eframe::Result {
         local: false,
         restore: None,
         replace: None,
+        tray: false,
     });
     if let Some(old) = args.replace.clone() {
         zerocukru::update::remove_old(old);
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ZeroCukru")
+        // Our own title bar and edges (see gui::window_buttons).
+        .with_decorations(false)
+        .with_inner_size(gui::DEFAULT_SIZE)
+        .with_min_inner_size(gui::MIN_SIZE)
+        .with_drag_and_drop(true)
+        .with_icon(egui::IconData {
+            rgba: include_bytes!("../assets/icon-128.rgba").to_vec(),
+            width: 128,
+            height: 128,
+        });
+    if args.tray {
+        // eframe always shows a window once it has drawn it. Out of sight and
+        // without focus, nobody sees that before gui::manage_window hides it.
+        viewport = viewport.with_position(gui::OFF_SCREEN).with_active(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ZeroCukru")
-            // Our own title bar and edges (see gui::window_buttons).
-            .with_decorations(false)
-            .with_inner_size([993.0, 998.0])
-            .with_min_inner_size([993.0, 998.0])
-            .with_drag_and_drop(true)
-            .with_icon(egui::IconData {
-                rgba: include_bytes!("../assets/icon-128.rgba").to_vec(),
-                width: 128,
-                height: 128,
-            }),
+        viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    let ran = eframe::run_native(
         "ZeroCukru",
         options,
         Box::new(|cc| {
             gui::theme::apply(&cc.egui_ctx);
             Ok(Box::new(gui::Gui::new(cc.egui_ctx.clone(), args)))
         }),
-    )
+    );
+    if ran.is_err() {
+        // Told apart from being ended on purpose, so the guard tries again.
+        std::process::exit(zerocukru::guard::FAILED);
+    }
 }

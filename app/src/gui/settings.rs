@@ -602,7 +602,7 @@ impl Gui {
     /// Toolbar: "Update to x.y.z" once a newer release is found.
     pub(super) fn update_button(&mut self, ui: &mut egui::Ui) {
         match &self.update {
-            super::Update::Found(r) => {
+            super::Update::Found(r) | super::Update::Ready(r, _) => {
                 let r = r.clone();
                 if theme::primary(
                     ui,
@@ -616,14 +616,75 @@ impl Gui {
                 )
                 .clicked()
                 {
-                    self.apply_update(ui.ctx(), r);
+                    self.update_now = true;
+                    if matches!(self.update, super::Update::Found(_)) {
+                        self.apply_update(ui.ctx(), r);
+                    }
                 }
             }
             super::Update::Applying(r, _) => {
                 ui.spinner();
                 ui.label(RichText::new(format!("Getting {}…", r.version)).color(theme::MUTED));
             }
+            super::Update::Installing(r, _) => {
+                ui.spinner();
+                ui.label(RichText::new(format!("Starting {}…", r.version)).color(theme::MUTED));
+            }
             _ => {}
+        }
+    }
+
+    /// The switch for starting with Windows and coming back after a crash.
+    /// Folded away, and turning it off is asked twice, because losing it by
+    /// accident means quietly missing messages.
+    fn background_note(&mut self, ui: &mut egui::Ui) {
+        let open_id = egui::Id::unique("settings-background");
+        let sure_id = egui::Id::unique("settings-background-sure");
+        let flag = |ui: &egui::Ui, id| ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let set = |ui: &egui::Ui, id, v: bool| ui.ctx().data_mut(|d| d.insert_temp(id, v));
+        let open = flag(ui, open_id);
+        let more = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(if open { "less" } else { "more" })
+                        .font(hand(15.0))
+                        .color(PENCIL),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if more.clicked() {
+            set(ui, open_id, !open);
+            set(ui, sure_id, false);
+        }
+        if !open {
+            return;
+        }
+        let label = if zerocukru::update::installed() {
+            "Start with Windows and come back after a crash"
+        } else {
+            "Come back after a crash"
+        };
+        let mut on = self.background;
+        if tick(ui, &mut on, label, 62).clicked() {
+            if on {
+                self.set_background(true);
+            } else {
+                set(ui, sure_id, true);
+            }
+        }
+        if self.background && flag(ui, sure_id) {
+            note(ui, "Off means no messages or calls until you open it.");
+            ui.horizontal(|ui| {
+                if link(ui, "keep it on").clicked() {
+                    set(ui, sure_id, false);
+                }
+                ui.add_space(14.0);
+                if link(ui, "turn it off").clicked() {
+                    set(ui, sure_id, false);
+                    self.set_background(false);
+                }
+            });
         }
     }
 
@@ -636,19 +697,25 @@ impl Gui {
             }
             super::Update::Found(r) => format!("{} installs after this call", r.version),
             super::Update::Applying(r, _) => format!("Getting {}...", r.version),
+            super::Update::Installing(r, _) => format!("Starting {}...", r.version),
+            super::Update::Ready(r, _) => {
+                format!("{} installs when you put the window away", r.version)
+            }
             super::Update::Failed(e) => format!("Couldn't check: {e}"),
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(status).font(hand(20.0)).color(INK));
             let busy = matches!(
                 self.update,
-                super::Update::Checking(_) | super::Update::Applying(..)
+                super::Update::Checking(_)
+                    | super::Update::Applying(..)
+                    | super::Update::Installing(..)
             );
             if !busy && link(ui, "check now").clicked() {
                 self.check_updates_now(ui.ctx());
             }
         });
-        note(ui, "Updates install by themselves.");
+        note(ui, "Updates install by themselves in the background.");
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -871,6 +938,7 @@ impl Gui {
                     .color(RED_PEN),
             );
         }
+        self.background_note(ui);
         ui.add_space(14.0);
 
         // ---- files

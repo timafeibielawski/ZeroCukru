@@ -18,7 +18,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread::JoinHandle;
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{
@@ -34,6 +34,8 @@ mod imp {
     /// From our own `Drop`: remove the icon and stop. A plain WM_CLOSE comes
     /// from outside (an installer closing running copies) and means quit.
     const STOP: u32 = WM_APP + 2;
+    /// From a second copy started by hand: bring this one's window up.
+    const SHOW: u32 = WM_APP + 3;
     const MENU_OPEN: usize = 1;
     const MENU_QUIT: usize = 2;
     const CLASS: &str = "ZeroCukruTray";
@@ -134,6 +136,53 @@ mod imp {
         }
     }
 
+    /// Whether the window is on screen or minimised, not hidden in the tray.
+    pub fn shown(app: WindowId) -> bool {
+        // SAFETY: only asks about a window handle.
+        unsafe { IsWindowVisible(app.0 as HWND) != 0 }
+    }
+
+    /// Puts the window in the middle of the main screen without showing it.
+    pub fn centre(app: WindowId) {
+        let hwnd = app.0 as HWND;
+        // SAFETY: Win32 calls on our own window, with valid out pointers.
+        unsafe {
+            let (mut r, mut area) = (RECT::default(), RECT::default());
+            GetWindowRect(hwnd, &mut r);
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0);
+            let x = area.left + ((area.right - area.left) - (r.right - r.left)) / 2;
+            let y = area.top + ((area.bottom - area.top) - (r.bottom - r.top)) / 2;
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x.max(area.left),
+                y.max(area.top),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Asks the copy that is already running to show its window. False if
+    /// none has a tray icon.
+    pub fn show_running() -> bool {
+        let class = wide(CLASS);
+        // SAFETY: finds the other copy's tray window and posts to it. We were
+        // just started by the user, so we may pass on the right to come to
+        // the front.
+        unsafe {
+            let w = FindWindowW(class.as_ptr(), std::ptr::null());
+            if w.is_null() {
+                return false;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(w, SHOW, 0, 0) != 0
+        }
+    }
+
     /// Takes the app's window off the screen and the taskbar.
     pub fn hide(app: WindowId) {
         // SAFETY: as above.
@@ -207,6 +256,9 @@ mod imp {
                     WM_RBUTTONUP | WM_CONTEXTMENU if menu(hwnd) == MENU_QUIT => quit(),
                     _ => {}
                 }
+                handled = Some(0);
+            } else if msg == SHOW {
+                show(WindowId(st.app as isize));
                 handled = Some(0);
             } else if msg == WM_CLOSE {
                 // The app's Drop then sends STOP, which removes the icon.
@@ -430,6 +482,13 @@ mod imp {
 
     pub fn show(_: WindowId) {}
     pub fn hide(_: WindowId) {}
+    pub fn shown(_: WindowId) -> bool {
+        true
+    }
+    pub fn centre(_: WindowId) {}
+    pub fn show_running() -> bool {
+        false
+    }
     pub fn own_window(_: &str) -> Option<WindowId> {
         None
     }
@@ -452,4 +511,4 @@ mod imp {
     }
 }
 
-pub use imp::{Tray, hide, own_window, set_window_icons, show};
+pub use imp::{Tray, centre, hide, own_window, set_window_icons, show, show_running, shown};

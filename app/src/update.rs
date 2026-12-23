@@ -159,19 +159,12 @@ pub fn installed() -> bool {
     })
 }
 
-/// What applying an update did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Applied {
-    /// The new exe is in place and running; this one should quit now.
-    Restart,
-}
-
 /// The environment variable that tells a new copy which process to wait
 /// for before it starts: only one copy may run at a time.
 pub const WAIT_PID: &str = "ZC_WAIT_PID";
 
-/// Downloads `r`, swaps it in for this exe and starts it. Blocking.
-pub fn apply(r: &Release) -> Result<Applied, String> {
+/// Downloads `r` beside this exe, ready for [`install`]. Blocking.
+pub fn fetch(r: &Release) -> Result<PathBuf, String> {
     let asset = r
         .portable
         .as_ref()
@@ -180,39 +173,61 @@ pub fn apply(r: &Release) -> Result<Applied, String> {
     let dir = me.parent().ok_or("no folder for the new exe")?;
     let fresh = dir.join(format!("zerocukru-{}.download", r.version));
     download(asset, &fresh)?;
+    Ok(fresh)
+}
+
+/// Swaps a downloaded exe in for this one and starts it, in the tray if
+/// `tray`. Quick; this copy should quit right after.
+pub fn install(fresh: &Path, tray: bool) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = me.parent().ok_or("no folder for the new exe")?;
     let old = dir.join(format!("zerocukru-replaced-{}.exe", std::process::id()));
     let _ = std::fs::remove_file(&old);
     std::fs::rename(&me, &old).map_err(|e| {
-        let _ = std::fs::remove_file(&fresh);
+        let _ = std::fs::remove_file(fresh);
         format!("couldn't move the old version aside: {e}")
     })?;
-    if let Err(e) = std::fs::rename(&fresh, &me) {
+    if let Err(e) = std::fs::rename(fresh, &me) {
         // Put things back as they were.
         let _ = std::fs::rename(&old, &me);
-        let _ = std::fs::remove_file(&fresh);
+        let _ = std::fs::remove_file(fresh);
         return Err(format!("couldn't put the new version in place: {e}"));
     }
-    relaunch(Some(&old))?;
-    Ok(Applied::Restart)
+    relaunch(Some(&old), tray)
+}
+
+/// `args` without the options in `drop`, each of which takes a value.
+fn without(args: impl Iterator<Item = String>, drop: &[&str]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut it = args;
+    while let Some(a) = it.next() {
+        if drop.contains(&a.as_str()) {
+            it.next();
+        } else if a != "--tray" {
+            kept.push(a);
+        }
+    }
+    kept
+}
+
+/// What this copy was started with, for starting another like it. Whether
+/// that one starts in the tray is always decided anew.
+pub(crate) fn own_args(drop: &[&str]) -> Vec<String> {
+    without(std::env::args().skip(1), drop)
 }
 
 /// Starts this exe again with the same settings (like `--data`), to take
 /// over once this process has quit. `replaced`: an old exe for the new copy
-/// to delete.
-pub fn relaunch(replaced: Option<&Path>) -> Result<(), String> {
+/// to delete. `tray`: start hidden.
+pub fn relaunch(replaced: Option<&Path>, tray: bool) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut args: Vec<String> = Vec::new();
-    let mut it = std::env::args().skip(1);
-    while let Some(a) = it.next() {
-        if a == "--replace" {
-            it.next();
-        } else {
-            args.push(a);
-        }
-    }
     let mut cmd = Command::new(&me);
-    cmd.args(&args)
+    cmd.args(own_args(&["--replace"]))
         .env(WAIT_PID, std::process::id().to_string());
+    crate::guard::clear(&mut cmd);
+    if tray {
+        cmd.arg("--tray");
+    }
     if let Some(old) = replaced {
         cmd.arg("--replace").arg(old);
     }
@@ -296,6 +311,20 @@ mod tests {
         assert_eq!(r.version, "1.0.3");
         assert_eq!(r.msi.unwrap().url, "https://x/a.msi");
         assert_eq!(r.portable.unwrap().size, 20);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_settings_only() {
+        let args = [
+            "--data",
+            "D:/zc",
+            "--tray",
+            "--replace",
+            "old.exe",
+            "--local",
+        ];
+        let kept = without(args.iter().map(|a| a.to_string()), &["--replace"]);
+        assert_eq!(kept, ["--data", "D:/zc", "--local"]);
     }
 
     #[test]

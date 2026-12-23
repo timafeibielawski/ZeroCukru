@@ -75,7 +75,9 @@ Other
 - A shared radio: paste a song link and everyone in the call hears it.
 - A stats panel (the INFO key on the remote) that shows connection quality,
   voice loss and stream numbers. "Copy stats" helps with bug reports.
-- The app updates itself. A new version installs when you're not in a call.
+- The app starts with Windows in the tray, and comes back by itself if it
+  crashes.
+- The app updates itself in the background, never during a call.
 
 
 ## Try it

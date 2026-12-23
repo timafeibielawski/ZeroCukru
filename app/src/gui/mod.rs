@@ -351,8 +351,16 @@ pub struct Gui {
     /// When we last asked GitHub for a new version.
     update_checked: std::time::Instant,
     update: Update,
+    /// Update as soon as it is downloaded: its button was clicked.
+    update_now: bool,
+    /// When the window was last in front.
+    last_front: std::time::Instant,
     /// Closing for real (an update is taking over): skip the tray.
     quit_now: bool,
+    /// Start with Windows, and come back after a crash.
+    background: bool,
+    /// Started for the tray and not tucked away there yet; since when.
+    start_hidden: Option<std::time::Instant>,
 }
 
 /// Where looking for (and installing) a newer release stands.
@@ -363,13 +371,27 @@ pub(super) enum Update {
     Found(update::Release),
     Applying(
         update::Release,
-        std::sync::mpsc::Receiver<Result<update::Applied, String>>,
+        std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>,
+    ),
+    /// Downloaded; goes in when it won't get in the way.
+    Ready(update::Release, std::path::PathBuf),
+    /// Being swapped in; we quit once the new copy has started.
+    Installing(
+        update::Release,
+        std::sync::mpsc::Receiver<Result<(), String>>,
     ),
     Failed(String),
 }
 
 /// How often a running copy looks for a new version.
 const UPDATE_EVERY: Duration = Duration::from_secs(30 * 60);
+/// An open window nobody has touched for this long may restart to update.
+const UPDATE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Where a window starting in the tray is while eframe insists on showing it.
+pub const OFF_SCREEN: [f32; 2] = [-20000.0, -20000.0];
+/// How long to ask for a tray icon at sign-in, when the taskbar may not be
+/// there yet, before opening the window instead.
+const TRAY_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Window choices kept per PC (not per account), in the data folder.
 const WINDOW_PREFS: &str = "window.prefs";
@@ -380,6 +402,24 @@ enum Pick {
     Export,
     /// A profile picture.
     Face,
+}
+
+/// Turns starting with Windows and coming back after a crash on or off.
+/// Only the installed app with its own account starts with Windows: a
+/// portable copy may be moved or deleted, and nothing would tidy up after it.
+fn set_background(on: bool, data_dir: &std::path::Path) {
+    if on {
+        zerocukru::guard::start();
+    } else {
+        zerocukru::guard::stop();
+    }
+    if update::installed()
+        && data_dir == zerocukru::default_data_dir()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let command = format!("\"{}\" --tray", exe.display());
+        let _ = zc_platform::autostart::set("ZeroCukru", on.then_some(command.as_str()));
+    }
 }
 
 fn check_for_update(
@@ -424,6 +464,11 @@ impl Gui {
         let prefs = std::fs::read_to_string(data_dir.join(WINDOW_PREFS)).unwrap_or_default();
         let close_to_tray = !prefs.contains("tray=off");
         let notify = !prefs.contains("notify=off");
+        let background = !prefs.contains("background=off");
+        let start_hidden = args.tray.then(std::time::Instant::now);
+        if background && !cfg!(test) {
+            set_background(true, &data_dir);
+        }
         let message_sound = !prefs.contains("msound=off");
         let chat_text = prefs
             .lines()
@@ -538,7 +583,11 @@ impl Gui {
             auto_update,
             update_checked: std::time::Instant::now(),
             update,
+            update_now: false,
+            last_front: std::time::Instant::now(),
             quit_now: false,
+            background,
+            start_hidden,
         }
     }
 
@@ -547,12 +596,13 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
                 on_off(self.message_sound),
-                self.chat_text
+                self.chat_text,
+                on_off(self.background)
             ),
         );
     }
@@ -569,7 +619,7 @@ impl Gui {
         let _ = std::thread::Builder::new()
             .name("zc-update".into())
             .spawn(move || {
-                let _ = tx.send(update::apply(&job));
+                let _ = tx.send(update::fetch(&job));
                 ctx.request_repaint();
             });
         self.update = Update::Applying(r, rx);
@@ -579,19 +629,39 @@ impl Gui {
         if cfg!(test) {
             return;
         }
-        // A found update goes in by itself, as soon as nobody would be cut
-        // off mid-call or mid-stream.
-        if let Update::Found(r) = &self.update {
-            let busy = self.snapshot.in_call
-                || self.snapshot.sharing.is_some()
-                || self.snapshot.watching.is_some();
-            if !busy {
-                let r = r.clone();
-                self.note(format!("Updating to ZeroCukru {}…", r.version), false);
-                self.apply_update(ctx, r);
-            } else {
-                ctx.request_repaint_after(Duration::from_secs(5));
+        if ctx.input(|i| i.viewport().focused) == Some(true) {
+            self.last_front = std::time::Instant::now();
+        }
+        // A found update downloads and goes in by itself, but never cuts
+        // anyone off mid-call or mid-stream.
+        let busy = self.snapshot.in_call
+            || self.snapshot.sharing.is_some()
+            || self.snapshot.watching.is_some();
+        match &self.update {
+            Update::Found(r) if !busy => self.apply_update(ctx, r.clone()),
+            Update::Ready(r, fresh) => {
+                let hidden = self.out_of_sight(ctx);
+                let idle = self.last_front.elapsed() >= UPDATE_IDLE && self.input.trim().is_empty();
+                if self.update_now || (!busy && (hidden || idle)) {
+                    self.update_now = false;
+                    // Windows may take its time checking a brand-new exe
+                    // before it starts, so not on the window's thread.
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (fresh, again) = (fresh.clone(), ctx.clone());
+                    let _ =
+                        std::thread::Builder::new()
+                            .name("zc-install".into())
+                            .spawn(move || {
+                                let _ = tx.send(update::install(&fresh, hidden));
+                                again.request_repaint();
+                            });
+                    self.update = Update::Installing(r.clone(), rx);
+                }
             }
+            _ => {}
+        }
+        if matches!(self.update, Update::Found(_) | Update::Ready(..)) {
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
         if matches!(
             self.update,
@@ -617,13 +687,27 @@ impl Gui {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update = Update::Idle,
                 Err(_) => {}
             },
-            Update::Applying(r, rx) => match rx.try_recv() {
-                Ok(Ok(update::Applied::Restart)) => {
+            Update::Installing(r, rx) => match rx.try_recv() {
+                Ok(Ok(())) => {
                     self.quit_now = true;
+                    self.update = Update::Idle;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Ok(Err(e)) => {
+                    self.note(format!("Update to {} failed: {e}", r.version), true);
+                    self.update = Update::Failed(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.update = Update::Idle,
+                Err(_) => {}
+            },
+            Update::Applying(r, rx) => match rx.try_recv() {
+                Ok(Ok(fresh)) => {
+                    self.update = Update::Ready(r.clone(), fresh);
+                    ctx.request_repaint();
+                }
+                Ok(Err(e)) => {
                     let r = r.clone();
+                    self.update_now = false;
                     self.note(format!("Update to {} failed: {e}", r.version), true);
                     self.update = Update::Failed(e);
                 }
@@ -632,6 +716,22 @@ impl Gui {
             },
             _ => {}
         }
+    }
+
+    /// In the tray or minimised.
+    fn out_of_sight(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|i| i.viewport().minimized == Some(true))
+            || self
+                .app_window
+                .is_some_and(|w| !zc_platform::tray::shown(w))
+    }
+
+    pub(super) fn set_background(&mut self, on: bool) {
+        self.background = on;
+        if !cfg!(test) {
+            set_background(on, &self.data_dir);
+        }
+        self.save_window_prefs();
     }
 
     fn set_close_to_tray(&mut self, on: bool) {
@@ -661,7 +761,9 @@ impl Gui {
         {
             m.message_chime();
         }
-        let focused = ctx.input(|i| i.focused);
+        // The viewport's own: the rest of the input stands still while the
+        // window is minimised.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
         if !self.notify || (focused && n.in_view) {
             return;
         }
@@ -712,7 +814,9 @@ impl Gui {
         let Some(window) = self.app_window else {
             return;
         };
-        if (self.close_to_tray || self.notify) && self.tray.is_none() && !self.tray_failed {
+        if let Some(since) = self.start_hidden {
+            self.tuck_away(ctx, window, since);
+        } else if (self.close_to_tray || self.notify) && self.tray.is_none() && !self.tray_failed {
             // Tried once; failing leaves closing as quit.
             match tray::Tray::new(window, "ZeroCukru") {
                 Ok(t) => self.tray = Some(t),
@@ -733,13 +837,12 @@ impl Gui {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if !self.close_to_tray {
+        let stay = self.close_to_tray && !self.quit_now && matches!(self.screen, Screen::Main);
+        let Some(t) = self.tray.as_ref().filter(|t| stay && !t.quitting()) else {
+            // Closing on purpose, whatever happens on the way out.
+            zerocukru::guard::stop();
             return;
-        }
-        let Some(t) = &self.tray else { return };
-        if self.quit_now || t.quitting() || !matches!(self.screen, Screen::Main) {
-            return;
-        }
+        };
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         tray::hide(window);
         if !self.told_tray {
@@ -748,6 +851,51 @@ impl Gui {
                 "ZeroCukru is still running",
                 "Click the can here to open it again. Right-click it to quit.",
             );
+        }
+    }
+
+    /// Started for the tray: once eframe has shown the window (off screen),
+    /// takes it away and puts it where it opens later.
+    fn tuck_away(
+        &mut self,
+        ctx: &egui::Context,
+        window: zc_platform::tray::WindowId,
+        since: std::time::Instant,
+    ) {
+        use zc_platform::tray;
+        ctx.request_repaint_after(Duration::from_millis(500));
+        if self.tray.is_none() {
+            match tray::Tray::new(window, "ZeroCukru") {
+                Ok(t) => self.tray = Some(t),
+                Err(_) if since.elapsed() < TRAY_PATIENCE => {}
+                Err(_) => {
+                    // Without an icon a hidden window could never be opened.
+                    self.start_hidden = None;
+                    self.tray_failed = true;
+                    self.close_to_tray = false;
+                    tray::centre(window);
+                    tray::show(window);
+                    return;
+                }
+            }
+        }
+        if !tray::shown(window) {
+            ctx.request_repaint();
+            return;
+        }
+        let Some(t) = &self.tray else { return };
+        tray::hide(window);
+        tray::centre(window);
+        self.start_hidden = None;
+        // Being in the tray is no news to someone who started it there.
+        self.told_tray = true;
+        if zerocukru::guard::after_crash() {
+            t.notify(
+                "ZeroCukru is back",
+                "It closed because of an error and started again. Click here to open it.",
+            );
+        } else if !self.auto_open {
+            t.notify("ZeroCukru is signed out", "Click here to sign in.");
         }
     }
 
@@ -1525,7 +1673,7 @@ impl Gui {
                                 let restart = if cfg!(test) {
                                     Ok(())
                                 } else {
-                                    update::relaunch(None)
+                                    update::relaunch(None, false)
                                 };
                                 match restart {
                                     Ok(()) => {
@@ -1632,11 +1780,11 @@ impl Gui {
         let avail = ui.available_width() - 2.0 * self.side_pad;
         let sharing = self.snapshot.sharing.is_some();
         let update = match &self.update {
-            Update::Found(r) => btn(theme::with_icon(
+            Update::Found(r) | Update::Ready(r, _) => btn(theme::with_icon(
                 icon::DOWNLOAD,
                 &format!("Update to {}", r.version),
             )),
-            Update::Applying(..) => 150.0,
+            Update::Applying(..) | Update::Installing(..) => 150.0,
             _ => 0.0,
         };
         let window = 3.0 * (38.0 + ui.spacing().item_spacing.x) + 6.0;
@@ -1715,6 +1863,13 @@ impl Gui {
                             theme::badge(ui, "P2P", "NO SERVERS", theme::ROSE)
                                 .on_hover_text("Peer to peer: no server sees your talk");
                             theme::badge(ui, "0", "SUGAR", theme::PAPER);
+                            theme::badge(
+                                ui,
+                                "ZEROCUKRU",
+                                concat!("v", env!("CARGO_PKG_VERSION")),
+                                theme::TALKING,
+                            )
+                            .on_hover_text("The version you are running");
                             let members = self.snapshot.members.len();
                             theme::counter(ui, members, 3).on_hover_text("Members in this group");
                             ui.label(RichText::new("members").small().color(theme::MUTED));
@@ -4265,7 +4420,6 @@ impl Gui {
                     ui.separator();
                 }
                 self.chat(ui);
-                watermark(ui);
             });
         self.chat_rect = shown.response.rect;
     }
@@ -5972,80 +6126,6 @@ fn upload(
     }
 }
 
-/// Draws a texture as large as fits in `area`, keeping its shape, centred.
-/// The version as a faint 88x31 web button in the corner, the kind old
-/// homepages lined up at the bottom: bevelled, gradient, tiny type.
-fn watermark(ui: &egui::Ui) {
-    let clip = ui.clip_rect();
-    let size = Vec2::new(88.0, 31.0);
-    let rect = egui::Rect::from_min_size(clip.right_bottom() - size - Vec2::new(10.0, 8.0), size);
-    let mut p = ui.painter().clone();
-    p.set_opacity(0.8);
-    // Night-sky gradient, one line at a time.
-    let (top, bottom) = (
-        Color32::from_rgb(18, 20, 92),
-        Color32::from_rgb(120, 18, 70),
-    );
-    for y in 0..31 {
-        let t = y as f32 / 30.0;
-        let c = Color32::from_rgb(
-            (top.r() as f32 + (bottom.r() as f32 - top.r() as f32) * t) as u8,
-            (top.g() as f32 + (bottom.g() as f32 - top.g() as f32) * t) as u8,
-            (top.b() as f32 + (bottom.b() as f32 - top.b() as f32) * t) as u8,
-        );
-        p.rect_filled(
-            egui::Rect::from_min_size(rect.min + Vec2::new(0.0, y as f32), Vec2::new(88.0, 1.0)),
-            0,
-            c,
-        );
-    }
-    // Raised bevel: light top-left, dark bottom-right, black outline.
-    let light = Stroke::new(1.0, Color32::from_gray(235));
-    let dark = Stroke::new(1.0, Color32::from_gray(70));
-    let r = rect.shrink(1.0);
-    p.line_segment([r.left_bottom(), r.left_top()], light);
-    p.line_segment([r.left_top(), r.right_top()], light);
-    p.line_segment([r.right_top(), r.right_bottom()], dark);
-    p.line_segment([r.right_bottom(), r.left_bottom()], dark);
-    p.rect_stroke(
-        rect,
-        0,
-        Stroke::new(1.0, Color32::BLACK),
-        egui::StrokeKind::Inside,
-    );
-    // A little soda-can square on the left, the name and version beside.
-    let can = egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::new(23.0, 23.0));
-    p.rect_filled(can, 0, Color32::from_rgb(196, 24, 44));
-    p.rect_stroke(
-        can,
-        0,
-        Stroke::new(1.0, Color32::from_gray(230)),
-        egui::StrokeKind::Inside,
-    );
-    p.text(
-        can.center(),
-        Align2::CENTER_CENTER,
-        "0",
-        FontId::monospace(15.0),
-        Color32::WHITE,
-    );
-    p.text(
-        rect.min + Vec2::new(31.0, 6.0),
-        Align2::LEFT_TOP,
-        "ZEROCUKRU",
-        FontId::monospace(8.5),
-        Color32::from_rgb(255, 222, 0),
-    );
-    p.text(
-        rect.min + Vec2::new(31.0, 17.0),
-        Align2::LEFT_TOP,
-        // No star: the badge's monospace font has none (it drew a box).
-        format!("v{}", env!("CARGO_PKG_VERSION")),
-        FontId::monospace(8.5),
-        Color32::from_rgb(120, 255, 120),
-    );
-}
-
 /// The next (`step` 1) or previous (-1) stream in `order`, which is
 /// the stream ids by when each went on air, wrapping around. With none
 /// current: the first (or the last for -1). None when nothing is live.
@@ -6062,6 +6142,7 @@ fn next_stream(order: &[String], current: Option<&str>, step: i32) -> Option<usi
     })
 }
 
+/// Draws a texture as large as fits in `area`, keeping its shape, centred.
 fn draw_fitted(ui: &mut egui::Ui, tex: &TextureHandle, area: Vec2) -> Rect {
     let [w, h] = tex.resolution();
     let scale = (area.x / w as f32).min(area.y / h as f32);
@@ -6095,10 +6176,14 @@ impl Drop for Gui {
 }
 
 impl eframe::App for Gui {
+    /// Everything that has to go on while minimised, when `ui` isn't called.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.manage_window(ctx);
+        self.poll_update(ctx);
+        self.poll_backend(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.manage_window(&ui.ctx().clone());
-        self.poll_update(&ui.ctx().clone());
-        self.poll_backend(&ui.ctx().clone());
         self.poll_pickers(&ui.ctx().clone());
         if !self.fullscreen {
             let rect = ui.max_rect();
@@ -6151,6 +6236,10 @@ static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new
 /// The chat text size setting's range, as multiples of the normal size.
 pub(super) const CHAT_TEXT_MIN: f32 = 0.85;
 pub(super) const CHAT_TEXT_MAX: f32 = 1.8;
+
+/// The size the window opens at, and the smallest it can be made.
+pub const DEFAULT_SIZE: [f32; 2] = [1184.0, 998.0];
+pub const MIN_SIZE: [f32; 2] = [993.0, 998.0];
 
 /// Room kept under the picture for the control row, whatever is playing.
 const TV_CONTROLS_H: f32 = 40.0;
@@ -6642,6 +6731,15 @@ mod tests {
                         },
                     })
                 };
+                // ZC_SHOT_MORE: Settings with the background switch unfolded and
+                // about to be turned off.
+                if self.frames == 0 && std::env::var("ZC_SHOT_MORE").is_ok() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::unique("settings-background"), true);
+                        d.insert_temp(egui::Id::unique("settings-background-sure"), true);
+                        d.insert_temp(egui::Id::unique("settings-jump"), "Window");
+                    });
+                }
                 // A picture in the chat, a face, and a stream to watch.
                 if self.frames == 0 {
                     let ctx = ui.ctx().clone();
@@ -6754,6 +6852,7 @@ mod tests {
                 if self.tv.is_some() && self.frames == 0 {
                     self.gui.tv_off = false;
                 }
+                self.gui.logic(&ui.ctx().clone(), frame);
                 self.gui.ui(ui, frame);
                 self.frames += 1;
                 if self.frames == 40 {
@@ -6794,7 +6893,14 @@ mod tests {
         };
         let path = out.join(format!("design-{name}.png"));
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([993.0, 998.0]),
+            // ZC_SHOT_MIN: at the smallest size the window can have.
+            viewport: egui::ViewportBuilder::default().with_inner_size(
+                if std::env::var("ZC_SHOT_MIN").is_ok() {
+                    MIN_SIZE
+                } else {
+                    DEFAULT_SIZE
+                },
+            ),
             event_loop_builder: Some(Box::new(|b| {
                 b.with_any_thread(true);
             })),
@@ -6811,6 +6917,7 @@ mod tests {
                     local: true,
                     restore: None,
                     replace: None,
+                    tray: false,
                 };
                 Ok(Box::new(Shot {
                     gui: Gui::new(cc.egui_ctx.clone(), args),
@@ -6962,6 +7069,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
@@ -7022,6 +7130,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(egui::Context::default(), args);
         gui.file_video_id = Some("ab".repeat(32));
@@ -7088,6 +7197,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx, args);
         gui.snapshot.watches = vec![
@@ -7125,6 +7235,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
@@ -7209,6 +7320,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
@@ -7313,6 +7425,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
@@ -7396,6 +7509,7 @@ mod tests {
             local: true,
             restore: None,
             replace: None,
+            tray: false,
         };
         let mut gui = Gui::new(ctx.clone(), args);
         gui.screen = Screen::Main;
