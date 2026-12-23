@@ -36,6 +36,9 @@ const KIND_SCREEN_AUDIO: u8 = 6;
 /// The same for someone's second and later streams: the payload starts with
 /// the stream's number. Older versions ignore it.
 const KIND_SLOT_AUDIO: u8 = 7;
+/// LAN play: an IP packet, or nothing, meaning "I'm on the LAN". Older
+/// versions ignore it.
+const KIND_LAN: u8 = 8;
 /// Copies of earlier frames carried at most.
 const MAX_REDUNDANCY: usize = 2;
 /// How often listeners report.
@@ -128,6 +131,10 @@ fn audio_packet(kind: u8, g: GroupId, seq: u32, payload: &[u8]) -> Bytes {
     b.extend_from_slice(&seq.to_le_bytes());
     b.extend_from_slice(payload);
     Bytes::from(b)
+}
+
+pub(crate) fn lan_packet(g: GroupId, packet: &[u8]) -> Bytes {
+    audio_packet(KIND_LAN, g, 0, packet)
 }
 
 /// Copies to send a listener, from the loss they report (per thousand).
@@ -296,6 +303,7 @@ pub enum Internal {
 /// app: talk levels, the latest video frame, and the call controls.
 pub struct MediaShared {
     node: Node,
+    pub lan: Arc<crate::lan::Lan>,
     mixer: Mutex<Option<Arc<Mutex<Mixer>>>>,
     audio: Mutex<Option<Arc<AudioSettings>>>,
     call_group: Mutex<Option<GroupId>>,
@@ -437,6 +445,7 @@ struct OutCounters {
 impl MediaShared {
     fn new(node: Node) -> Arc<Self> {
         Arc::new(Self {
+            lan: crate::lan::Lan::new(node.clone()),
             node,
             mixer: Mutex::new(None),
             audio: Mutex::new(None),
@@ -1614,6 +1623,12 @@ impl Inbound {
                 let key = TrackKey { peer: from.0, kind };
                 self.shared.push_audio(g, key, seq, payload);
             }
+            KIND_LAN => {
+                if call.is_some_and(|g| in_call(&r, g)) {
+                    drop(r);
+                    self.shared.lan.receive(from, payload);
+                }
+            }
             KIND_KEYFRAME => {
                 // Older versions don't say which: they only know the first.
                 let slot = payload.first().copied().unwrap_or(0);
@@ -1732,6 +1747,14 @@ impl Media {
 
     fn targets(&mut self, g: GroupId) -> Arc<Mutex<Vec<PeerId>>> {
         self.inbound.targets(g)
+    }
+
+    /// In a call with `peers`, but without opening a microphone.
+    #[cfg(test)]
+    pub(crate) fn test_call(&mut self, g: GroupId, members: &[PeerId], peers: &[PeerId]) {
+        self.inbound.routes.lock().unwrap().call = Some(g);
+        *self.targets(g).lock().unwrap() = peers.to_vec();
+        self.shared.lan.sync(g, self.me, members, peers);
     }
 
     /// Who receives our voice and radio in group `g`.

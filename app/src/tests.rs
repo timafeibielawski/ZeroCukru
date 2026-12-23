@@ -1142,3 +1142,72 @@ async fn streams_are_only_for_people_in_the_call() {
     bob.cmd("/voice off").await;
     assert!(bob.app.lock().await.snapshot().watching.is_none());
 }
+
+/// LAN play between three PCs, with pipes in place of the network cards.
+#[tokio::test(flavor = "multi_thread")]
+async fn lan_packets_reach_the_call_and_nobody_else() {
+    use zc_lan::{PACKET, read_frame, test_packet, write_frame};
+    let (alice, bob, carol) = watching_two().await;
+    let ids = [
+        alice.app.lock().await.peer_id(),
+        bob.app.lock().await.peer_id(),
+        carol.app.lock().await.peer_id(),
+    ];
+    let ips = zc_lan::addresses(&ids.map(|p| p.0));
+    let [a, b, c] = ids.map(|p| ips[&p.0]);
+    let mut cards = vec![];
+    // Carol is in the group, but not in the call.
+    let call = [ids[0], ids[1]];
+    for (p, me) in [(&alice, 0), (&bob, 1), (&carol, 2)] {
+        let mut app = p.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        let peers: Vec<_> = call.into_iter().filter(|p| *p != ids[me]).collect();
+        media.test_call(g.unwrap(), &ids, &peers);
+        let (card, ours) = tokio::io::duplex(1 << 16);
+        let lan = media.shared.lan.clone();
+        tokio::spawn(async move { lan.carry(ours).await });
+        cards.push(card);
+    }
+    let lan = bob.app.lock().await.test_parts().2.shared.lan.clone();
+    let mut tries = 0;
+    while !lan.view().friends.contains_key(&ids[0].0) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tries += 1;
+        assert!(tries < 100, "bob never heard alice on the LAN");
+    }
+    assert_eq!(lan.view().me, Some(b));
+
+    let everyone = std::net::Ipv4Addr::BROADCAST;
+    for p in [
+        test_packet(a, b, 5000, 445, b"files"),
+        test_packet(c, b, 5000, 6112, b"as carol"),
+        test_packet(a, c, 5000, 6112, b"to carol"),
+        test_packet(a, everyone, 5000, 6112, b"who plays?"),
+        test_packet(a, b, 5000, 6112, b"join"),
+    ] {
+        write_frame(&mut cards[0], PACKET, &p).await.unwrap();
+    }
+    // Carol talks into the call from outside.
+    let p = test_packet(c, b, 5000, 6112, b"let me in");
+    write_frame(&mut cards[2], PACKET, &p).await.unwrap();
+
+    let mut got = vec![];
+    while let Ok(Ok((_, p))) =
+        tokio::time::timeout(Duration::from_secs(2), read_frame(&mut cards[1])).await
+    {
+        got.push(String::from_utf8_lossy(&p[28..]).into_owned());
+    }
+    got.sort();
+    assert_eq!(got, ["join", "who plays?"]);
+    let quiet = tokio::time::timeout(Duration::from_millis(300), read_frame(&mut cards[2])).await;
+    assert!(quiet.is_err(), "carol got something");
+
+    // A full-sized packet fits between two peers.
+    let big = test_packet(b, a, 6112, 5000, &[7; zc_lan::MTU - 28]);
+    write_frame(&mut cards[1], PACKET, &big).await.unwrap();
+    let (_, p) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut cards[0]))
+        .await
+        .expect("the big one got lost")
+        .unwrap();
+    assert_eq!(p, big);
+}

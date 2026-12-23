@@ -599,39 +599,15 @@ fn device_pick(
 }
 
 impl Gui {
-    /// Toolbar: "Update to x.y.z" once a newer release is found.
-    pub(super) fn update_button(&mut self, ui: &mut egui::Ui) {
-        match &self.update {
-            super::Update::Found(r) | super::Update::Ready(r, _) => {
-                let r = r.clone();
-                if theme::primary(
-                    ui,
-                    true,
-                    theme::with_icon(theme::icon::DOWNLOAD, &format!("Update to {}", r.version)),
-                    0.0,
-                )
-                .on_hover_text(
-                    "Only the same version can talk to each other, so friends on the new one \
-                     can't reach you until you update",
-                )
-                .clicked()
-                {
-                    self.update_now = true;
-                    if matches!(self.update, super::Update::Found(_)) {
-                        self.apply_update(ui.ctx(), r);
-                    }
-                }
-            }
-            super::Update::Applying(r, _) => {
-                ui.spinner();
-                ui.label(RichText::new(format!("Getting {}…", r.version)).color(theme::MUTED));
-            }
-            super::Update::Installing(r, _) => {
-                ui.spinner();
-                ui.label(RichText::new(format!("Starting {}…", r.version)).color(theme::MUTED));
-            }
-            _ => {}
-        }
+    /// Toolbar: an update going in. Nothing to press: it does so by itself.
+    pub(super) fn update_status(&mut self, ui: &mut egui::Ui) {
+        let label = match &self.update {
+            super::Update::Applying(r, _) => format!("Getting {}…", r.version),
+            super::Update::Installing(r, _) => format!("Starting {}…", r.version),
+            _ => return,
+        };
+        ui.spinner();
+        ui.label(RichText::new(label).color(theme::MUTED));
     }
 
     /// The switch for starting with Windows and coming back after a crash.
@@ -688,6 +664,28 @@ impl Gui {
         }
     }
 
+    /// With LAN play off: the way to take its Windows service away too.
+    #[cfg(windows)]
+    fn lan_removal(&mut self, ui: &mut egui::Ui) {
+        use zc_lan::service;
+        // Looked up now and then only: it reads the registry.
+        let id = egui::Id::unique("settings-lan-there");
+        let time = ui.input(|i| i.time);
+        let known = ui.ctx().data(|d| d.get_temp::<(f64, bool)>(id));
+        let there = match known {
+            Some((at, there)) if time - at < 2.0 => there,
+            _ => {
+                let there = service::ready();
+                ui.ctx().data_mut(|d| d.insert_temp(id, (time, there)));
+                there
+            }
+        };
+        if !self.lan && there && link(ui, "remove it from this PC").clicked() {
+            let _ = std::fs::remove_file(self.data_dir.join("lan-asked"));
+            std::thread::spawn(|| service::ask(service::REMOVE));
+        }
+    }
+
     fn updates_notes(&mut self, ui: &mut egui::Ui) {
         let status = match &self.update {
             super::Update::Idle => format!("Version {}", zerocukru::update::VERSION),
@@ -699,7 +697,7 @@ impl Gui {
             super::Update::Applying(r, _) => format!("Getting {}...", r.version),
             super::Update::Installing(r, _) => format!("Starting {}...", r.version),
             super::Update::Ready(r, _) => {
-                format!("{} installs when you put the window away", r.version)
+                format!("{} installs in a moment", r.version)
             }
             super::Update::Failed(e) => format!("Couldn't check: {e}"),
         };
@@ -904,6 +902,12 @@ impl Gui {
                 }
             }
         }
+        let mut lan = self.lan;
+        if tick(ui, &mut lan, "LAN games with people in my call", 37).clicked() {
+            self.set_lan(lan);
+        }
+        #[cfg(windows)]
+        self.lan_removal(ui);
         ui.add_space(14.0);
 
         // ---- chat

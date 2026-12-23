@@ -95,8 +95,8 @@ Updates: the app checks GitHub releases at start and every 30 minutes. When
 nobody is in a call or a stream, it downloads the new version, swaps it in and
 restarts, without asking. From the tray it comes back in the tray. An open
 window restarts after 10 seconds without a click or a key, and waits while
-there is unsent text, a dialog or a file open. The update button does it right
-away.
+there is unsent text, but at most 10 minutes. There is no button and no
+question.
 
 Running in the background: the installed app starts with Windows, hidden in
 the tray, through the user's own Run key. A second windowless copy of the exe
@@ -217,6 +217,30 @@ table. A look-ahead limiter on the final mix keeps loud voices from
 crackling. Deafen silences voices and also mutes your mic.
 
 
+### LAN play
+
+Everyone in a call who has LAN play on (the default) is also on a small
+network together, so games that look for others "on the LAN" find them.
+
+- `zc-lan` makes a virtual network card with Wintun, the driver WireGuard
+  uses. The driver file in the repository is the official signed one.
+- Only an administrator can make a network card. So the first call asks
+  Windows for permission once and sets up a small service in Program Files.
+  After that the app starts it for a call, and it stops when the call ends.
+  "ZeroCukru LAN" in Windows' installed apps removes it.
+- The app talks to the service over a named pipe and sends the packets
+  itself, over the same encrypted connections as the voices. Voice goes
+  first: LAN packets are dropped when the connection can't keep up.
+- Addresses are 10.77.x.y. They are worked out from each member's key, so
+  everyone gets the same answer without asking.
+- Broadcasts go to everyone in the call. That is how games find each other.
+- A packet must carry the address of the member who sent it. Ports that
+  belong to Windows (file sharing, remote desktop and so on) and common
+  databases are blocked in both directions. Other programs on your PC that
+  listen for connections can be reached by the people in your call, as on a
+  LAN at home, if your firewall lets them.
+- Only IPv4, and only packets up to 1100 bytes; Windows splits bigger ones.
+
 ## 8. Screen sharing
 
 Only people in the voice call can share or watch. The streamer's PC refuses
@@ -277,13 +301,13 @@ Streams play on a retro TV with a remote control. The TV screen is always
 
 The remote can be dragged anywhere, and works in full screen too, where it
 keeps a place of its own. After 3 seconds without the pointer near it, it
-turns see-through, whatever is on.
+turns see-through. In full screen it fades away completely and comes back
+when the mouse moves.
 
 You can watch up to 4 streams at once. Each one is asked for separately
 from its sharer, decoded on its own, and has its own volume. Double-click
 the TV to pop the stream out into a small always-on-top window, then tune
-another one in; double-click a window to put it back on the TV. While you resize a
-pop-out it always keeps the shape of the stream, and never grows past it.
+another one in; double-click a window to put it back on the TV.
 
 Shared videos and music open over the window, like pictures. You can click
 or drag the time bar to jump, Space plays and pauses, and the arrow keys

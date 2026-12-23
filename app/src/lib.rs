@@ -5,6 +5,7 @@ pub mod app;
 pub mod archive;
 mod flight;
 pub mod guard;
+pub mod lan;
 pub mod media;
 #[cfg(test)]
 mod netem;

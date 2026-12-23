@@ -52,6 +52,9 @@ Voice
 - A mixer where you can turn each person up, down or off just for you.
 - Voices are placed slightly left and right, like people around a table.
 - The sound stays clear on bad connections (more about that below).
+- Play LAN games with the people in your call, as if you were at the same
+  place: join voice, open the game and look for LAN games. Windows asks for
+  permission once, and Settings can turn it off.
 
 Screen sharing and the TV
 - Share a screen, a window or a game with the people in your call. Only
@@ -61,7 +64,7 @@ Screen sharing and the TV
 - Streams play on a small retro TV with a remote control. The channel keys
   go through every stream in the call: all of a friend's, and your own.
 - Drag the remote wherever you like, in full screen too. Left alone, it
-  turns see-through.
+  turns see-through; in full screen it hides until the mouse moves.
 - Double-click a stream to pop it out into its own small window. You can
   pop out several and watch up to 4 at once; OFF on the remote closes them
   all. The volume keys work on the stream you clicked last.
@@ -215,3 +218,6 @@ into Apache 2.0 later (FSL-1.1-ALv2).
 - Two years after each version comes out, that version is also available
   under the Apache License 2.0, with no limits.
 - Versions up to 1.0.11 stay under AGPL-3.0-or-later.
+
+LAN play uses the Wintun driver by WireGuard LLC, which has
+[its own license](crates/zc-lan/wintun/LICENSE.txt).

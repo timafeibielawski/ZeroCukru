@@ -355,14 +355,14 @@ pub struct Gui {
     /// When we last asked GitHub for a new version.
     update_checked: std::time::Instant,
     update: Update,
-    /// Update as soon as it is downloaded: its button was clicked.
-    update_now: bool,
     /// When the window was last clicked, typed in or moved over.
     last_touch: std::time::Instant,
     /// Closing for real (an update is taking over): skip the tray.
     quit_now: bool,
     /// Start with Windows, and come back after a crash.
     background: bool,
+    /// LAN play during calls.
+    lan: bool,
     /// Started for the tray and not tucked away there yet; since when.
     start_hidden: Option<std::time::Instant>,
 }
@@ -392,6 +392,8 @@ const UPDATE_EVERY: Duration = Duration::from_secs(30 * 60);
 /// An open window restarts for an update once it has been left alone this
 /// long: never between two key presses.
 const UPDATE_PAUSE: Duration = Duration::from_secs(10);
+/// The same with unsent text in it. Not forever: updates aren't optional.
+const UPDATE_DRAFT: Duration = Duration::from_secs(10 * 60);
 /// Where a window starting in the tray is while eframe insists on showing it.
 pub const OFF_SCREEN: [f32; 2] = [-20000.0, -20000.0];
 /// How long to ask for a tray icon at sign-in, when the taskbar may not be
@@ -470,6 +472,7 @@ impl Gui {
         let close_to_tray = !prefs.contains("tray=off");
         let notify = !prefs.contains("notify=off");
         let background = !prefs.contains("background=off");
+        let lan = !prefs.contains("lan=off");
         let start_hidden = args.tray.then(std::time::Instant::now);
         if background && !cfg!(test) {
             set_background(true, &data_dir);
@@ -596,10 +599,10 @@ impl Gui {
             auto_update,
             update_checked: std::time::Instant::now(),
             update,
-            update_now: false,
             last_touch: std::time::Instant::now(),
             quit_now: false,
             background,
+            lan,
             start_hidden,
         }
     }
@@ -609,14 +612,15 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
                 on_off(self.message_sound),
                 self.chat_text,
                 on_off(self.background),
-                self.cue_volume
+                self.cue_volume,
+                on_off(self.lan)
             ),
         );
     }
@@ -655,9 +659,9 @@ impl Gui {
             Update::Found(r) if !busy => self.apply_update(ctx, r.clone()),
             Update::Ready(r, fresh) => {
                 let hidden = self.out_of_sight(ctx);
-                let paused = self.last_touch.elapsed() >= UPDATE_PAUSE && !self.in_the_middle();
-                if self.update_now || (!busy && (hidden || paused)) {
-                    self.update_now = false;
+                let left = self.last_touch.elapsed();
+                let paused = left >= UPDATE_PAUSE && !self.unsent() || left >= UPDATE_DRAFT;
+                if !busy && (hidden || paused) {
                     // Windows may take its time checking a brand-new exe
                     // before it starts, so not on the window's thread.
                     let (tx, rx) = std::sync::mpsc::channel();
@@ -721,7 +725,6 @@ impl Gui {
                 }
                 Ok(Err(e)) => {
                     let r = r.clone();
-                    self.update_now = false;
                     self.note(format!("Update to {} failed: {e}", r.version), true);
                     self.update = Update::Failed(e);
                 }
@@ -732,15 +735,9 @@ impl Gui {
         }
     }
 
-    /// Something is open that a restart would lose: unsent text, a dialog,
-    /// or a file being looked at or played.
-    fn in_the_middle(&self) -> bool {
-        !self.input.trim().is_empty()
-            || self.editing.is_some()
-            || self.dialog.is_some()
-            || self.crop.is_some()
-            || self.lightbox.is_some()
-            || self.file_showing()
+    /// Text that a restart would lose.
+    fn unsent(&self) -> bool {
+        !self.input.trim().is_empty() || self.editing.is_some()
     }
 
     /// In the tray or minimised.
@@ -757,6 +754,75 @@ impl Gui {
             set_background(on, &self.data_dir);
         }
         self.save_window_prefs();
+    }
+
+    pub(super) fn set_lan(&mut self, on: bool) {
+        self.lan = on;
+        self.apply_lan();
+        self.save_window_prefs();
+    }
+
+    /// Tests leave the PC's network alone.
+    fn apply_lan(&self) {
+        if let Some(m) = self.media.as_ref().filter(|_| !cfg!(test)) {
+            m.lan
+                .allow(self.lan.then(|| self.data_dir.join("lan-asked")));
+        }
+    }
+
+    /// Under the microphone meter: our address on the LAN, for games that
+    /// ask for one, or what is missing.
+    fn lan_line(&self, ui: &mut egui::Ui, lan: &zerocukru::lan::View) {
+        use zerocukru::lan::State;
+        let text = |t: &str| RichText::new(t).small().color(theme::MUTED);
+        let line = match (&lan.state, lan.me) {
+            (State::On, Some(ip)) => {
+                let tip = if lan.friends.is_empty() {
+                    "Nobody else in this call is on the LAN yet.".to_string()
+                } else {
+                    format!(
+                        "{} in this call can play LAN games with you. Click to copy your address.",
+                        match lan.friends.len() {
+                            1 => "1 friend".to_string(),
+                            n => format!("{n} friends"),
+                        }
+                    )
+                };
+                let line = ui
+                    .add(egui::Label::new(text(&format!("LAN {ip}"))).sense(Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+                if line.clicked() {
+                    ui.ctx().copy_text(ip.to_string());
+                }
+                return;
+            }
+            (State::NeedsSetup, _) => {
+                let line = ui
+                    .add(
+                        egui::Label::new(text("Set up LAN play").underline()).sense(Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(
+                        "Lets you play LAN games with the people in this call. \
+                         Windows asks for permission once.",
+                    );
+                if line.clicked()
+                    && let Some(m) = &self.media
+                {
+                    m.lan.set_up_now();
+                }
+                return;
+            }
+            (State::SettingUp, _) => "Setting up LAN play…",
+            (State::Starting, _) => "Starting LAN play…",
+            (State::Failed(why), _) => {
+                ui.label(text("LAN play isn't working")).on_hover_text(why);
+                return;
+            }
+            _ => return,
+        };
+        ui.label(text(line));
     }
 
     fn set_close_to_tray(&mut self, on: bool) {
@@ -1037,6 +1103,7 @@ impl Gui {
                     self.screen = Screen::Main;
                     media.set_cue_volume(self.cue_volume);
                     self.media = Some(media);
+                    self.apply_lan();
                     self.busy = false;
                     self.profile_exists = true;
                     self.tab = Tab::Chat;
@@ -1652,7 +1719,7 @@ impl Gui {
                             ui.add_space(self.side_pad);
                             window_buttons(ui);
                             ui.add_space(6.0);
-                            self.update_button(ui);
+                            self.update_status(ui);
                             let on = self.tab == Tab::Settings;
                             let square = ui.spacing().interact_size.y;
                             if ui
@@ -2005,6 +2072,8 @@ impl Gui {
             ui.label(RichText::new("Nobody is in voice.").color(theme::MUTED));
         }
         let picked = self.mixer_target().map(|m| m.id);
+        let lan = self.media.as_ref().map(|m| m.lan.view());
+        let lan = lan.unwrap_or_default();
         for m in &in_voice {
             let slot = ui.painter().add(egui::Shape::Noop);
             let row = ui.horizontal(|ui| {
@@ -2035,6 +2104,9 @@ impl Gui {
                     );
                     if let Some(loss) = link.loss {
                         tip.push_str(&format!(", {loss:.1}% of their voice lost"));
+                    }
+                    if let Some(ip) = lan.friends.get(&m.key) {
+                        tip.push_str(&format!("\nLAN {ip}"));
                     }
                     theme::signal_bars(ui, link.bars()).on_hover_text(tip);
                 }
@@ -2099,6 +2171,7 @@ impl Gui {
         }
         let width = ui.available_width();
         theme::meter(ui, (mic * 6.0).min(1.0), width).on_hover_text("Your microphone");
+        self.lan_line(ui, &lan);
         ui.add_space(4.0);
         if theme::stop_button(ui, theme::with_icon(icon::HANG_UP, "Leave"))
             .on_hover_text("Leave voice")
@@ -3070,9 +3143,10 @@ impl Gui {
     /// A remote floating over the window, standing upright: OFF and INFO
     /// on top, and under them a round pad: up and down change the channel
     /// (members who stream), left and right the volume, the middle mutes.
-    /// Drag it by its body. Left alone for a moment it goes see-through,
-    /// whatever is on, until the pointer comes near. `home` is where its
-    /// bottom right corner starts.
+    /// Drag it by its body. Left alone for a moment it goes see-through
+    /// until the pointer comes near; in full screen it goes away altogether
+    /// until the mouse moves, like any player's controls. `home` is where
+    /// its bottom right corner starts.
     fn remote(&mut self, ctx: &egui::Context, home: egui::Pos2) {
         if self.snapshot.current.is_none() {
             self.remote_rect = Rect::NOTHING;
@@ -3106,12 +3180,34 @@ impl Gui {
         let near = ctx
             .pointer_hover_pos()
             .is_some_and(|p| self.remote_rect.expand(40.0).contains(p));
-        if near {
+        let stirred = self.fullscreen
+            && ctx.input(|i| {
+                i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. }
+                        )
+                    })
+            });
+        if near && !self.fullscreen || stirred {
             self.remote_used = std::time::Instant::now();
         }
         let idle = self.remote_used.elapsed();
         if idle < REMOTE_IDLE {
             ctx.request_repaint_after(REMOTE_IDLE - idle);
+        }
+        let fade = ctx.animate_bool_with_time(
+            egui::Id::unique("remote-fade"),
+            idle < REMOTE_IDLE,
+            if self.fullscreen { 0.4 } else { 0.25 },
+        );
+        if self.fullscreen && idle >= REMOTE_IDLE {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            if fade == 0.0 {
+                return;
+            }
         }
         let mut moved = Vec2::ZERO;
         let mut details = false;
@@ -3126,12 +3222,11 @@ impl Gui {
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .current_pos(home + offset)
             .show(ctx, |ui| {
-                let fade = ctx.animate_bool_with_time(
-                    egui::Id::unique("remote-fade"),
-                    idle < REMOTE_IDLE,
-                    0.25,
-                );
-                ui.multiply_opacity(0.3 + 0.7 * fade);
+                ui.multiply_opacity(if self.fullscreen {
+                    fade
+                } else {
+                    0.3 + 0.7 * fade
+                });
                 // The body first, so the keys on it win the clicks.
                 let (body, grip) = ui.allocate_exact_size(Vec2::new(width, height), Sense::drag());
                 moved += grip.drag_delta();
@@ -3496,18 +3591,18 @@ impl Gui {
                 })
                 .unwrap_or((1280.0, 720.0));
             let ppp = ctx.pixels_per_point();
-            let stream = Vec2::new(sw, sh) / ppp;
+            let (sw, sh) = (sw / ppp, sh / ppp);
+            let ratio = sw / sh;
+            let start_w = sw.min(480.0);
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("{name} · ZeroCukru"))
-                .with_inner_size(pip_size(Vec2::new(480.0, 0.0), stream))
-                .with_min_inner_size(pip_size(Vec2::ZERO, stream))
-                .with_max_inner_size(stream)
+                .with_inner_size([start_w, start_w / ratio])
+                .with_min_inner_size([sw.min(200.0), sw.min(200.0) / ratio])
+                .with_max_inner_size([sw, sh])
                 // Just the picture: no title bar. Drag it to move it, the
-                // corner or the edges by it to resize it, double-click to
-                // put it back. Windows' own resizing and snapping would
-                // bend its shape, so it isn't offered them.
+                // corner to resize it, double-click to put it back.
                 .with_decorations(false)
-                .with_resizable(false)
+                .with_resizable(true)
                 .with_always_on_top();
             let focused = several && focus.as_deref() == Some(id.as_str());
             ctx.show_viewport_immediate(
@@ -3517,16 +3612,22 @@ impl Gui {
                     if ui.input(|i| i.viewport().close_requested()) {
                         close = Some(id.clone());
                     }
-                    // The stream changed its shape, or the screen its scale.
-                    let size = ui.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+                    // After a resize, snap back to the stream's shape.
+                    let (size, held) = ui.input(|i| {
+                        (
+                            i.viewport().inner_rect.map(|r| r.size()),
+                            i.pointer.any_down(),
+                        )
+                    });
                     if let Some(size) = size
-                        && (pip_size(size, stream) - size).length() > 2.0
-                        && !ui.input(|i| i.pointer.any_down())
+                        && !held
                     {
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(pip_size(
-                                size, stream,
-                            )));
+                        let w = size.x.min(sw);
+                        let want = Vec2::new(w, w / ratio);
+                        if (want - size).length() > 2.0 {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+                        }
                     }
                     egui::CentralPanel::default_margins()
                         .frame(Frame::new().fill(Color32::BLACK))
@@ -3561,38 +3662,24 @@ impl Gui {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            // The right and bottom edges and the corner
-                            // between them pull it bigger or smaller, always
-                            // in the stream's shape. The top left stays put.
-                            let corner = egui::Rect::from_min_size(
-                                rect.right_bottom() - Vec2::splat(18.0),
-                                Vec2::splat(18.0),
-                            );
-                            let right = rect.with_min_x(rect.right() - 6.0);
-                            let bottom = rect.with_min_y(rect.bottom() - 6.0);
-                            for (n, grip, cursor) in [
-                                (0, right, egui::CursorIcon::ResizeHorizontal),
-                                (1, bottom, egui::CursorIcon::ResizeVertical),
-                                (2, corner, egui::CursorIcon::ResizeNwSe),
-                            ] {
-                                let at = ui.make_persistent_id(("pip-resize", n, &id));
-                                let grip = ui.interact(grip, at, Sense::drag());
-                                let grip = grip.on_hover_cursor(cursor);
-                                if grip.dragged()
-                                    && let Some(p) = grip.interact_pointer_pos()
-                                {
-                                    let d = p - rect.min;
-                                    let want = match n {
-                                        0 => Vec2::new(d.x, 0.0),
-                                        1 => Vec2::new(0.0, d.y),
-                                        _ => d,
-                                    };
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                                        pip_size(want, stream),
-                                    ));
-                                }
-                            }
                             if ui.rect_contains_pointer(rect) || pick.dragged() {
+                                let corner = egui::Rect::from_min_size(
+                                    rect.right_bottom() - Vec2::splat(18.0),
+                                    Vec2::splat(18.0),
+                                );
+                                let grip = ui
+                                    .interact(
+                                        corner,
+                                        ui.make_persistent_id(("pip-resize", &id)),
+                                        Sense::drag(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+                                if grip.drag_started() {
+                                    ui.ctx()
+                                        .send_viewport_cmd(egui::ViewportCommand::BeginResize(
+                                            egui::viewport::ResizeDirection::SouthEast,
+                                        ));
+                                }
                                 let p = ui.painter();
                                 for i in 1..4 {
                                     let d = i as f32 * 4.0;
@@ -5347,7 +5434,6 @@ impl Gui {
                 // Double-click leaves full screen, as it closes the pop-out.
                 if ui
                     .interact(rect, egui::Id::unique("fullscreen-exit"), Sense::click())
-                    .on_hover_text("Double-click (or Esc) to leave full screen")
                     .double_clicked()
                 {
                     leave = true;
@@ -6346,15 +6432,6 @@ fn upload(
             tex
         }
     }
-}
-
-/// The size for a pop-out pulled to `want`: always the stream's own shape,
-/// never bigger than the stream nor narrower than 200.
-fn pip_size(want: Vec2, stream: Vec2) -> Vec2 {
-    let ratio = stream.x / stream.y;
-    let w = want.x.max(want.y * ratio);
-    let w = w.clamp(stream.x.min(200.0), stream.x);
-    Vec2::new(w, w / ratio)
 }
 
 /// The next (`step` 1) or previous (-1) stream in `order`, which is
@@ -7651,15 +7728,26 @@ mod tests {
         assert_eq!(gui.tv_id().as_deref(), Some("tim-id/1"));
         assert!(gui.fullscreen);
 
-        // The pointer by it keeps it solid; elsewhere it only stays so for
-        // a moment.
-        gui.remote_used -= REMOTE_IDLE;
+        // Left alone it goes away, even under the pointer, and its keys
+        // with it. Any movement brings it back.
+        let there = || {
+            ctx.memory(|m| {
+                m.areas().is_visible(&egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("remote"),
+                ))
+            })
+        };
         run(&mut gui, vec![to(up)]);
-        assert!(gui.remote_used.elapsed() < REMOTE_IDLE);
-        run(&mut gui, vec![to(egui::pos2(1900.0, 20.0))]);
+        assert!(there());
         gui.remote_used -= REMOTE_IDLE;
+        for _ in 0..60 {
+            run(&mut gui, vec![]);
+        }
+        assert!(!there());
+        run(&mut gui, vec![to(egui::pos2(1900.0, 20.0))]);
         run(&mut gui, vec![]);
-        assert!(gui.remote_used.elapsed() >= REMOTE_IDLE);
+        assert!(there());
 
         // OFF leaves full screen.
         let off = egui::pos2(r.center().x - 28.0, r.min.y + 43.0 * 1.15);
@@ -7725,32 +7813,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pop_out_keeps_the_streams_shape() {
-        for stream in [
-            (1920.0, 1080.0),
-            (1000.0, 900.0),
-            (600.0, 1200.0),
-            (120.0, 90.0),
-        ] {
-            let stream = Vec2::from(stream);
-            for want in [
-                (0.0, 0.0),
-                (640.0, 480.0),
-                (300.0, 0.0),
-                (0.0, 333.0),
-                (9000.0, 20.0),
-                (-50.0, -50.0),
-            ] {
-                let got = pip_size(want.into(), stream);
-                let bent = got.x / got.y - stream.x / stream.y;
-                assert!(bent.abs() < 0.001, "{want:?} of {stream:?}: {got:?}");
-                assert!(got.x <= stream.x && got.y <= stream.y + 0.01, "{got:?}");
-                assert!(got.x >= stream.x.min(200.0));
-            }
-        }
-    }
-
-    #[test]
     fn an_update_waits_for_unsent_text() {
         let dir = tempfile::tempdir().unwrap();
         let args = Args {
@@ -7761,14 +7823,11 @@ mod tests {
             tray: false,
         };
         let mut gui = Gui::new(egui::Context::default(), args);
-        assert!(!gui.in_the_middle());
+        assert!(!gui.unsent());
         gui.input = "half a mess".into();
-        assert!(gui.in_the_middle());
+        assert!(gui.unsent());
         gui.input = " ".into();
-        gui.dialog = Some(Dialog::NewGroup {
-            name: String::new(),
-        });
-        assert!(gui.in_the_middle());
+        assert!(!gui.unsent());
     }
 
     #[test]

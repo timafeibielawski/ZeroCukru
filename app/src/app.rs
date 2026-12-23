@@ -2023,6 +2023,7 @@ impl App {
         );
         if self.media.call_group() == Some(g) {
             self.media.leave_call();
+            self.media.shared.lan.leave();
         }
         if self.media.sharing() == Some(g) {
             self.media.stop_share(None);
@@ -2738,11 +2739,15 @@ impl App {
 
     fn sync_voice_targets(&mut self, g: GroupId) {
         let me = self.peer_id();
-        let peers = self
+        let peers: Vec<PeerId> = self
             .voice
             .get(&g)
             .map(|v| v.iter().filter(|p| **p != me).copied().collect())
             .unwrap_or_default();
+        if self.media.call_group() == Some(g) {
+            let members = self.roster(g);
+            self.media.shared.lan.sync(g, me, &members, &peers);
+        }
         self.media.set_voice_peers(g, peers);
     }
 
@@ -2759,6 +2764,7 @@ impl App {
             self.voice.entry(g).or_default().remove(&me);
             return Err(format!("can't start voice: {e}").into());
         }
+        self.sync_voice_targets(g);
         self.media.shared.chime(true);
         self.send_signal(g, &Signal::Voice { on: true }, None)?;
         Ok(vec![format!(
@@ -2775,6 +2781,7 @@ impl App {
         self.share_off(None);
         let _ = self.unwatch("");
         self.media.leave_call();
+        self.media.shared.lan.leave();
         let me = self.peer_id();
         if let Some(v) = self.voice.get_mut(&g) {
             v.remove(&me);

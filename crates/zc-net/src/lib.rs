@@ -511,6 +511,19 @@ impl Node {
         }
     }
 
+    /// The same for traffic that must never hold up a voice: dropped when
+    /// more than a little is waiting to go out already. Never connects.
+    pub fn send_spare_datagram(&self, peer: PeerId, data: Bytes) {
+        /// What QUIC lets wait by default, and how much of it we may fill.
+        const ROOM: usize = 1024 * 1024;
+        const SHARE: usize = 64 * 1024;
+        if let Some(c) = self.open_connection(&peer)
+            && c.datagram_send_buffer_space() + SHARE >= ROOM
+        {
+            let _ = c.send_datagram(data);
+        }
+    }
+
     /// Sends one reliable media frame on its own stream. Returning only
     /// means the connection took the bytes: its send buffer is large, so a
     /// slow link hides there for seconds. The [`Delivery`] resolves when the

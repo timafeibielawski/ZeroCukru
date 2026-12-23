@@ -34,6 +34,11 @@ fn already_running() -> bool {
 }
 
 fn main() {
+    // The LAN service, or setting it up as administrator.
+    #[cfg(windows)]
+    if let Some(code) = zc_lan::service::run_if_asked() {
+        std::process::exit(code);
+    }
     // A second copy that only watches the app for crashes.
     if let Some(pid) = zerocukru::guard::asked_to_watch() {
         zerocukru::guard::watch(pid);
