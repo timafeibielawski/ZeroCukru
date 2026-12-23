@@ -245,6 +245,14 @@ The app's sound goes along: a shared window sends only that program's sound,
 and a shared screen sends everything except ZeroCukru itself, so viewers
 never hear the call echo back.
 
+One person can share up to three things at once. Each is a stream of its own,
+with its own encoder, pacing, viewers and name. The name is the app's ("Chrome"),
+never the window's title, which can be private. Sound is never sent twice: two
+windows of one app send it once, and while a whole screen is shared the windows
+stay silent. Streams are numbered from 0. Stream 0 looks on the wire exactly as
+it did when there was only one, so versions before 1.2.6 can still watch it;
+they don't see the others.
+
 Right now the streamer sends a separate copy to each viewer. That's fine for
 a few viewers on a decent upload. Forwarding through viewers is planned
 (see section 13).
@@ -262,7 +270,7 @@ Streams play on a retro TV with a remote control. The TV screen is always
 - VOL changes the sound of what is in front: a file open over the window,
   else the stream you clicked last (the TV's by default). MUTE silences
   all streams. INFO opens the stats panel, with a preview of your own
-  stream while you share.
+  streams while you share.
 
 You can watch up to 4 streams at once. Each one is asked for separately
 from its sharer, decoded on its own, and has its own volume. Double-click

@@ -55,9 +55,10 @@ Voice
 Screen sharing and the TV
 - Share a screen, a window or a game with the people in your call. Only
   people in the call can watch.
-- The camera button next to it streams your webcam; pick which camera.
+- Share up to three things at once: a game, your browser and your webcam,
+  for example. "Live" in the toolbar lists them, each with its own Stop.
 - Streams play on a small retro TV with a remote control. The channel keys
-  go through your friends' streams.
+  go through your friends' streams, also when one friend has several.
 - Double-click a stream to pop it out into its own small window. You can
   pop out several and watch up to 4 at once; OFF on the remote closes them
   all. The volume keys work on the stream you clicked last.

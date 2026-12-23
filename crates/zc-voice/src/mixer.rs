@@ -12,8 +12,8 @@ pub enum TrackKind {
     Radio,
     /// Audio preview played only on this device.
     Preview,
-    /// The sound of a screen share being watched.
-    Screen,
+    /// The sound of a stream being watched; one person can have several.
+    Screen(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,9 +41,9 @@ pub struct Mixer {
     pub radio_volume: f32,
     /// The sound of a watched screen share, apart from voices.
     pub screen_volume: f32,
-    /// Shares with a volume of their own, by sharer, in place of
-    /// `screen_volume`.
-    pub peer_screen_volume: HashMap<[u8; 32], f32>,
+    /// Streams with a volume of their own, by sharer and number, in place
+    /// of `screen_volume`.
+    pub peer_screen_volume: HashMap<([u8; 32], u8), f32>,
     /// The stream has its own mute; deafen leaves it playing.
     pub screen_muted: bool,
     /// Silences voices and the radio, not a watched stream.
@@ -239,9 +239,9 @@ impl Mixer {
                         TrackKind::Radio => (radio_volume, &mut out, deafened),
                         // A file played here goes quiet with the stream's mute.
                         TrackKind::Preview => (radio_volume, &mut out, deafened || screen_muted),
-                        TrackKind::Screen => (
+                        TrackKind::Screen(n) => (
                             peer_screen_volume
-                                .get(&key.peer)
+                                .get(&(key.peer, n))
                                 .copied()
                                 .unwrap_or(screen_volume),
                             &mut out,

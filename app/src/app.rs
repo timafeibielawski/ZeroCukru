@@ -21,7 +21,7 @@ use zc_video::{Quality, Source};
 
 use crate::AppResult;
 use crate::archive::{self, ARCHIVE_AFTER_SECS};
-use crate::media::{Internal, Media, MediaShared};
+use crate::media::{Internal, Media, MediaShared, StreamId};
 use crate::store::{self, Unlocked};
 
 const INVITE_VALID_SECS: u64 = 7 * 24 * 3600;
@@ -274,6 +274,48 @@ enum Signal {
     Presence {
         listening: bool,
     },
+    /// Everything I share now, sent after `Screen` (which only knows the
+    /// first stream). Older versions ignore it.
+    Streams {
+        live: Vec<LiveInfo>,
+    },
+    /// `Watch` for one of someone's later streams. Older versions ignore it.
+    WatchStream {
+        slot: u8,
+        on: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct LiveInfo {
+    slot: u8,
+    /// What it shows: "Chrome", "Screen 1", "Camera".
+    name: String,
+    quality: String,
+    viewers: u32,
+    /// How long ago it started.
+    secs: u64,
+}
+
+/// A member's stream, as they announced it.
+struct Live {
+    /// Not told by older versions.
+    name: Option<String>,
+    quality: String,
+    viewers: usize,
+    since: std::time::Instant,
+}
+
+/// A stream's name from another member, fit to show.
+fn clean_stream_name(name: &str) -> Option<String> {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+fn secs_ago(secs: u64) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_sub(std::time::Duration::from_secs(secs))
+        .unwrap_or(now)
 }
 
 /// How long a change to "listening" must hold before it is announced, so
@@ -386,12 +428,8 @@ pub struct App {
     /// Who is in voice, per group (us included). Not saved.
     voice: HashMap<GroupId, BTreeSet<PeerId>>,
     /// Who shares a screen, per group: quality, and whether only people in
-    /// the call may watch.
-    screens: HashMap<GroupId, BTreeMap<PeerId, (String, bool)>>,
-    /// How many watch each member's stream, as they last announced.
-    screen_viewers: HashMap<PeerId, usize>,
-    /// When each member's stream (ours too) started, as near as we know.
-    screen_since: HashMap<PeerId, std::time::Instant>,
+    /// Who streams what, per group: each member's streams by number.
+    screens: HashMap<GroupId, BTreeMap<PeerId, BTreeMap<u8, Live>>>,
     /// Members who said they are only listening.
     listening: std::collections::HashSet<PeerId>,
     /// Members who said they are closing, until they say anything again.
@@ -403,8 +441,6 @@ pub struct App {
     presence_want: bool,
     presence_since: std::time::Instant,
     presence_sent: bool,
-    /// Our own share is for people in the call only.
-    share_private: bool,
     radio: HashMap<GroupId, RadioInfo>,
     radio_host: Option<RadioHost>,
     downloads: HashMap<FileId, FileState>,
@@ -433,13 +469,11 @@ pub struct Snapshot {
     pub in_call: bool,
     /// We are in voice in another group (its name).
     pub call_elsewhere: Option<String>,
-    /// We share our screen in the current group: quality and viewer count.
-    pub sharing: Option<(String, usize)>,
-    /// Our share is for people in the call only.
-    pub sharing_private: bool,
-    /// Whose screen we watch: name and full id.
+    /// What we share in the current group.
+    pub sharing: Vec<StreamView>,
+    /// The first stream we watch: its title and id.
     pub watching: Option<(String, String)>,
-    /// Every screen we watch (name and full id), in the order started.
+    /// Every stream we watch (title and id), in the order started.
     pub watches: Vec<(String, String)>,
     pub radio: Option<RadioView>,
     /// The current group's text channels, in order.
@@ -472,15 +506,24 @@ pub struct MemberView {
     /// Online, but only listening (away, no call or stream).
     pub listening: bool,
     pub in_voice: bool,
-    /// Sharing their screen, at this quality.
-    pub sharing: Option<String>,
-    /// How many watch their stream, as they last said.
-    pub viewers: Option<usize>,
-    /// Their share is only for people in the call.
-    pub sharing_private: bool,
+    /// What they stream now, by number.
+    pub streams: Vec<StreamView>,
     pub admin: bool,
-    /// When their stream started, while they stream.
-    pub live_since: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamView {
+    /// As `/watch` takes it (see [`crate::media::StreamId`]).
+    pub id: String,
+    /// As `/unshare` takes it, for ours.
+    pub slot: u8,
+    /// What it shows ("Chrome", "Camera"); older versions don't say.
+    pub name: Option<String>,
+    pub quality: String,
+    /// How many watch it, as its sender last said.
+    pub viewers: usize,
+    /// When it started, as near as we know.
+    pub since: std::time::Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -737,15 +780,12 @@ impl App {
             media,
             voice: HashMap::new(),
             screens: HashMap::new(),
-            screen_viewers: HashMap::new(),
-            screen_since: HashMap::new(),
             listening: Default::default(),
             departed: Default::default(),
             away: false,
             presence_want: false,
             presence_since: std::time::Instant::now(),
             presence_sent: false,
-            share_private: false,
             radio: HashMap::new(),
             radio_host: None,
             downloads: HashMap::new(),
@@ -815,12 +855,12 @@ impl App {
             watching: self
                 .media
                 .watching()
-                .map(|(_, p)| (self.name_of(&p), p.to_string())),
+                .map(|(g, id)| (self.stream_title(g, id), id.to_string())),
             watches: self
                 .media
                 .watching_all()
                 .into_iter()
-                .map(|(_, p)| (self.name_of(&p), p.to_string()))
+                .map(|(g, id)| (self.stream_title(g, id), id.to_string()))
                 .collect(),
             ..Default::default()
         };
@@ -829,12 +869,9 @@ impl App {
         };
         snap.in_call = call == Some(g);
         snap.call_elsewhere = call.filter(|c| *c != g).map(|c| self.group_label(c));
-        snap.sharing = self
-            .media
-            .sharing()
-            .filter(|(sg, _, _)| *sg == g)
-            .map(|(_, q, n)| (q.label(), n));
-        snap.sharing_private = snap.sharing.is_some() && self.share_private;
+        if self.media.sharing() == Some(g) {
+            snap.sharing = self.my_streams();
+        }
         let ch = self.chan(g);
         let view = |m: &Message, archived: bool, id: MessageId, edit: Option<&str>| {
             let (text, file) = match &m.body.content {
@@ -917,19 +954,28 @@ impl App {
                     self.listening.contains(p)
                 },
                 in_voice: voice.is_some_and(|v| v.contains(p)),
-                sharing: screens.and_then(|s| s.get(p)).map(|(q, _)| q.clone()),
-                viewers: if *p == me {
-                    self.media.sharing().map(|(_, _, v)| v)
+                streams: if *p == me {
+                    snap.sharing.clone()
                 } else {
                     screens
                         .and_then(|s| s.get(p))
-                        .and_then(|_| self.screen_viewers.get(p).copied())
+                        .into_iter()
+                        .flatten()
+                        .map(|(slot, l)| StreamView {
+                            id: StreamId {
+                                peer: *p,
+                                slot: *slot,
+                            }
+                            .to_string(),
+                            slot: *slot,
+                            name: l.name.clone(),
+                            quality: l.quality.clone(),
+                            viewers: l.viewers,
+                            since: l.since,
+                        })
+                        .collect()
                 },
-                sharing_private: screens.and_then(|s| s.get(p)).is_some_and(|(_, pv)| *pv),
                 admin: admins.contains(p),
-                live_since: screens
-                    .and_then(|s| s.get(p))
-                    .and_then(|_| self.screen_since.get(p).copied()),
             })
             .collect();
         snap.radio = match &self.radio_host {
@@ -953,6 +999,32 @@ impl App {
             }),
         };
         snap
+    }
+
+    fn my_streams(&self) -> Vec<StreamView> {
+        let peer = self.peer_id();
+        let view = |s: crate::media::ShareView| StreamView {
+            id: StreamId { peer, slot: s.slot }.to_string(),
+            slot: s.slot,
+            name: Some(s.name),
+            quality: s.quality.label(),
+            viewers: s.viewers,
+            since: s.since,
+        };
+        self.media.shares().into_iter().map(view).collect()
+    }
+
+    fn live(&self, g: GroupId, id: StreamId) -> Option<&Live> {
+        self.screens.get(&g)?.get(&id.peer)?.get(&id.slot)
+    }
+
+    /// "Cago: Chrome", or just "Cago" when we don't know what it shows.
+    fn stream_title(&self, g: GroupId, id: StreamId) -> String {
+        let who = self.name_of(&id.peer);
+        match self.live(g, id).and_then(|l| l.name.as_ref()) {
+            Some(name) => format!("{who}: {name}"),
+            None => who,
+        }
     }
 
     fn file_state(&self, id: FileId, mine: bool) -> FileState {
@@ -1009,7 +1081,7 @@ impl App {
         tokio::time::sleep(OFFLINE_WAIT).await;
         self.voice_off();
         self.media.stop_local_preview();
-        self.share_off();
+        self.share_off(None);
         self.media.stop_watch();
         self.media.radio_stop();
         self.node.shutdown().await;
@@ -1199,7 +1271,43 @@ impl App {
         self.screens
             .entry(g)
             .or_default()
-            .insert(peer, (Quality::FULL_HD_30.label(), true));
+            .entry(peer)
+            .or_default()
+            .insert(
+                0,
+                Live {
+                    name: None,
+                    quality: Quality::FULL_HD_30.label(),
+                    viewers: 0,
+                    since: std::time::Instant::now(),
+                },
+            );
+    }
+
+    /// For tests: tells the group we stream these, as (number, name),
+    /// without any running.
+    #[cfg(test)]
+    pub(crate) fn test_send_streams(&mut self, live: &[(u8, &str)]) {
+        let g = self.current.unwrap();
+        let quality = Quality::FULL_HD_30.label();
+        let screen = Signal::Screen {
+            quality: live.iter().any(|l| l.0 == 0).then(|| quality.clone()),
+            private: true,
+            viewers: 0,
+        };
+        self.send_signal(g, &screen, None).unwrap();
+        let live = live
+            .iter()
+            .map(|(slot, name)| LiveInfo {
+                slot: *slot,
+                name: name.to_string(),
+                quality: quality.clone(),
+                viewers: 0,
+                secs: 0,
+            })
+            .collect();
+        self.send_signal(g, &Signal::Streams { live }, None)
+            .unwrap();
     }
 
     /// For tests: tells the group our stream ended, without one running.
@@ -1547,7 +1655,7 @@ impl App {
                 _ => self.voice_on()?,
             },
             "share" => self.share_on(rest)?,
-            "unshare" => self.share_off(),
+            "unshare" => self.share_off_cmd(rest)?,
             "watch" => self.watch(rest)?,
             "unwatch" => self.unwatch(rest)?,
             "radio" => self.radio_add(rest)?,
@@ -1812,22 +1920,8 @@ impl App {
         if self.media.call_group() == Some(g) {
             self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
         }
-        if let Some((sg, q, viewers)) = self.media.sharing()
-            && sg == g
-        {
-            let quality = Some(q.label());
-            let private = self.share_private;
-            let viewers = viewers as u32;
-            self.send_signal(
-                g,
-                &Signal::Screen {
-                    quality,
-                    private,
-                    viewers,
-                },
-                Some(to),
-            )?;
-            self.send_screen_since(g, Some(to))?;
+        if self.media.sharing() == Some(g) {
+            self.announce_streams(g, Some(to))?;
         }
         if let Some(h) = &self.radio_host
             && h.group == g
@@ -1871,15 +1965,13 @@ impl App {
         if self.voice.get_mut(&g).is_some_and(|v| v.remove(&who)) {
             self.sync_voice_targets(g);
         }
-        if self.media.remove_viewer(who) {
-            let _ = self.announce_viewers(g);
+        if self.media.remove_viewer(who, None) {
+            let _ = self.announce_streams(g, None);
         }
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&who);
         }
-        if self.media.watching_all().contains(&(g, who)) {
-            self.media.stop_watch_of(who);
-        }
+        self.media.stop_watch_peer(g, who);
         let me = self.peer_id();
         let remover = members.iter().filter(|p| **p != who).min().copied();
         if remover == Some(me) {
@@ -1918,8 +2010,8 @@ impl App {
         if self.media.call_group() == Some(g) {
             self.media.leave_call();
         }
-        if self.media.sharing().is_some_and(|s| s.0 == g) {
-            self.media.stop_share();
+        if self.media.sharing() == Some(g) {
+            self.media.stop_share(None);
         }
         if self.media.watching_all().iter().any(|w| w.0 == g) {
             self.media.stop_watch();
@@ -2565,12 +2657,11 @@ impl App {
                 }
             },
             Internal::ShareEnded { id, reason } => {
-                if self.media.share_id() != Some(id) {
+                let Some(slot) = self.media.share_slot(id) else {
                     return Ok(vec![]);
-                }
-                let mut out = vec![format!("Sharing stopped: {reason}.")];
-                out.extend(self.share_off().into_iter().skip(1));
-                out
+                };
+                self.share_off(Some(slot));
+                vec![format!("Sharing stopped: {reason}.")]
             }
             Internal::FileProgress {
                 id,
@@ -2667,7 +2758,7 @@ impl App {
             return vec![];
         };
         // Streams are for people in the call: leaving ends mine and what I watch.
-        self.share_off();
+        self.share_off(None);
         let _ = self.unwatch("");
         self.media.leave_call();
         let me = self.peer_id();
@@ -2678,9 +2769,9 @@ impl App {
         vec!["Left voice.".into()]
     }
 
-    /// `/share [open|private] [screen <id> | window <id> | camera [<n>]]`; the
-    /// main screen when no source is given. Always 1080p 30 fps at most.
-    /// `private`: only people in the call may watch.
+    /// `/share [screen <id> | window <id> | camera [<n>]]`: one more stream,
+    /// of the main screen when no source is given. Always 1080p 30 fps at
+    /// most, and only for people in the call.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
         let source = share_source(arg);
@@ -2694,132 +2785,153 @@ impl App {
         if camera && zc_video::cameras().is_empty() {
             return Err("no camera found".into());
         }
-        let no_sound = self
+        let (slot, no_sound) = self
             .media
             .start_share(g, source, q)
             .map_err(|e| format!("can't share: {e}"))?;
-        let me = self.peer_id();
-        // Every stream is for the call only, whatever was asked.
-        let private = true;
-        self.share_private = private;
-        self.screens
-            .entry(g)
-            .or_default()
-            .insert(me, (q.label(), private));
-        self.screen_since.insert(me, std::time::Instant::now());
-        self.send_signal(
-            g,
-            &Signal::Screen {
-                quality: Some(q.label()),
-                private,
-                viewers: 0,
-            },
-            None,
-        )?;
-        self.send_screen_since(g, None)?;
-        let what = match source {
-            Source::Window(_) => "a window",
-            Source::Camera(_) => "your camera",
-            _ => "your screen",
-        };
-        let who = if private {
-            "People in the call"
-        } else {
-            "Members"
-        };
-        let with_sound = if camera { "" } else { " with its sound" };
+        self.announce_streams(g, None)?;
+        let what = self
+            .media
+            .shares()
+            .into_iter()
+            .find(|s| s.slot == slot)
+            .map(|s| s.name)
+            .unwrap_or_default();
         let mut lines = vec![format!(
-            "Sharing {what} at {}{with_sound}. {who} can click Watch.",
+            "Sharing {what} at {}. People in the call can watch.",
             q.label()
         )];
         if let Some(e) = no_sound {
-            lines[0] = format!("Sharing {what} at {}. {who} can click Watch.", q.label());
             lines.push(format!("Sharing without sound: {e}"));
         }
         Ok(lines)
     }
 
-    fn share_off(&mut self) -> Vec<String> {
-        let Some((g, _, _)) = self.media.sharing() else {
+    /// `/unshare [<n>]`: one stream (counted from 0), or all of them.
+    fn share_off_cmd(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let only = match arg.trim() {
+            "" => None,
+            n => Some(n.parse().map_err(|_| "usage: /unshare [<number>]")?),
+        };
+        Ok(self.share_off(only))
+    }
+
+    fn share_off(&mut self, only: Option<u8>) -> Vec<String> {
+        let Some(g) = self.media.sharing() else {
             return vec![];
         };
-        self.media.stop_share();
-        let me = self.peer_id();
-        if let Some(s) = self.screens.get_mut(&g) {
-            s.remove(&me);
+        self.media.stop_share(only);
+        let _ = self.announce_streams(g, None);
+        if self.media.sharing().is_some() {
+            vec!["Stopped that stream.".into()]
+        } else {
+            vec!["Stopped sharing.".into()]
         }
-        self.screen_since.remove(&me);
-        let _ = self.send_signal(
-            g,
-            &Signal::Screen {
-                quality: None,
-                private: false,
-                viewers: 0,
-            },
-            None,
-        );
-        vec!["Stopped sharing your screen.".into()]
     }
 
-    /// Tells the group how many watch our stream, so their players show it.
-    fn announce_viewers(&mut self, g: GroupId) -> AppResult<()> {
-        if let Some((sg, q, viewers)) = self.media.sharing()
-            && sg == g
-        {
-            let signal = Signal::Screen {
-                quality: Some(q.label()),
-                private: self.share_private,
-                viewers: viewers as u32,
-            };
-            self.send_signal(g, &signal, None)?;
-            self.send_screen_since(g, None)?;
-        }
-        Ok(())
-    }
-
-    /// Tells how long ago our stream started (see `Signal::ScreenSince`).
-    fn send_screen_since(&mut self, g: GroupId, to: Option<PeerId>) -> AppResult<()> {
-        let me = self.peer_id();
-        if let Some(at) = self.screen_since.get(&me) {
-            let secs = at.elapsed().as_secs();
+    /// Tells the group (or one member) everything we stream now, how many
+    /// watch, and since when. Versions before 1.2.6 only know one stream per
+    /// person, so the first is announced their way too.
+    fn announce_streams(&mut self, g: GroupId, to: Option<PeerId>) -> AppResult<()> {
+        let shares = self.media.shares();
+        let first = shares.iter().find(|s| s.slot == 0);
+        let screen = Signal::Screen {
+            quality: first.map(|s| s.quality.label()),
+            private: true,
+            viewers: first.map_or(0, |s| s.viewers as u32),
+        };
+        let since = first.map(|s| s.since.elapsed().as_secs());
+        self.send_signal(g, &screen, to)?;
+        if let Some(secs) = since {
             self.send_signal(g, &Signal::ScreenSince { secs }, to)?;
         }
-        Ok(())
+        let live = shares
+            .into_iter()
+            .map(|s| LiveInfo {
+                slot: s.slot,
+                name: s.name,
+                quality: s.quality.label(),
+                viewers: s.viewers as u32,
+                secs: s.since.elapsed().as_secs(),
+            })
+            .collect();
+        self.send_signal(g, &Signal::Streams { live }, to)
+    }
+
+    /// Asks a streamer to start or stop sending us one of their streams.
+    fn send_watch(&mut self, g: GroupId, id: StreamId, on: bool) -> AppResult<()> {
+        let signal = match id.slot {
+            0 => Signal::Watch { on },
+            slot => Signal::WatchStream { slot, on },
+        };
+        self.send_signal(g, &signal, Some(id.peer))
+    }
+
+    /// Someone starts or stops watching one of our streams.
+    fn viewer(&mut self, g: GroupId, sender: PeerId, slot: u8, on: bool) -> AppResult<Vec<String>> {
+        let mut out = vec![];
+        let mine = self.media.sharing() == Some(g);
+        let in_call = self.voice.get(&g).is_some_and(|v| v.contains(&sender));
+        if on && mine && !in_call {
+            self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
+        } else if on {
+            let what = self.media.shares().into_iter().find(|s| s.slot == slot);
+            if let Some(what) = what.filter(|_| mine) {
+                self.media.add_viewer(g, sender, slot);
+                out.push(format!(
+                    "{} is watching {}.",
+                    self.name_of(&sender),
+                    what.name
+                ));
+                self.announce_streams(g, None)?;
+            }
+        } else if self.media.remove_viewer(sender, Some(slot)) {
+            self.announce_streams(g, None)?;
+        }
+        Ok(out)
+    }
+
+    /// `peer` no longer sends this stream; whether we were watching it.
+    fn stream_ended(&mut self, g: GroupId, id: StreamId) -> bool {
+        if let Some(theirs) = self.screens.get_mut(&g).and_then(|s| s.get_mut(&id.peer)) {
+            theirs.remove(&id.slot);
+        }
+        self.media.watching_all().contains(&(g, id)) && self.media.stop_watch_of(id)
     }
 
     fn watch(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
-        let peer: PeerId = arg
+        let id: StreamId = arg
             .trim()
             .parse()
-            .map_err(|_| "usage: /watch <member id>")?;
+            .map_err(|_| "usage: /watch <member id>[/<stream>]")?;
         if self.media.call_group() != Some(g) {
             return Err("Join the voice call to watch streams".into());
         }
-        if !self.screens.get(&g).is_some_and(|s| s.contains_key(&peer)) {
-            return Err("that member is not sharing a screen".into());
+        if self.live(g, id).is_none() {
+            return Err("that member is not sharing that".into());
         }
-        if self.media.watching_all().contains(&(g, peer)) {
+        if self.media.watching_all().contains(&(g, id)) {
             return Ok(vec![]);
         }
-        self.media.watch(g, peer)?;
-        self.send_signal(g, &Signal::Watch { on: true }, Some(peer))?;
-        Ok(vec![format!("Watching {}'s screen.", self.name_of(&peer))])
+        self.media.watch(g, id)?;
+        self.send_watch(g, id, true)?;
+        Ok(vec![format!("Watching {}.", self.stream_title(g, id))])
     }
 
-    /// `/unwatch [<member id>]`: one stream, or all of them.
+    /// `/unwatch [<member id>[/<stream>]]`: one stream, or all of them.
     fn unwatch(&mut self, arg: &str) -> AppResult<Vec<String>> {
-        let only: Option<PeerId> = match arg.trim() {
+        let only: Option<StreamId> = match arg.trim() {
             "" => None,
             id => Some(id.parse().map_err(|_| "usage: /unwatch [<member id>]")?),
         };
-        for (g, peer) in self.media.watching_all() {
-            if only.is_some_and(|p| p != peer) {
+        for (g, id) in self.media.watching_all() {
+            if only.is_some_and(|o| o != id) {
                 continue;
             }
-            self.media.stop_watch_of(peer);
+            self.media.stop_watch_of(id);
             if self.groups.contains_key(&g) {
-                self.send_signal(g, &Signal::Watch { on: false }, Some(peer))?;
+                self.send_watch(g, id, false)?;
             }
         }
         Ok(vec![])
@@ -3150,11 +3262,9 @@ impl App {
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&p);
         }
-        if self.media.watching_all().contains(&(g, p)) {
-            self.media.stop_watch_of(p);
-        }
-        if self.media.remove_viewer(p) {
-            let _ = self.announce_viewers(g);
+        self.media.stop_watch_peer(g, p);
+        if self.media.remove_viewer(p, None) {
+            let _ = self.announce_streams(g, None);
         }
         if self.radio.get(&g).is_some_and(|r| r.dj == p) {
             self.radio.remove(&g);
@@ -3225,15 +3335,9 @@ impl App {
                 }
             }
             Signal::ScreenSince { secs } => {
-                if self
-                    .screens
-                    .get(&g)
-                    .is_some_and(|s| s.contains_key(&sender))
-                {
-                    let at = std::time::Instant::now()
-                        .checked_sub(std::time::Duration::from_secs(secs))
-                        .unwrap_or_else(std::time::Instant::now);
-                    self.screen_since.insert(sender, at);
+                let theirs = self.screens.get_mut(&g).and_then(|s| s.get_mut(&sender));
+                if let Some(l) = theirs.and_then(|t| t.get_mut(&0)) {
+                    l.since = secs_ago(secs);
                 }
             }
             Signal::Voice { on } => {
@@ -3245,10 +3349,9 @@ impl App {
                 };
                 self.sync_voice_targets(g);
                 // Left the call: a private stream stops for them too.
-                if !on
-                    && self.media.sharing().is_some_and(|(sg, _, _)| sg == g)
-                    && self.media.remove_viewer(sender)
+                if !on && self.media.sharing() == Some(g) && self.media.remove_viewer(sender, None)
                 {
+                    self.announce_streams(g, None)?;
                     self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
                 }
                 if changed {
@@ -3264,65 +3367,101 @@ impl App {
                 }
             }
             Signal::Screen {
-                quality,
-                private,
-                viewers,
-            } => {
-                if quality.is_some() {
-                    self.screen_viewers.insert(sender, viewers as usize);
-                    // Until they say when it started (older versions don't).
-                    self.screen_since
+                quality, viewers, ..
+            } => match quality {
+                // Their first stream; `Streams` says the rest, if they can.
+                Some(quality) => {
+                    let who = self.name_of(&sender);
+                    let theirs = self
+                        .screens
+                        .entry(g)
+                        .or_default()
                         .entry(sender)
-                        .or_insert_with(std::time::Instant::now);
-                } else {
-                    self.screen_viewers.remove(&sender);
-                    self.screen_since.remove(&sender);
-                }
-                let screens = self.screens.entry(g).or_default();
-                match quality {
-                    Some(q) => {
-                        if screens.insert(sender, (q, private)).is_none() {
-                            out.push(format!(
-                                "{} is sharing their screen.",
-                                self.name_of(&sender)
-                            ));
-                        }
-                    }
-                    None => {
-                        screens.remove(&sender);
-                        if self.media.watching_all().contains(&(g, sender)) {
-                            self.media.stop_watch_of(sender);
-                            out.push(format!("{} stopped sharing.", self.name_of(&sender)));
-                        }
+                        .or_default();
+                    if let Some(l) = theirs.get_mut(&0) {
+                        l.quality = quality;
+                        l.viewers = viewers as usize;
+                    } else {
+                        let live = Live {
+                            name: None,
+                            quality,
+                            viewers: viewers as usize,
+                            // Until they say when it started.
+                            since: std::time::Instant::now(),
+                        };
+                        theirs.insert(0, live);
+                        out.push(format!("{who} is sharing their screen."));
                     }
                 }
+                None => {
+                    let title = self.stream_title(g, sender.into());
+                    if self.stream_ended(g, sender.into()) {
+                        out.push(format!("{title} stopped sharing."));
+                    }
+                }
+            },
+            Signal::Streams { live } => {
+                let old: Vec<u8> = self
+                    .screens
+                    .get(&g)
+                    .and_then(|s| s.get(&sender))
+                    .map(|t| t.keys().copied().collect())
+                    .unwrap_or_default();
+                let mut live: BTreeMap<u8, Live> = live
+                    .into_iter()
+                    .filter(|l| usize::from(l.slot) < crate::media::MAX_SHARES)
+                    .map(|l| {
+                        let view = Live {
+                            name: clean_stream_name(&l.name),
+                            quality: l.quality,
+                            viewers: l.viewers as usize,
+                            since: secs_ago(l.secs),
+                        };
+                        (l.slot, view)
+                    })
+                    .collect();
+                for slot in &old {
+                    let id = StreamId {
+                        peer: sender,
+                        slot: *slot,
+                    };
+                    if !live.contains_key(slot) {
+                        let title = self.stream_title(g, id);
+                        if self.stream_ended(g, id) {
+                            out.push(format!("{title} stopped."));
+                        }
+                    }
+                }
+                for (slot, l) in &live {
+                    if !old.contains(slot) {
+                        let what = l.name.as_deref().unwrap_or("something");
+                        out.push(format!("{} is sharing {what}.", self.name_of(&sender)));
+                    }
+                }
+                // Each telling is a little off: keep the first start time, so
+                // the channels don't change places.
+                let known = self.screens.entry(g).or_default();
+                for (slot, l) in known.get(&sender).into_iter().flatten() {
+                    if let Some(new) = live.get_mut(slot)
+                        && new.since.max(l.since) - new.since.min(l.since)
+                            < std::time::Duration::from_secs(5)
+                    {
+                        new.since = l.since;
+                    }
+                }
+                known.insert(sender, live);
             }
             Signal::Leave => out.extend(self.member_left(g, sender)?),
             Signal::WatchRefused => {
-                if self.media.watching_all().contains(&(g, sender)) {
-                    self.media.stop_watch_of(sender);
+                if self.media.stop_watch_peer(g, sender) {
                     out.push(format!(
                         "{}'s stream is only for people in the call.",
                         self.name_of(&sender)
                     ));
                 }
             }
-            Signal::Watch { on } => {
-                let mine = self.media.sharing().is_some_and(|(sg, _, _)| sg == g);
-                let in_call = self.voice.get(&g).is_some_and(|v| v.contains(&sender));
-                if on && mine && !in_call {
-                    self.send_signal(g, &Signal::WatchRefused, Some(sender))?;
-                } else if on {
-                    self.media.add_viewer(g, sender);
-                    out.push(format!(
-                        "{} is watching your screen.",
-                        self.name_of(&sender)
-                    ));
-                    self.announce_viewers(g)?;
-                } else if self.media.remove_viewer(sender) {
-                    self.announce_viewers(g)?;
-                }
-            }
+            Signal::Watch { on } => out.extend(self.viewer(g, sender, 0, on)?),
+            Signal::WatchStream { slot, on } => out.extend(self.viewer(g, sender, slot, on)?),
             Signal::RadioAdd { url } => {
                 if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
                     let who = self.name_of(&sender);
@@ -3399,11 +3538,11 @@ Commands:
   /download <id>      fetch a shared file; /save <id> writes it to Downloads
   /name <name>        set the name others see
   /voice [off]        join (or leave) voice in the current group
-  /share [open|private] [screen <id> | window <id> | camera [<n>]], /unshare
-                      share your screen or one window at 1080p 30 fps;
-                      private: only people in the call can watch
-  /watch <member id>                    watch a member's screen (up to 4 at once)
-  /unwatch [<member id>]                stop one stream, or all of them
+  /share [screen <id> | window <id> | camera [<n>]]
+                      share one more thing with the call (up to 3 at once)
+  /unshare [<n>]      stop one of your streams (counted from 0), or all
+  /watch <member id>[/<n>]              watch a member's stream (up to 4 at once)
+  /unwatch [<member id>[/<n>]]          stop one stream, or all of them
   /radio <link>       queue a song; /skip, /radiostop
   /export <path>      save your account to open on another PC (terminal client)
   /whoami             show your peer id
@@ -3453,7 +3592,7 @@ fn decode_saved(plain: &[u8]) -> AppResult<Saved> {
 
 /// What `/share`'s arguments ask for.
 fn share_source(arg: &str) -> Result<Source, &'static str> {
-    let usage = "usage: /share [open|private] [screen <id> | window <id> | camera [<n>]]";
+    let usage = "usage: /share [screen <id> | window <id> | camera [<n>]]";
     let mut source = Source::MainScreen;
     let mut words = arg.split_whitespace().peekable();
     while let Some(w) = words.next() {

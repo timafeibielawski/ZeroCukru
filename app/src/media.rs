@@ -33,6 +33,9 @@ const KIND_VOICE_RED: u8 = 4;
 const KIND_REPORT: u8 = 5;
 /// The sound of a screen share (Opus music), to its viewers.
 const KIND_SCREEN_AUDIO: u8 = 6;
+/// The same for someone's second and later streams: the payload starts with
+/// the stream's number. Older versions ignore it.
+const KIND_SLOT_AUDIO: u8 = 7;
 /// Copies of earlier frames carried at most.
 const MAX_REDUNDANCY: usize = 2;
 /// How often listeners report.
@@ -108,8 +111,8 @@ impl MediaShared {
             .map_or(0, |s| s.stats.received.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn frames_received_of(&self, peer: PeerId) -> u64 {
-        self.stream(peer)
+    pub(crate) fn frames_received_of(&self, id: impl Into<StreamId>) -> u64 {
+        self.stream(id.into())
             .map_or(0, |s| s.stats.received.load(Ordering::Relaxed))
     }
 }
@@ -301,7 +304,7 @@ pub struct MediaShared {
     /// Numbers frames across all streams, so a change of stream shows too.
     video_gen: AtomicU64,
     /// Streams given a volume of their own.
-    stream_volumes: Mutex<HashMap<[u8; 32], f32>>,
+    stream_volumes: Mutex<HashMap<StreamId, f32>>,
     muted: AtomicBool,
     deafened: AtomicBool,
     /// The watched stream's sound is off (deafen leaves it alone).
@@ -325,14 +328,10 @@ pub struct MediaShared {
     /// Where each voice sits in the stereo picture, per group.
     voice_pans: Mutex<HashMap<GroupId, HashMap<[u8; 32], f32>>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// Our own outgoing stream, while sharing.
-    preview: Mutex<Option<Arc<zc_video::Preview>>>,
+    /// Our own outgoing streams.
+    outs: Mutex<Vec<Arc<OutInfo>>>,
     /// How much of each speaker's voice we lose, per thousand.
     loss: Mutex<HashMap<[u8; 32], (u16, Instant)>>,
-    /// What happens to the stream we share.
-    share_stats: Mutex<Option<Arc<zc_video::ShareStats>>>,
-    /// How the links to the people watching it hold up.
-    send_link: Arc<SendLink>,
     /// The counters a second ago, to turn them into rates.
     diag_prev: Mutex<Option<(Instant, Counters)>>,
     /// Graphs and byte totals for the stats panel, and its own rate base.
@@ -362,7 +361,7 @@ struct SendLink {
 
 /// One watched share: its newest picture and what happens to it.
 struct Stream {
-    peer: PeerId,
+    id: StreamId,
     video: Mutex<Option<(u64, Arc<zc_video::Image>)>>,
     /// When the last second's frames arrived.
     frame_times: Mutex<std::collections::VecDeque<Instant>>,
@@ -370,9 +369,9 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(peer: PeerId) -> Self {
+    fn new(id: StreamId) -> Self {
         Self {
-            peer,
+            id,
             video: Mutex::new(None),
             frame_times: Mutex::default(),
             stats: VideoStats::default(),
@@ -418,13 +417,19 @@ struct Counters {
     dropped: u64,
     decoded: u64,
     shown: u64,
+    /// Our own streams, by number.
+    out: [OutCounters; MAX_SHARES],
+    voice: zc_voice::JitterStats,
+    underruns: u64,
+    overruns: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OutCounters {
     captured: u64,
     unchanged: u64,
     skipped: u64,
     encoded: u64,
-    voice: zc_voice::JitterStats,
-    underruns: u64,
-    overruns: u64,
 }
 
 impl MediaShared {
@@ -452,10 +457,8 @@ impl MediaShared {
             peer_voice_volumes: Mutex::new(HashMap::new()),
             voice_pans: Mutex::new(HashMap::new()),
             repaint: Mutex::new(None),
-            preview: Mutex::new(None),
+            outs: Mutex::default(),
             loss: Mutex::new(HashMap::new()),
-            share_stats: Mutex::new(None),
-            send_link: Arc::default(),
             diag_prev: Mutex::new(None),
             stat_hist: Mutex::default(),
             stat_prev: Mutex::new(None),
@@ -472,11 +475,14 @@ impl MediaShared {
             c.decoded = v.decoded.load(Ordering::Relaxed);
             c.shown = v.shown.load(Ordering::Relaxed);
         }
-        if let Some(s) = &*self.share_stats.lock().unwrap() {
-            c.captured = s.captured.load(Ordering::Relaxed);
-            c.unchanged = s.unchanged.load(Ordering::Relaxed);
-            c.skipped = s.dropped.load(Ordering::Relaxed);
-            c.encoded = s.encoded.load(Ordering::Relaxed);
+        for o in self.outs.lock().unwrap().iter() {
+            let s = &o.stats;
+            c.out[o.slot as usize] = OutCounters {
+                captured: s.captured.load(Ordering::Relaxed),
+                unchanged: s.unchanged.load(Ordering::Relaxed),
+                skipped: s.dropped.load(Ordering::Relaxed),
+                encoded: s.encoded.load(Ordering::Relaxed),
+            };
         }
         if let Some(m) = self.mixer.lock().unwrap().clone() {
             c.voice = m.lock().unwrap().stats();
@@ -511,12 +517,15 @@ impl MediaShared {
             }
         };
         let mut out = vec![];
-        if let Some(s) = &*self.share_stats.lock().unwrap() {
+        for o in self.outs.lock().unwrap().iter() {
+            let s = &o.stats;
+            let (cur, prev) = (cur.out[o.slot as usize], prev.out[o.slot as usize]);
             let us = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1000.0;
             out.push((
                 "Your stream",
                 format!(
-                    "{:.0} captured, {:.0} sent a second ({:.0} unchanged, {:.0} too late)",
+                    "{}: {:.0} captured, {:.0} sent a second ({:.0} unchanged, {:.0} too late)",
+                    o.name,
                     rate(cur.captured, prev.captured),
                     rate(cur.encoded, prev.encoded),
                     rate(cur.unchanged, prev.unchanged),
@@ -536,7 +545,7 @@ impl MediaShared {
                 "Your stream",
                 format!("Encoder: {}", s.encoder.lock().unwrap()),
             ));
-            let l = &self.send_link;
+            let l = &o.link;
             let nominal = l.nominal.load(Ordering::Relaxed) as f64;
             let rate = l.rate.load(Ordering::Relaxed);
             let limit = l.limit.load(Ordering::Relaxed);
@@ -637,8 +646,8 @@ impl MediaShared {
     }
 
     /// The numbers for the stats panel; call about twice a second.
-    /// `names` are the group's members, `viewers` how many watch our share.
-    pub fn stats(&self, names: &[([u8; 32], String)], viewers: usize) -> crate::stats::Stats {
+    /// `names` are the group's members.
+    pub fn stats(&self, names: &[([u8; 32], String)]) -> crate::stats::Stats {
         use crate::stats::*;
         let now = Instant::now();
         let cur = self.counters();
@@ -717,11 +726,14 @@ impl MediaShared {
                 worst_rtt_ms: a.net_rtt_ms.load(Ordering::Relaxed),
             };
         }
-        if let Some(s) = &*self.share_stats.lock().unwrap() {
-            let l = &self.send_link;
+        for o in self.outs.lock().unwrap().iter() {
+            let s = &o.stats;
+            let (cur, prev) = (cur.out[o.slot as usize], prev.out[o.slot as usize]);
+            let l = &o.link;
             let nominal = l.nominal.load(Ordering::Relaxed) as f64;
             let limit = l.limit.load(Ordering::Relaxed);
-            out.stream_out = Some(StreamOut {
+            out.streams_out.push(StreamOut {
+                name: o.name.clone(),
                 height: s.height.load(Ordering::Relaxed),
                 fps: rate(cur.encoded, prev.encoded),
                 bitrate_mbit: nominal * l.rate.load(Ordering::Relaxed) as f64 / 1000.0 / 1e6,
@@ -730,7 +742,7 @@ impl MediaShared {
                 late_frames: l.late.load(Ordering::Relaxed),
                 limit_mbit: (limit > 0).then(|| nominal * limit as f64 / 1000.0 / 1e6),
                 draining: l.late.load(Ordering::Relaxed) > 0,
-                viewers,
+                viewers: o.viewers.lock().unwrap().len(),
             });
         }
         if let Some(s) = self.first_stream()
@@ -799,19 +811,18 @@ impl MediaShared {
 
     /// Loudness of the first watched share's sound (0 when silent or none).
     pub fn screen_level(&self) -> f32 {
-        self.first_stream()
-            .map_or(0.0, |s| self.stream_level(s.peer))
+        self.first_stream().map_or(0.0, |s| self.stream_level(s.id))
     }
 
-    /// Loudness of `peer`'s share sound (0 when silent or not watched).
-    pub fn stream_level(&self, peer: PeerId) -> f32 {
+    /// Loudness of a stream's sound (0 when silent or not watched).
+    pub fn stream_level(&self, id: StreamId) -> f32 {
         let Some(mixer) = self.mixer.lock().unwrap().clone() else {
             return 0.0;
         };
         let levels = mixer.lock().unwrap().levels();
         levels
             .into_iter()
-            .filter(|(k, _)| k.kind == TrackKind::Screen && k.peer == peer.0)
+            .filter(|(k, _)| *k == id.track())
             .map(|(_, l)| l)
             .fold(0.0, f32::max)
     }
@@ -984,17 +995,18 @@ impl MediaShared {
     }
 
     /// One share's volume: its own if set, else [`Self::screen_volume`].
-    pub fn stream_volume(&self, peer: PeerId) -> f32 {
-        let own = self.stream_volumes.lock().unwrap().get(&peer.0).copied();
+    pub fn stream_volume(&self, id: StreamId) -> f32 {
+        let own = self.stream_volumes.lock().unwrap().get(&id).copied();
         own.unwrap_or_else(|| self.screen_volume())
     }
 
     /// Kept until that share is no longer watched.
-    pub fn set_stream_volume(&self, peer: PeerId, v: f32) {
+    pub fn set_stream_volume(&self, id: StreamId, v: f32) {
         let v = v.clamp(0.0, MAX_GAIN);
-        self.stream_volumes.lock().unwrap().insert(peer.0, v);
+        self.stream_volumes.lock().unwrap().insert(id, v);
         self.with_mixer(|m| {
-            m.peer_screen_volume.insert(peer.0, loudness(v));
+            m.peer_screen_volume
+                .insert((id.peer.0, id.slot), loudness(v));
         });
     }
 
@@ -1125,15 +1137,18 @@ impl MediaShared {
         }
     }
 
-    /// What we are sharing, as we see it; ask it for frames only while it
-    /// is on screen.
-    pub fn preview(&self) -> Option<Arc<zc_video::Preview>> {
-        self.preview.lock().unwrap().clone()
+    /// A stream of ours, as we see it; ask it for frames only while it is on
+    /// screen.
+    pub fn preview(&self, slot: u8) -> Option<Arc<zc_video::Preview>> {
+        let outs = self.outs.lock().unwrap();
+        outs.iter()
+            .find(|o| o.slot == slot)
+            .map(|o| o.preview.clone())
     }
 
-    fn stream(&self, peer: PeerId) -> Option<Arc<Stream>> {
+    fn stream(&self, id: StreamId) -> Option<Arc<Stream>> {
         let streams = self.streams.lock().unwrap();
-        streams.iter().find(|s| s.peer == peer).cloned()
+        streams.iter().find(|s| s.id == id).cloned()
     }
 
     fn first_stream(&self) -> Option<Arc<Stream>> {
@@ -1146,9 +1161,9 @@ impl MediaShared {
         self.first_stream()?.video.lock().unwrap().clone()
     }
 
-    /// The same for `peer`'s screen.
-    pub fn video_of(&self, peer: PeerId) -> Option<(u64, Arc<zc_video::Image>)> {
-        self.stream(peer)?.video.lock().unwrap().clone()
+    /// The same for one stream.
+    pub fn video_of(&self, id: StreamId) -> Option<(u64, Arc<zc_video::Image>)> {
+        self.stream(id)?.video.lock().unwrap().clone()
     }
 
     /// Frames of the first watched screen shown in the last second.
@@ -1156,9 +1171,9 @@ impl MediaShared {
         self.first_stream().map_or(0, |s| s.fps())
     }
 
-    /// Frames of `peer`'s screen shown in the last second.
-    pub fn fps_of(&self, peer: PeerId) -> usize {
-        self.stream(peer).map_or(0, |s| s.fps())
+    /// Frames of one stream shown in the last second.
+    pub fn fps_of(&self, id: StreamId) -> usize {
+        self.stream(id).map_or(0, |s| s.fps())
     }
 
     fn set_video(&self, stream: &Stream, image: zc_video::Image) {
@@ -1179,15 +1194,12 @@ impl MediaShared {
     }
 
     /// Forgets a stream no longer watched: picture, volume and sound.
-    fn drop_stream(&self, peer: PeerId) {
-        self.streams.lock().unwrap().retain(|s| s.peer != peer);
-        self.stream_volumes.lock().unwrap().remove(&peer.0);
+    fn drop_stream(&self, id: StreamId) {
+        self.streams.lock().unwrap().retain(|s| s.id != id);
+        self.stream_volumes.lock().unwrap().remove(&id);
         self.with_mixer(|m| {
-            m.peer_screen_volume.remove(&peer.0);
-            m.remove(&TrackKey {
-                peer: peer.0,
-                kind: TrackKind::Screen,
-            });
+            m.peer_screen_volume.remove(&(id.peer.0, id.slot));
+            m.remove(&id.track());
         });
         self.repaint();
     }
@@ -1207,7 +1219,7 @@ impl MediaShared {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(peer, volume)| (*peer, loudness(*volume)))
+                .map(|(id, volume)| ((id.peer.0, id.slot), loudness(*volume)))
                 .collect();
             m.peer_voice_volume = self
                 .peer_voice_volumes
@@ -1266,13 +1278,21 @@ impl Drop for Viewer {
 struct Outgoing {
     id: u64,
     group: GroupId,
+    slot: u8,
+    source: zc_video::Source,
+    /// The app behind a shared window.
+    app: Option<u32>,
+    /// Stopped before the picture (declared first, dropped first).
+    sound: Option<(SoundFrom, SystemSound)>,
+    /// The next number for a sound packet; carries on when the sound is
+    /// stopped and started again.
+    sound_seq: Arc<AtomicU32>,
     quality: Quality,
+    since: Instant,
     share: zc_video::Share,
-    viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    info: Arc<OutInfo>,
     /// Watches the links to the viewers and sets the bitrate.
     pacing: tokio::task::JoinHandle<()>,
-    /// Stopped before the picture (declared first, dropped first).
-    _sound: Option<SystemSound>,
 }
 
 impl Drop for Outgoing {
@@ -1283,12 +1303,7 @@ impl Drop for Outgoing {
 
 /// Sets the bitrate of a share from how its viewers' links are doing, and
 /// leaves pictures out while they clear a backlog, until the share ends.
-async fn pace_share(
-    viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
-    link: Arc<SendLink>,
-    hold: Arc<AtomicBool>,
-    nominal: u32,
-) {
+async fn pace_share(viewers: Viewers, link: Arc<SendLink>, hold: Arc<AtomicBool>, nominal: u32) {
     let mut ctl = RateControl::new(Instant::now(), zc_video::MIN_RATE);
     let mut holding = false;
     let mut tick = tokio::time::interval(Duration::from_millis(40));
@@ -1342,6 +1357,109 @@ type SystemSound = ();
 
 /// How many streams can be watched at once.
 const MAX_WATCHES: usize = 4;
+/// How many streams one person can send at once.
+pub const MAX_SHARES: usize = 3;
+
+/// One stream: who sends it, and which of theirs. Number 0 is the only one
+/// versions before 1.2.6 know, so the first stream always gets it. Written
+/// as the member id, with "/1" and so on after it for the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StreamId {
+    pub peer: PeerId,
+    pub slot: u8,
+}
+
+impl From<PeerId> for StreamId {
+    fn from(peer: PeerId) -> Self {
+        Self { peer, slot: 0 }
+    }
+}
+
+impl std::fmt::Display for StreamId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.slot {
+            0 => write!(f, "{}", self.peer),
+            n => write!(f, "{}/{n}", self.peer),
+        }
+    }
+}
+
+impl std::str::FromStr for StreamId {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (peer, slot) = s.split_once('/').unwrap_or((s, "0"));
+        Ok(Self {
+            peer: peer.parse().map_err(|_| "not a member id")?,
+            slot: slot.parse().map_err(|_| "not a stream number")?,
+        })
+    }
+}
+
+impl StreamId {
+    fn track(self) -> TrackKey {
+        TrackKey {
+            peer: self.peer.0,
+            kind: TrackKind::Screen(self.slot),
+        }
+    }
+}
+
+type Viewers = Arc<Mutex<HashMap<PeerId, Viewer>>>;
+
+/// A stream of ours, as the window and the stats panel see it.
+struct OutInfo {
+    slot: u8,
+    name: String,
+    preview: Arc<zc_video::Preview>,
+    stats: Arc<zc_video::ShareStats>,
+    /// How the links to the people watching it hold up.
+    link: Arc<SendLink>,
+    viewers: Viewers,
+}
+
+/// A stream of ours: its number, name, quality and how many watch it.
+#[derive(Clone, Debug)]
+pub struct ShareView {
+    pub slot: u8,
+    pub name: String,
+    pub quality: Quality,
+    pub viewers: usize,
+    pub since: Instant,
+}
+
+/// Whose sound goes along with a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoundFrom {
+    /// Everything playing on this PC but us.
+    All,
+    App(u32),
+}
+
+/// Which sound each stream carries, given its source and, for a window, the
+/// app behind it. Nothing is sent twice: a screen already has every app's
+/// sound, and two windows of one app share theirs.
+fn sound_plan(shares: &[(zc_video::Source, Option<u32>)]) -> Vec<Option<SoundFrom>> {
+    use zc_video::Source::*;
+    let screen = shares
+        .iter()
+        .position(|(s, _)| matches!(s, MainScreen | Screen(_)));
+    let mut apps = Vec::new();
+    shares
+        .iter()
+        .enumerate()
+        .map(|(i, (source, app))| match source {
+            // The mic is already in the call; the PC's sound has no place
+            // beside a camera.
+            Camera(_) => None,
+            MainScreen | Screen(_) => (screen == Some(i)).then_some(SoundFrom::All),
+            Window(_) => {
+                let app = (*app).filter(|a| screen.is_none() && !apps.contains(a))?;
+                apps.push(app);
+                Some(SoundFrom::App(app))
+            }
+        })
+        .collect()
+}
 
 struct RadioPlayer {
     group: GroupId,
@@ -1367,10 +1485,10 @@ struct Routes {
     targets: HashMap<GroupId, Arc<Mutex<Vec<PeerId>>>>,
     /// Whose radio we play, per group.
     djs: HashMap<GroupId, PeerId>,
-    /// The shares we watch, by sharer.
-    watches: HashMap<PeerId, WatchRoute>,
-    /// Our own share, for viewers asking for a keyframe.
-    share: Option<ShareRoute>,
+    /// The streams we watch.
+    watches: HashMap<StreamId, WatchRoute>,
+    /// Our own streams, for viewers asking for a keyframe.
+    shares: Vec<ShareRoute>,
     /// What we receive of each speaker.
     reception: HashMap<PeerId, Reception>,
 }
@@ -1384,8 +1502,9 @@ struct WatchRoute {
 
 struct ShareRoute {
     group: GroupId,
+    slot: u8,
     keyframe: Arc<std::sync::atomic::AtomicBool>,
-    viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
+    viewers: Viewers,
 }
 
 impl Inbound {
@@ -1431,8 +1550,17 @@ impl Inbound {
                     self.shared.push_audio(g, key, s, p);
                 }
             }
-            KIND_SCREEN_AUDIO => {
-                let Some(w) = r.watches.get(&from) else {
+            KIND_SCREEN_AUDIO | KIND_SLOT_AUDIO => {
+                let (slot, payload) = if data[0] == KIND_SCREEN_AUDIO {
+                    (0, payload)
+                } else {
+                    match payload.split_first() {
+                        Some((n, rest)) => (*n, rest),
+                        None => return,
+                    }
+                };
+                let id = StreamId { peer: from, slot };
+                let Some(w) = r.watches.get(&id) else {
                     return;
                 };
                 if gtag(w.group) != tag {
@@ -1440,11 +1568,7 @@ impl Inbound {
                 }
                 let g = w.group;
                 drop(r);
-                let key = TrackKey {
-                    peer: from.0,
-                    kind: TrackKind::Screen,
-                };
-                self.shared.push_audio(g, key, seq, payload);
+                self.shared.push_audio(g, id.track(), seq, payload);
             }
             KIND_REPORT => {
                 if call.is_some() && payload.len() >= 2 {
@@ -1475,7 +1599,9 @@ impl Inbound {
                 self.shared.push_audio(g, key, seq, payload);
             }
             KIND_KEYFRAME => {
-                if let Some(s) = &r.share
+                // Older versions don't say which: they only know the first.
+                let slot = payload.first().copied().unwrap_or(0);
+                if let Some(s) = r.shares.iter().find(|s| s.slot == slot)
                     && gtag(s.group) == tag
                     && s.viewers.lock().unwrap().contains_key(&from)
                 {
@@ -1497,7 +1623,14 @@ impl Inbound {
     }
 
     fn frame(&self, from: PeerId, data: Vec<u8>) {
-        if let Some(w) = self.routes.lock().unwrap().watches.get(&from) {
+        let Some(kind) = data.get(FRAME_HEADER - 1) else {
+            return;
+        };
+        let id = StreamId {
+            peer: from,
+            slot: kind >> 1,
+        };
+        if let Some(w) = self.routes.lock().unwrap().watches.get(&id) {
             w.stream.stats.received(data.len());
             if w.tx.try_send(data).is_err() {
                 w.stream.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1523,9 +1656,10 @@ pub struct Media {
     /// Delivers incoming voice and video straight from the network.
     pub inbound: Arc<Inbound>,
     call: Option<Call>,
-    share: Option<Outgoing>,
-    /// Watched shares (group and sharer), in the order started.
-    watches: Vec<(GroupId, PeerId)>,
+    /// Our own streams, all in the group whose call we are in.
+    outgoing: Vec<Outgoing>,
+    /// Watched streams, in the order started.
+    watches: Vec<(GroupId, StreamId)>,
     /// Speakers for the shares' sound when we are not in the call.
     watch_speaker: Option<Audio>,
     radio: Option<RadioPlayer>,
@@ -1567,7 +1701,7 @@ impl Media {
             internal,
             inbound,
             call: None,
-            share: None,
+            outgoing: Vec::new(),
             watches: Vec::new(),
             watch_speaker: None,
             radio: None,
@@ -1730,46 +1864,82 @@ impl Media {
 
     // ---- screen sharing ---------------------------------------------------
 
-    pub fn sharing(&self) -> Option<(GroupId, Quality, usize)> {
-        self.share
-            .as_ref()
-            .map(|s| (s.group, s.quality, s.viewers.lock().unwrap().len()))
+    /// The group we share in, if we do.
+    pub fn sharing(&self) -> Option<GroupId> {
+        self.outgoing.first().map(|s| s.group)
     }
 
-    /// Which share is running, to match [`Internal::ShareEnded`].
-    pub fn share_id(&self) -> Option<u64> {
-        self.share.as_ref().map(|s| s.id)
+    /// Our streams, by number.
+    pub fn shares(&self) -> Vec<ShareView> {
+        let mut all: Vec<ShareView> = self
+            .outgoing
+            .iter()
+            .map(|s| ShareView {
+                slot: s.slot,
+                name: s.info.name.clone(),
+                quality: s.quality,
+                viewers: s.info.viewers.lock().unwrap().len(),
+                since: s.since,
+            })
+            .collect();
+        all.sort_by_key(|s| s.slot);
+        all
     }
 
+    /// The number of the stream [`Internal::ShareEnded`] is about, if it
+    /// still runs.
+    pub fn share_slot(&self, id: u64) -> Option<u8> {
+        self.outgoing.iter().find(|s| s.id == id).map(|s| s.slot)
+    }
+
+    /// Starts one more stream. Returns its number and, if it has to go
+    /// without sound, why.
     pub fn start_share(
         &mut self,
         g: GroupId,
         source: zc_video::Source,
         quality: Quality,
-    ) -> AppResult<Option<String>> {
-        self.stop_share();
+    ) -> AppResult<(u8, Option<String>)> {
+        if self.sharing().is_some_and(|sg| sg != g) {
+            self.stop_share(None);
+        }
+        if self.outgoing.iter().any(|s| s.source == source) {
+            return Err("you are sharing that already".into());
+        }
+        let slot = (0..MAX_SHARES as u8)
+            .find(|n| self.outgoing.iter().all(|s| s.slot != *n))
+            .ok_or_else(|| format!("you are sharing {MAX_SHARES} things already"))?;
+        let mut name = zc_video::source_name(source);
+        let taken = |n: &str| self.outgoing.iter().any(|s| s.info.name == n);
+        if taken(&name) {
+            name = (2..)
+                .map(|i| format!("{name} {i}"))
+                .find(|n| !taken(n))
+                .expect("a free number");
+        }
         self.shares += 1;
         let id = self.shares;
         let internal = self.internal.clone();
-        let viewers: Arc<Mutex<HashMap<PeerId, Viewer>>> = Arc::default();
+        let viewers: Viewers = Arc::default();
         let v = viewers.clone();
         let tag = gtag(g);
         let mut seq: u32 = 0;
         let mut last_key = Instant::now() - KEYFRAME_INTERVAL;
         // Bitrate for the slowest viewer, in thousandths of the quality's;
         // [`pace_share`] keeps it up to date.
-        let link = self.shared.send_link.clone();
+        let link = Arc::new(SendLink::default());
         let nominal = quality.bitrate;
         link.nominal.store(nominal, Ordering::Relaxed);
         link.rate.store(1000, Ordering::Relaxed);
-        link.resets.store(0, Ordering::Relaxed);
         let link_for_frames = link.clone();
         let on_frame = move |f: zc_video::EncodedFrame| {
             seq = seq.wrapping_add(1);
             let mut b = Vec::with_capacity(FRAME_HEADER + f.data.len());
             b.extend_from_slice(&tag);
             b.extend_from_slice(&seq.to_le_bytes());
-            b.push(f.keyframe as u8);
+            // The stream's number goes above the keyframe bit: for the first
+            // stream the byte is what older versions expect.
+            b.push(f.keyframe as u8 | slot << 1);
             b.extend_from_slice(&f.data);
             let b = Bytes::from(b);
             let mut want_key = false;
@@ -1803,87 +1973,101 @@ impl Media {
             let _ = internal.send(Internal::ShareEnded { id, reason });
         };
         let share = zc_video::Share::start(source, quality, on_frame, on_end)?;
+        let info = Arc::new(OutInfo {
+            slot,
+            name,
+            preview: share.preview(),
+            stats: share.stats(),
+            link: link.clone(),
+            viewers: viewers.clone(),
+        });
         let pacing = tokio::spawn(pace_share(
             viewers.clone(),
             link,
             share.hold_handle(),
             nominal,
         ));
-        *self.shared.preview.lock().unwrap() = Some(share.preview());
-        *self.shared.share_stats.lock().unwrap() = Some(share.stats());
-        let (sound, no_sound) = match self.start_share_sound(g, source, viewers.clone()) {
-            Ok(s) => (s, None),
-            Err(e) => (None, Some(e)),
-        };
-        self.inbound.routes.lock().unwrap().share = Some(ShareRoute {
+        self.inbound.routes.lock().unwrap().shares.push(ShareRoute {
             group: g,
+            slot,
             keyframe: share.keyframe_handle(),
-            viewers: viewers.clone(),
+            viewers,
         });
-        self.share = Some(Outgoing {
+        self.shared.outs.lock().unwrap().push(info.clone());
+        let window = match source {
+            zc_video::Source::Window(w) => Some(w),
+            _ => None,
+        };
+        self.outgoing.push(Outgoing {
             id,
             group: g,
+            slot,
+            source,
+            app: window.and_then(zc_video::window_process),
+            sound: None,
+            sound_seq: Arc::default(),
             quality,
+            since: Instant::now(),
             share,
-            viewers,
+            info,
             pacing,
-            _sound: sound,
         });
-        Ok(no_sound)
+        let no_sound = self
+            .match_sound()
+            .into_iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, e)| e);
+        Ok((slot, no_sound))
     }
 
-    /// What the shared app (or, for a screen, everything but us) plays,
-    /// to every viewer. Sharing goes on silently if it can't start; the
-    /// error says why.
-    #[cfg(windows)]
-    fn start_share_sound(
-        &self,
-        g: GroupId,
-        source: zc_video::Source,
-        viewers: Arc<Mutex<HashMap<PeerId, Viewer>>>,
-    ) -> Result<Option<SystemSound>, String> {
-        use zc_voice::loopback::{SystemAudio, Target};
-        let target = match source {
-            zc_video::Source::Window(id) => Target::App(
-                zc_video::window_process(id).ok_or("can't tell which app owns that window")?,
-            ),
-            // The mic is already in the call; the PC's sound has no place
-            // beside a camera.
-            zc_video::Source::Camera(_) => return Ok(None),
-            _ => Target::AllButUs,
-        };
-        let node = self.node.clone();
-        let started = SystemAudio::start(target, move |seq, pkt| {
-            let b = audio_packet(KIND_SCREEN_AUDIO, g, seq, &pkt);
-            for p in viewers.lock().unwrap().keys() {
-                node.send_datagram(*p, b.clone());
+    /// Starts and stops the streams' sound to match [`sound_plan`], after
+    /// one started or ended. Sharing goes on silently where it can't start;
+    /// returns those, with the reason.
+    fn match_sound(&mut self) -> Vec<(u8, String)> {
+        let shares: Vec<_> = self.outgoing.iter().map(|s| (s.source, s.app)).collect();
+        let plan = sound_plan(&shares);
+        // Stop first: an app's sound may move from one stream to another.
+        for (s, want) in self.outgoing.iter_mut().zip(&plan) {
+            if s.sound.as_ref().map(|(from, _)| *from) != *want {
+                s.sound = None;
             }
-        });
-        started.map(Some).map_err(|e| e.to_string())
-    }
-
-    #[cfg(not(windows))]
-    fn start_share_sound(
-        &self,
-        _: GroupId,
-        _: zc_video::Source,
-        _: Arc<Mutex<HashMap<PeerId, Viewer>>>,
-    ) -> Result<Option<SystemSound>, String> {
-        Ok(None)
-    }
-
-    pub fn stop_share(&mut self) {
-        self.share = None;
-        self.inbound.routes.lock().unwrap().share = None;
-        *self.shared.share_stats.lock().unwrap() = None;
-        *self.shared.preview.lock().unwrap() = None;
-    }
-
-    pub fn add_viewer(&mut self, g: GroupId, peer: PeerId) {
-        let Some(s) = &self.share else { return };
-        if s.group != g {
-            return;
         }
+        let node = self.node.clone();
+        let mut silent = vec![];
+        for (s, want) in self.outgoing.iter_mut().zip(plan) {
+            let Some(from) = want.filter(|_| s.sound.is_none()) else {
+                continue;
+            };
+            match start_sound(&node, s, from) {
+                Ok(sound) => s.sound = Some((from, sound)),
+                Err(e) => silent.push((s.slot, e)),
+            }
+        }
+        silent
+    }
+
+    /// Stops one of our streams, or all of them.
+    pub fn stop_share(&mut self, only: Option<u8>) {
+        let gone = |slot: u8| only.is_none_or(|o| o == slot);
+        self.outgoing.retain(|s| !gone(s.slot));
+        self.inbound
+            .routes
+            .lock()
+            .unwrap()
+            .shares
+            .retain(|s| !gone(s.slot));
+        self.shared.outs.lock().unwrap().retain(|o| !gone(o.slot));
+        self.match_sound();
+    }
+
+    pub fn add_viewer(&mut self, g: GroupId, peer: PeerId, slot: u8) {
+        let Some(s) = self
+            .outgoing
+            .iter()
+            .find(|s| s.group == g && s.slot == slot)
+        else {
+            return;
+        };
         let (tx, mut rx) = mpsc::channel::<Bytes>(VIEWER_QUEUE);
         let node = self.node.clone();
         let flight = Arc::new(Flight::default());
@@ -1906,7 +2090,7 @@ impl Media {
                 }
             }
         });
-        s.viewers.lock().unwrap().insert(
+        s.info.viewers.lock().unwrap().insert(
             peer,
             Viewer {
                 tx,
@@ -1918,27 +2102,33 @@ impl Media {
         s.share.request_keyframe();
     }
 
-    /// Stops sending our screen to `peer`; whether they were watching.
-    pub fn remove_viewer(&mut self, peer: PeerId) -> bool {
-        self.share
-            .as_ref()
-            .is_some_and(|s| s.viewers.lock().unwrap().remove(&peer).is_some())
+    /// Stops sending `peer` one of our streams, or all of them; whether they
+    /// were watching.
+    pub fn remove_viewer(&mut self, peer: PeerId, only: Option<u8>) -> bool {
+        let mut any = false;
+        for s in &self.outgoing {
+            if only.is_none_or(|o| o == s.slot) {
+                any |= s.info.viewers.lock().unwrap().remove(&peer).is_some();
+            }
+        }
+        any
     }
 
     /// The first share watched.
-    pub fn watching(&self) -> Option<(GroupId, PeerId)> {
+    pub fn watching(&self) -> Option<(GroupId, StreamId)> {
         self.watches.first().copied()
     }
 
     /// Every share watched, in the order started.
-    pub fn watching_all(&self) -> Vec<(GroupId, PeerId)> {
+    pub fn watching_all(&self) -> Vec<(GroupId, StreamId)> {
         self.watches.clone()
     }
 
     /// Adds a share to those watched. They are all in one group: watching
     /// elsewhere stops the others.
-    pub fn watch(&mut self, g: GroupId, peer: PeerId) -> AppResult<()> {
-        if self.watches.contains(&(g, peer)) {
+    pub fn watch(&mut self, g: GroupId, id: impl Into<StreamId>) -> AppResult<()> {
+        let id = id.into();
+        if self.watches.contains(&(g, id)) {
             return Ok(());
         }
         if self.watches.iter().any(|w| w.0 != g) {
@@ -1951,7 +2141,7 @@ impl Media {
         // Room for a burst: a frame dropped here costs a freeze until the
         // next keyframe.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE);
-        let stream = Arc::new(Stream::new(peer));
+        let stream = Arc::new(Stream::new(id));
         self.shared.streams.lock().unwrap().push(stream.clone());
         let shared = self.shared.clone();
         let node = self.node.clone();
@@ -1961,14 +2151,14 @@ impl Media {
             .name("zc-video-decoder".into())
             .spawn(move || decode_loop(rx, shared, decoding, node, tag));
         self.inbound.routes.lock().unwrap().watches.insert(
-            peer,
+            id,
             WatchRoute {
                 group: g,
                 tx,
                 stream,
             },
         );
-        self.watches.push((g, peer));
+        self.watches.push((g, id));
         self.ensure_watch_speaker();
         Ok(())
     }
@@ -1989,24 +2179,35 @@ impl Media {
         }
     }
 
-    /// Stops watching `peer`'s share; whether we were.
-    pub fn stop_watch_of(&mut self, peer: PeerId) -> bool {
-        let Some(at) = self.watches.iter().position(|w| w.1 == peer) else {
+    /// Stops watching one stream; whether we were.
+    pub fn stop_watch_of(&mut self, id: StreamId) -> bool {
+        let Some(at) = self.watches.iter().position(|w| w.1 == id) else {
             return false;
         };
-        self.inbound.routes.lock().unwrap().watches.remove(&peer);
+        self.inbound.routes.lock().unwrap().watches.remove(&id);
         self.watches.remove(at);
-        self.shared.drop_stream(peer);
+        self.shared.drop_stream(id);
         if self.watches.is_empty() && self.watch_speaker.take().is_some() {
             self.shared.detach();
         }
         true
     }
 
+    /// Stops watching everything `peer` sends in `g`; whether we were.
+    pub fn stop_watch_peer(&mut self, g: GroupId, peer: PeerId) -> bool {
+        let mut any = false;
+        for (wg, id) in self.watching_all() {
+            if wg == g && id.peer == peer {
+                any |= self.stop_watch_of(id);
+            }
+        }
+        any
+    }
+
     /// Stops watching every share.
     pub fn stop_watch(&mut self) {
-        for (_, peer) in self.watching_all() {
-            self.stop_watch_of(peer);
+        for (_, id) in self.watching_all() {
+            self.stop_watch_of(id);
         }
     }
 
@@ -2126,16 +2327,52 @@ impl Media {
 
     /// Files slow down while we talk, share or watch (if the user wants).
     pub fn update_busy(&self) {
-        let busy = self.call_group().is_some() || self.share.is_some() || !self.watches.is_empty();
+        let busy =
+            self.call_group().is_some() || !self.outgoing.is_empty() || !self.watches.is_empty();
         self.transfers.set_busy(busy);
     }
 }
 
-fn keyframe_request(tag: [u8; 4]) -> Bytes {
+fn keyframe_request(tag: [u8; 4], slot: u8) -> Bytes {
     let mut b = vec![KIND_KEYFRAME];
     b.extend_from_slice(&tag);
     b.extend_from_slice(&0u32.to_le_bytes());
+    b.push(slot);
     Bytes::from(b)
+}
+
+/// Captures the sound for one of our streams and sends it to its viewers.
+#[cfg(windows)]
+fn start_sound(node: &Node, s: &Outgoing, from: SoundFrom) -> Result<SystemSound, String> {
+    use zc_voice::loopback::{SystemAudio, Target};
+    let target = match from {
+        SoundFrom::All => Target::AllButUs,
+        SoundFrom::App(pid) => Target::App(pid),
+    };
+    let (node, g, slot) = (node.clone(), s.group, s.slot);
+    let (viewers, next) = (s.info.viewers.clone(), s.sound_seq.clone());
+    let base = next.load(Ordering::Relaxed);
+    SystemAudio::start(target, move |seq, pkt| {
+        let seq = base.wrapping_add(seq);
+        next.store(seq.wrapping_add(1), Ordering::Relaxed);
+        let b = if slot == 0 {
+            audio_packet(KIND_SCREEN_AUDIO, g, seq, &pkt)
+        } else {
+            let mut numbered = Vec::with_capacity(1 + pkt.len());
+            numbered.push(slot);
+            numbered.extend_from_slice(&pkt);
+            audio_packet(KIND_SLOT_AUDIO, g, seq, &numbered)
+        };
+        for p in viewers.lock().unwrap().keys() {
+            node.send_datagram(*p, b.clone());
+        }
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn start_sound(_: &Node, _: &Outgoing, _: SoundFrom) -> Result<SystemSound, String> {
+    Err("streams have sound only on Windows".into())
 }
 
 /// Evens out when decoded frames are shown. Frames that arrive bunched
@@ -2227,7 +2464,7 @@ fn decode_loop(
     node: Node,
     tag: [u8; 4],
 ) {
-    let peer = stream.peer;
+    let StreamId { peer, slot } = stream.id;
     let Ok(mut decoder) = zc_video::VideoDecoder::new() else {
         return;
     };
@@ -2236,7 +2473,7 @@ fn decode_loop(
     let mut last_request: Option<Instant> = None;
     let ask_keyframe = |last: &mut Option<Instant>| {
         if last.is_none_or(|t| t.elapsed() >= KEYFRAME_INTERVAL) {
-            node.send_datagram(peer, keyframe_request(tag));
+            node.send_datagram(peer, keyframe_request(tag, slot));
             *last = Some(Instant::now());
         }
     };
@@ -2258,7 +2495,7 @@ fn decode_loop(
         if expected.is_some_and(|e| seq < e) {
             continue;
         }
-        pending.insert(seq, (data[8] == 1, data[FRAME_HEADER..].to_vec()));
+        pending.insert(seq, (data[8] & 1 == 1, data[FRAME_HEADER..].to_vec()));
         loop {
             let Some(e) = expected else {
                 // Start (or restart) at a keyframe.
@@ -2343,6 +2580,43 @@ fn cues() -> &'static [Option<Arc<Vec<f32>>>; 3] {
 #[cfg(test)]
 mod voice_packet_tests {
     use super::*;
+
+    #[test]
+    fn stream_ids_read_back() {
+        let peer = PeerId([7; 32]);
+        for slot in [0, 2] {
+            let id = StreamId { peer, slot };
+            assert_eq!(id.to_string().parse(), Ok(id));
+        }
+        // The first stream is written as older versions write a member.
+        assert_eq!(StreamId::from(peer).to_string(), peer.to_string());
+        assert!("nobody/1".parse::<StreamId>().is_err());
+    }
+
+    #[test]
+    fn no_sound_goes_out_twice() {
+        use zc_video::Source::*;
+        let app = |n| Some(SoundFrom::App(n));
+        // Two apps and a camera: each app its own sound.
+        assert_eq!(
+            sound_plan(&[
+                (Window(1), Some(10)),
+                (Camera(0), None),
+                (Window(2), Some(20))
+            ]),
+            [app(10), None, app(20)]
+        );
+        // Two windows of one app: once.
+        assert_eq!(
+            sound_plan(&[(Window(1), Some(10)), (Window(2), Some(10))]),
+            [app(10), None]
+        );
+        // A screen has everything, also when it comes last.
+        assert_eq!(
+            sound_plan(&[(Window(1), Some(10)), (Screen(1), None), (Screen(2), None)]),
+            [None, Some(SoundFrom::All), None]
+        );
+    }
 
     fn img() -> zc_video::Image {
         zc_video::Image {

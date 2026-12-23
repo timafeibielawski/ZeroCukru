@@ -56,6 +56,7 @@ pub struct MyVoice {
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamOut {
+    pub name: String,
     pub height: u64,
     pub fps: f64,
     pub bitrate_mbit: f64,
@@ -92,7 +93,7 @@ pub struct Stats {
     pub peers: Vec<PeerStat>,
     pub speakers: Vec<SpeakerStat>,
     pub voice: MyVoice,
-    pub stream_out: Option<StreamOut>,
+    pub streams_out: Vec<StreamOut>,
     pub stream_in: Option<StreamIn>,
     pub totals: Totals,
 }
@@ -223,10 +224,11 @@ impl Stats {
                 s.name, s.delay_ms, s.played, s.fec, s.dred, s.concealed
             );
         }
-        if let Some(s) = &self.stream_out {
+        for s in &self.streams_out {
             let _ = writeln!(
                 o,
-                "my stream: {}p {:.0} fps {:.1} Mbit/s, {}, {:.0} dropped/s, {} late, {}, {} viewers",
+                "my stream ({}): {}p {:.0} fps {:.1} Mbit/s, {}, {:.0} dropped/s, {} late, {}, {} viewers",
+                s.name,
                 s.height,
                 s.fps,
                 s.bitrate_mbit,

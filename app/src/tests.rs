@@ -463,8 +463,14 @@ async fn frames_skip_the_event_loop() {
     drop(held);
 }
 
-/// Sends Bob one frame from `from` and waits until it is counted.
+/// Sends `to` one frame of `from`'s first stream and waits until it is
+/// counted.
 async fn send_frame_to(from: &Peer, to: &Peer, seq: u32) {
+    send_slot_frame(from, to, seq, 0).await;
+}
+
+/// The same for one of `from`'s streams.
+async fn send_slot_frame(from: &Peer, to: &Peer, seq: u32, slot: u8) {
     let to_id = to.app.lock().await.peer_id();
     let (from_id, g, node) = {
         let mut app = from.app.lock().await;
@@ -473,14 +479,16 @@ async fn send_frame_to(from: &Peer, to: &Peer, seq: u32) {
         (id, g.unwrap(), node)
     };
     let shared = to.app.lock().await.test_parts().2.shared.clone();
-    let before = shared.frames_received_of(from_id);
-    drop(
-        node.send_frame(to_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
-            .await
-            .unwrap(),
-    );
+    let id = crate::media::StreamId {
+        peer: from_id,
+        slot,
+    };
+    let before = shared.frames_received_of(id);
+    let mut packet = crate::media::frame_packet(g, seq, &[0u8; 2000]);
+    packet[8] |= slot << 1;
+    drop(node.send_frame(to_id, &packet).await.unwrap());
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while shared.frames_received_of(from_id) == before {
+    while shared.frames_received_of(id) == before {
         assert!(
             std::time::Instant::now() < deadline,
             "frame {seq} from {from_id} didn't arrive (bob {to_id}, {:?})",
@@ -549,6 +557,139 @@ async fn one_sharer_stopping_leaves_the_other_watched() {
     })
     .await;
     send_frame_to(&carol, &bob, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_member_can_stream_several_things() {
+    let (alice, bob, _carol) = watching_two().await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let names = |s: &crate::app::Snapshot| -> Vec<(String, Option<String>)> {
+        let a = s.members.iter().find(|m| m.key == alice_id.0).unwrap();
+        a.streams
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone()))
+            .collect()
+    };
+    let (first, second) = (alice_id.to_string(), format!("{alice_id}/1"));
+    alice
+        .app
+        .lock()
+        .await
+        .test_send_streams(&[(0, "Chrome"), (1, "Cam\nera"), (9, "bogus")]);
+    // Names are cleaned, and nobody has a tenth stream.
+    bob.until("bob sees both of alice's streams", |s| {
+        names(s)
+            == [
+                (first.clone(), Some("Chrome".into())),
+                (second.clone(), Some("Camera".into())),
+            ]
+    })
+    .await;
+    {
+        let mut app = bob.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        let id: crate::media::StreamId = second.parse().unwrap();
+        media.watch(g.unwrap(), id).unwrap();
+    }
+    // Each frame reaches its own stream only.
+    let shared = bob.app.lock().await.test_parts().2.shared.clone();
+    send_slot_frame(&alice, &bob, 1, 1).await;
+    assert_eq!(shared.frames_received_of(alice_id), 0);
+    send_slot_frame(&alice, &bob, 1, 0).await;
+
+    // The first one ending leaves the second on.
+    alice.app.lock().await.test_send_streams(&[(1, "Camera")]);
+    bob.until("only alice's second stream is left", |s| {
+        names(s) == [(second.clone(), Some("Camera".into()))]
+            && !s.watches.iter().any(|w| w.1 == first)
+            && s.watches.iter().any(|w| w.1 == second)
+    })
+    .await;
+    send_slot_frame(&alice, &bob, 2, 1).await;
+}
+
+/// Two real captures, a screen and a window, from one app to another over
+/// QUIC, decoded there; stopping one leaves the other running.
+/// `cargo test -p zerocukru --lib two_live_streams -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn two_live_streams_from_one_member() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    alice.cmd("/voice").await;
+    bob.cmd("/voice").await;
+    let window = zc_video::sources()
+        .into_iter()
+        .find_map(|s| match s.source {
+            zc_video::Source::Window(id) => Some(id),
+            _ => None,
+        })
+        .expect("open a window first");
+    println!("{:?}", alice.cmd("/share").await);
+    println!("{:?}", alice.cmd(&format!("/share window {window}")).await);
+    let err = alice.cmd_err(&format!("/share window {window}")).await;
+    assert!(err.contains("already"), "{err}");
+    let id = alice.app.lock().await.peer_id();
+    bob.until("bob sees two streams", |s| {
+        s.members.iter().any(|m| m.streams.len() == 2)
+    })
+    .await;
+    bob.cmd(&format!("/watch {id}")).await;
+    bob.cmd(&format!("/watch {id}/1")).await;
+    alice
+        .until("alice counts bob on both", |s| {
+            s.sharing.iter().map(|s| s.viewers).eq([1, 1])
+        })
+        .await;
+    let shared = bob.app.lock().await.test_parts().2.shared.clone();
+    let second = crate::media::StreamId { peer: id, slot: 1 };
+    let shown = |s: crate::media::StreamId| shared.video_of(s).map(|(n, i)| (n, i.width, i.height));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while shown(id.into()).is_none() || shown(second).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no picture: {:?} {:?}",
+            shown(id.into()),
+            shown(second)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("first {:?}, second {:?}", shown(id.into()), shown(second));
+    alice.cmd("/unshare 0").await;
+    bob.until("only the window is left", |s| {
+        s.watches.len() == 1 && s.watches[0].1 == second.to_string()
+    })
+    .await;
+    // A new viewer's keyframe still gets through on the later stream.
+    bob.cmd("/unwatch").await;
+    bob.cmd(&format!("/watch {second}")).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while shown(second).is_none() {
+        assert!(std::time::Instant::now() < deadline, "no picture again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The free number is used again, as older versions need.
+    alice.cmd("/share").await;
+    let slots: Vec<u8> = alice
+        .app
+        .lock()
+        .await
+        .snapshot()
+        .sharing
+        .iter()
+        .map(|s| s.slot)
+        .collect();
+    assert_eq!(slots, [0, 1]);
+    alice.cmd("/voice off").await;
+    assert!(alice.app.lock().await.snapshot().sharing.is_empty());
+    bob.until("nothing is left", |s| {
+        s.watches.is_empty() && s.members.iter().all(|m| m.streams.is_empty())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -702,7 +843,7 @@ async fn viewer_fps() {
     let out = alice.cmd(&format!("/share {source}")).await;
     println!("{out:?}");
     bob.until("bob sees the share", |s| {
-        s.members.iter().any(|m| m.sharing.is_some())
+        s.members.iter().any(|m| !m.streams.is_empty())
     })
     .await;
     bob.cmd(&format!("/watch {alice_id}")).await;

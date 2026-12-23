@@ -106,7 +106,7 @@ pub fn sources() -> Vec<SourceInfo> {
             out.push(SourceInfo {
                 source: Source::Window(id),
                 title,
-                detail: w.app_name().unwrap_or_default(),
+                detail: app_name(&w.app_name().unwrap_or_default()),
                 width,
                 height,
             });
@@ -115,8 +115,33 @@ pub fn sources() -> Vec<SourceInfo> {
     out
 }
 
-/// Webcams that can be shared. Not part of [`sources`]: a camera has its own
-/// button.
+/// An app that doesn't say its name comes as the path of its file, which
+/// can hold the user's name: only the file's own name is kept.
+fn app_name(detail: &str) -> String {
+    let file = detail.rsplit(['\\', '/']).next().unwrap_or(detail);
+    let cut = file.len().saturating_sub(4);
+    match file.get(cut..) {
+        Some(end) if end.eq_ignore_ascii_case(".exe") => file[..cut].to_string(),
+        _ => file.to_string(),
+    }
+}
+
+/// What viewers see a stream called: the app of a window (never its title,
+/// which can be private), "Screen 1" or "Camera".
+pub fn source_name(source: Source) -> String {
+    let found = || sources().into_iter().find(|s| s.source == source);
+    let name = match source {
+        Source::Camera(_) => return "Camera".into(),
+        Source::MainScreen => return "Screen".into(),
+        Source::Screen(_) => found().map(|s| s.title.trim_end_matches(" (main)").to_string()),
+        Source::Window(_) => found().map(|s| s.detail),
+    };
+    name.filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Window".into())
+}
+
+/// Webcams that can be shared. Not part of [`sources`]: looking for them is
+/// slower.
 pub fn cameras() -> Vec<SourceInfo> {
     #[cfg(windows)]
     let names = camera::names();
@@ -138,14 +163,16 @@ pub fn cameras() -> Vec<SourceInfo> {
 /// something asks for them, so a hidden preview costs nothing.
 #[derive(Default)]
 pub struct Preview {
-    wanted: AtomicBool,
+    /// When it was last asked for.
+    wanted: Mutex<Option<Instant>>,
     counter: AtomicU64,
     frame: Mutex<Option<(u64, Arc<Image>)>>,
 }
 
 impl Preview {
+    /// Asks for frames for the next second; keep asking while it is shown.
     pub fn set_wanted(&self, on: bool) {
-        self.wanted.store(on, Ordering::Relaxed);
+        *self.wanted.lock().unwrap() = on.then(Instant::now);
     }
 
     /// The newest preview frame, with a number that changes with each one.
@@ -154,7 +181,8 @@ impl Preview {
     }
 
     fn wanted(&self) -> bool {
-        self.wanted.load(Ordering::Relaxed)
+        let asked = *self.wanted.lock().unwrap();
+        asked.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
     }
 
     fn put(&self, img: Image) {
@@ -1553,6 +1581,14 @@ mod tests {
             frames.load(Ordering::Relaxed) > before,
             "keyframe not re-sent"
         );
+    }
+
+    #[test]
+    fn a_stream_name_never_shows_a_path() {
+        assert_eq!(app_name(r"C:\Users\tim\game\Doom.exe"), "Doom");
+        assert_eq!(app_name("Google Chrome"), "Google Chrome");
+        assert_eq!(app_name("Żółw"), "Żółw");
+        assert_eq!(app_name(""), "");
     }
 
     #[test]

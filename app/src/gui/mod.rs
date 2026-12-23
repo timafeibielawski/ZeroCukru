@@ -66,13 +66,10 @@ enum Dialog {
         pass: String,
         sure: bool,
     },
+    /// What to stream: windows, screens and cameras, several at once.
     Share {
         sources: Vec<zc_video::SourceInfo>,
-        pick: Option<usize>,
-        /// Only people in the call may watch.
-        private: bool,
-        /// Cameras instead of screens and windows.
-        camera: bool,
+        picked: Vec<zc_video::Source>,
     },
     /// One name, sent as `command <name>` (new or renamed channel).
     Text {
@@ -228,8 +225,6 @@ pub struct Gui {
     status: Option<(String, bool)>,
     input: String,
     tab: Tab,
-    /// The last "who can watch" choice for sharing: call only.
-    share_private: bool,
     /// The group list drops down from the group's name.
     groups_open: bool,
     /// Where the idle player's logo is, and where it is going.
@@ -279,8 +274,8 @@ pub struct Gui {
     dialog: Option<Dialog>,
     /// Each watched stream's newest picture, by member id.
     videos: std::collections::HashMap<String, (u64, TextureHandle)>,
-    /// Our own stream, as the preview shows it.
-    preview_tex: Option<(u64, TextureHandle)>,
+    /// Our own streams, as their previews show them, by number.
+    preview_tex: std::collections::HashMap<u8, (u64, TextureHandle)>,
     /// Pictures from the chat by file id, and the order they were made in.
     thumbs: std::collections::HashMap<String, Thumb>,
     thumb_order: Vec<String>,
@@ -512,7 +507,6 @@ impl Gui {
             status: None,
             input: String::new(),
             tab: Tab::Chat,
-            share_private: false,
             groups_open: false,
             bounce: (egui::Pos2::ZERO, Vec2::ZERO),
             tuned: None,
@@ -538,7 +532,7 @@ impl Gui {
             side_pad: 0.0,
             dialog: None,
             videos: Default::default(),
-            preview_tex: None,
+            preview_tex: Default::default(),
             thumbs: Default::default(),
             thumb_order: Vec::new(),
             thumb_tx,
@@ -635,7 +629,7 @@ impl Gui {
         // A found update downloads and goes in by itself, but never cuts
         // anyone off mid-call or mid-stream.
         let busy = self.snapshot.in_call
-            || self.snapshot.sharing.is_some()
+            || !self.snapshot.sharing.is_empty()
             || self.snapshot.watching.is_some();
         match &self.update {
             Update::Found(r) if !busy => self.apply_update(ctx, r.clone()),
@@ -928,7 +922,7 @@ impl Gui {
         self.status = None;
         self.videos.clear();
         self.pips.clear();
-        self.preview_tex = None;
+        self.preview_tex.clear();
         self.fullscreen = false;
         self.snapshot = Snapshot::default();
     }
@@ -1597,50 +1591,29 @@ impl Gui {
                         }
                         let in_group = self.snapshot.current.is_some();
                         ui.add_space(if compact { 6.0 } else { 14.0 });
-                        match self.snapshot.sharing.clone() {
-                            Some((q, _)) => {
-                                let text = if compact { "Stop" } else { "Stop sharing" };
-                                if theme::stop_button(ui, theme::with_icon(icon::STOP, text))
-                                    .on_hover_text(format!("Sharing at {q}"))
-                                    .clicked()
-                                {
-                                    self.command("/unshare");
-                                }
-                            }
-                            None => {
-                                if theme::primary(
-                                    ui,
-                                    in_group && self.snapshot.in_call,
-                                    label(icon::SCREEN, "Share screen"),
-                                    0.0,
-                                )
-                                .on_hover_text(if self.snapshot.in_call {
-                                    "A whole screen, or one window or app"
-                                } else {
-                                    "Join the voice call to share your screen"
-                                })
-                                .on_disabled_hover_text("Join the voice call to share your screen")
-                                .clicked()
-                                {
-                                    self.dialog = Some(share_dialog(self.share_private));
-                                }
-                                if theme::primary(
-                                    ui,
-                                    in_group && self.snapshot.in_call,
-                                    label(icon::CAMERA, "Camera"),
-                                    0.0,
-                                )
-                                .on_hover_text(if self.snapshot.in_call {
-                                    "Stream your camera to the call"
-                                } else {
-                                    "Join the voice call to stream your camera"
-                                })
-                                .on_disabled_hover_text("Join the voice call to stream your camera")
-                                .clicked()
-                                {
-                                    self.dialog = Some(camera_dialog(self.share_private));
-                                }
-                            }
+                        let live = self.snapshot.sharing.len();
+                        let room = zerocukru::media::MAX_SHARES - live;
+                        let in_call = in_group && self.snapshot.in_call;
+                        if theme::primary(
+                            ui,
+                            in_call && room > 0,
+                            label(icon::SCREEN, SHARE),
+                            0.0,
+                        )
+                        .on_hover_text("Stream a window, a screen or a camera to the call")
+                        .on_disabled_hover_text(if in_call {
+                            "You are streaming 3 things already"
+                        } else {
+                            "Join the voice call to share"
+                        })
+                        .clicked()
+                        {
+                            self.dialog = Some(share_dialog());
+                        }
+                        if live > 0 {
+                            let button = theme::stop_button(ui, live_label(live))
+                                .on_hover_text("What you stream now");
+                            self.live_menu(&button);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(self.side_pad);
@@ -1778,7 +1751,7 @@ impl Gui {
             g.size().x + pad
         };
         let avail = ui.available_width() - 2.0 * self.side_pad;
-        let sharing = self.snapshot.sharing.is_some();
+        let live = self.snapshot.sharing.len();
         let update = match &self.update {
             Update::Found(r) | Update::Ready(r, _) => btn(theme::with_icon(
                 icon::DOWNLOAD,
@@ -1810,14 +1783,8 @@ impl Gui {
                 + btn(l(icon::ADD, "New group"))
                 + btn(l(icon::LINK, "Join"))
                 + if compact { 6.0 } else { 14.0 }
-                + if sharing {
-                    btn(theme::with_icon(
-                        icon::STOP,
-                        if compact { "Stop" } else { "Stop sharing" },
-                    ))
-                } else {
-                    btn(l(icon::SCREEN, "Share screen")) + btn(l(icon::CAMERA, "Camera"))
-                };
+                + btn(l(icon::SCREEN, SHARE))
+                + if live > 0 { btn(live_label(live)) } else { 0.0 };
             let me = if name {
                 theme::with_icon(icon::CONTACT, &self.snapshot.me)
             } else {
@@ -2653,12 +2620,73 @@ impl Gui {
             .or_else(|| watches.first().map(|w| w.1.clone()))
     }
 
-    fn peer_of(&self, id: &str) -> Option<zc_core::PeerId> {
+    /// What we stream now, each with a small picture and its own stop.
+    fn live_menu(&mut self, button: &egui::Response) {
+        #[cfg(test)]
+        if std::env::var("ZC_SHOT_LIVE").is_ok() {
+            egui::Popup::open_id(&button.ctx, egui::Popup::default_response_id(button));
+        }
+        egui::Popup::menu(button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.live_list(ui));
+    }
+
+    fn live_list(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(330.0);
+        // A menu's own buttons have no padding.
+        ui.spacing_mut().button_padding = Vec2::new(12.0, 5.0);
+        let streams = self.snapshot.sharing.clone();
+        for s in &streams {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(112.0, 63.0), Sense::hover());
+                ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+                let mut v = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                v.centered_and_justified(|ui| self.draw_preview(ui, s.slot, r.size()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::stop_button(ui, "Stop").clicked() {
+                        self.command(format!("/unshare {}", s.slot));
+                    }
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        let name = s.name.as_deref().unwrap_or("Stream");
+                        ui.add(
+                            egui::Label::new(RichText::new(name).color(theme::HEADING)).truncate(),
+                        );
+                        let line = format!("{} \u{00B7} {} watching", s.quality, s.viewers);
+                        ui.add(
+                            egui::Label::new(RichText::new(line).small().color(theme::MUTED))
+                                .truncate(),
+                        );
+                    });
+                });
+            });
+            ui.add_space(4.0);
+        }
+        if streams.len() > 1 && theme::stop_button(ui, "Stop all").clicked() {
+            self.command("/unshare");
+        }
+        if streams.is_empty() {
+            ui.close();
+        }
+    }
+
+    /// A stream someone in the group sends, and whose it is.
+    fn find_stream(
+        &self,
+        id: &str,
+    ) -> Option<(&zerocukru::app::MemberView, &zerocukru::app::StreamView)> {
         self.snapshot
             .members
             .iter()
-            .find(|m| m.id == id)
-            .map(|m| zc_core::PeerId(m.key))
+            .find_map(|m| Some((m, m.streams.iter().find(|s| s.id == id)?)))
+    }
+
+    /// Every stream we could watch, the earliest first.
+    fn on_air(&self) -> Vec<&zerocukru::app::StreamView> {
+        let others = self.snapshot.members.iter().filter(|m| !m.me);
+        let mut live: Vec<_> = others.flat_map(|m| &m.streams).collect();
+        live.sort_by_key(|s| s.since);
+        live
     }
 
     /// The player: the stream on the TV, else our own, else static (or a
@@ -2667,30 +2695,34 @@ impl Gui {
     fn player(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let tv_off = self.tv_off;
         let on_tv = self.tv_stream();
-        let sharing = self.snapshot.sharing.clone();
+        let own = self.snapshot.sharing.first().cloned();
         let popped = !self.pips.is_empty();
-        let member = |pick: &dyn Fn(&zerocukru::app::MemberView) -> bool| {
-            self.snapshot.members.iter().find(|m| pick(m)).cloned()
+        let on = match &on_tv {
+            Some((_, id)) => self.find_stream(id).map(|(_, s)| s.clone()),
+            None => own.clone(),
         };
-        let streamer = match (&on_tv, &sharing) {
-            (Some((_, id)), _) => member(&|m| m.id == *id),
-            (None, Some(_)) => member(&|m| m.me),
-            (None, None) => None,
-        };
-        let (title, viewers) = if tv_off {
-            ("Off".to_string(), None)
-        } else {
-            match (&on_tv, &sharing) {
-                (Some((name, _)), _) => (
-                    format!("Live \u{2014} {name}"),
-                    streamer.as_ref().and_then(|m| m.viewers),
-                ),
-                (None, Some((_, v))) => (format!("Live \u{2014} {}", self.snapshot.me), Some(*v)),
-                (None, None) if popped => ("Picture-in-picture".to_string(), None),
-                (None, None) => ("Off air".to_string(), None),
+        let title = if tv_off {
+            "Off".to_string()
+        } else if let Some((name, id)) = &on_tv {
+            // Which of theirs, when they send several.
+            let of = self.find_stream(id).and_then(|(m, s)| {
+                let at = m.streams.iter().position(|o| o.id == s.id)? + 1;
+                let n = m.streams.len();
+                (n > 1).then(|| format!(" ({at} of {n})"))
+            });
+            format!("Live \u{2014} {name}{}", of.unwrap_or_default())
+        } else if let Some(s) = &own {
+            match &s.name {
+                Some(name) => format!("Live \u{2014} {}: {name}", self.snapshot.me),
+                None => format!("Live \u{2014} {}", self.snapshot.me),
             }
+        } else if popped {
+            "Picture-in-picture".to_string()
+        } else {
+            "Off air".to_string()
         };
-        let live = !tv_off && (on_tv.is_some() || sharing.is_some() || popped);
+        let viewers = on.as_ref().filter(|_| !tv_off).map(|s| s.viewers);
+        let live = !tv_off && (on_tv.is_some() || own.is_some() || popped);
         // The frame never depends on the source: the control row's room is
         // always kept, and the screen is exactly 16:9, so a 1080p or 720p
         // stream fills it; the frame hugs it (narrower when the room is
@@ -2745,11 +2777,7 @@ impl Gui {
                             .size(16.0)
                             .color(theme::HEADING),
                     );
-                    theme::viewer_eye(ui, 14.0).on_hover_text(if v == 1 {
-                        "1 person watching".to_string()
-                    } else {
-                        format!("{v} people watching")
-                    });
+                    theme::viewer_eye(ui, 14.0).on_hover_text(watching_count(v));
                 }
             });
         });
@@ -2772,10 +2800,7 @@ impl Gui {
         let watch_id = on_tv.as_ref().map(|w| w.1.clone());
         if watch_id != self.last_watch {
             let label = match &watch_id {
-                Some(id) => match self.channel_of(id) {
-                    Some(n) => format!("CH {n:02}"),
-                    None => "CH --".into(),
-                },
+                Some(id) => self.channel_of(id).unwrap_or_else(|| "CH --".into()),
                 None => "OFF".into(),
             };
             self.tuned = Some((std::time::Instant::now(), label));
@@ -2783,18 +2808,18 @@ impl Gui {
         }
         let shown = if tv_off {
             // Off: the screensaver, the logo drifting about.
-            self.preview_tex = None;
+            self.preview_tex.clear();
             theme::bouncing_logo(&mut v, video.shrink(4.0), &mut self.bounce);
             theme::crt_idle(&ui.painter_at(video), video, time);
             false
         } else if let Some((name, id)) = &on_tv {
             v.centered_and_justified(|ui| self.draw_stream(ui, id, name, video.size()));
             true
-        } else if sharing.is_some() {
-            v.centered_and_justified(|ui| self.draw_preview(ui, video.size()));
+        } else if let Some(s) = &own {
+            v.centered_and_justified(|ui| self.draw_preview(ui, s.slot, video.size()));
             true
         } else if popped {
-            self.preview_tex = None;
+            self.preview_tex.clear();
             v.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new(
@@ -2807,18 +2832,14 @@ impl Gui {
             false
         } else {
             // On with nothing tuned in: interference.
-            self.preview_tex = None;
+            self.preview_tex.clear();
             theme::interference(&ui.painter_at(video), video, time);
             ui.ctx().request_repaint_after(Duration::from_millis(33));
             false
         };
         // The VCR counter: how long this stream has been on.
         if shown {
-            let secs = streamer
-                .as_ref()
-                .and_then(|m| m.live_since)
-                .map(|at| at.elapsed().as_secs())
-                .unwrap_or(0);
+            let secs = on.as_ref().map_or(0, |s| s.since.elapsed().as_secs());
             theme::tape_counter(&ui.painter_at(video), video, Some(secs), time);
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -2893,14 +2914,20 @@ impl Gui {
         egui::pos2(x + 66.0, top + 50.0)
     }
 
-    /// Each other member's channel number on the remote, from 1.
-    fn channel_of(&self, id: &str) -> Option<usize> {
-        self.snapshot
-            .members
-            .iter()
-            .filter(|m| !m.me)
-            .position(|m| m.id == id)
-            .map(|i| i + 1)
+    /// A stream's channel: its sender's place among the other members, from
+    /// 1, and which of their streams it is when they send several.
+    fn channel_of(&self, id: &str) -> Option<String> {
+        let others = self.snapshot.members.iter().filter(|m| !m.me);
+        for (i, m) in others.enumerate() {
+            if let Some(at) = m.streams.iter().position(|s| s.id == id) {
+                return Some(if m.streams.len() > 1 {
+                    format!("CH {:02}-{}", i + 1, at + 1)
+                } else {
+                    format!("CH {:02}", i + 1)
+                });
+            }
+        }
+        None
     }
 
     /// A remote floating over the window, standing upright: OFF and INFO
@@ -2914,19 +2941,15 @@ impl Gui {
             return;
         }
         let in_call = self.snapshot.in_call;
-        // Channels: the members you can watch now, in the order they went on air.
-        let mut live: Vec<zerocukru::app::MemberView> = self
-            .snapshot
-            .members
-            .iter()
-            .filter(|m| !m.me && m.sharing.is_some() && in_call)
-            .cloned()
-            .collect();
-        // Earliest transmission first.
-        live.sort_by_key(|m| (m.live_since.is_none(), m.live_since));
-        // Popped-out streams keep playing; the channel keys move the TV
+        // Channels: the streams you can watch now, in the order they went on
+        // air. Popped-out ones keep playing; the channel keys move the TV
         // among the others.
-        live.retain(|m| !self.pips.contains(&m.id));
+        let live: Vec<String> = self
+            .on_air()
+            .into_iter()
+            .filter(|s| in_call && !self.pips.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
         let watching = self.tv_stream().map(|w| w.1);
         let focus = self.focus_stream();
         let media = self.media.clone();
@@ -3158,14 +3181,7 @@ impl Gui {
         }
         if power {
             self.set_power(!tv_off);
-            if tv_off
-                && !in_call
-                && self
-                    .snapshot
-                    .members
-                    .iter()
-                    .any(|m| !m.me && m.sharing.is_some())
-            {
+            if tv_off && !in_call && !self.on_air().is_empty() {
                 self.note("Join the voice call to watch streams".into(), false);
             }
             // Switching on tunes the first transmission, if nothing is watched.
@@ -3173,7 +3189,7 @@ impl Gui {
                 && watching.is_none()
                 && let Some(first) = live.first()
             {
-                cmd.push(format!("/watch {}", first.id));
+                cmd.push(format!("/watch {first}"));
             }
         }
         if mute {
@@ -3188,14 +3204,14 @@ impl Gui {
             let clamp = |v: f32| v.clamp(0.0, zerocukru::media::MAX_GAIN);
             // The media in front gets it: a file open over the window, else
             // the stream last clicked (the TV's by default).
-            let peer = focus.as_deref().and_then(|id| self.peer_of(id));
+            let stream = focus.as_deref().and_then(|id| id.parse().ok());
             let now = if file {
                 let v = clamp(m.radio_volume() + volume);
                 m.set_radio_volume(v);
                 v
-            } else if let Some(peer) = peer {
-                let v = clamp(m.stream_volume(peer) + volume);
-                m.set_stream_volume(peer, v);
+            } else if let Some(id) = stream {
+                let v = clamp(m.stream_volume(id) + volume);
+                m.set_stream_volume(id, v);
                 v
             } else {
                 let v = clamp(m.screen_volume() + volume);
@@ -3209,14 +3225,13 @@ impl Gui {
         }
         if channel != 0 {
             // The live streams, earliest first, round and round.
-            let ids: Vec<String> = live.iter().map(|m| m.id.clone()).collect();
-            match next_stream(&ids, watching.as_deref(), channel) {
-                Some(i) if Some(&live[i].id) != watching.as_ref() => {
+            match next_stream(&live, watching.as_deref(), channel) {
+                Some(i) if Some(&live[i]) != watching.as_ref() => {
                     if let Some(old) = &watching {
                         cmd.push(format!("/unwatch {old}"));
                     }
-                    cmd.push(format!("/watch {}", live[i].id));
-                    self.focus = Some(live[i].id.clone());
+                    cmd.push(format!("/watch {}", live[i]));
+                    self.focus = Some(live[i].clone());
                 }
                 Some(_) => {}
                 None => self.tuned = Some((std::time::Instant::now(), "NO STREAMS".into())),
@@ -3246,14 +3261,7 @@ impl Gui {
                 .filter(|m| !m.me)
                 .map(|m| (m.key, m.name.clone()))
                 .collect();
-            let viewers = self
-                .snapshot
-                .members
-                .iter()
-                .find(|m| m.me)
-                .and_then(|m| m.viewers)
-                .unwrap_or(0);
-            self.stats_cache = Some((std::time::Instant::now(), media.stats(&names, viewers)));
+            self.stats_cache = Some((std::time::Instant::now(), media.stats(&names)));
         }
         let Some((_, stats)) = self.stats_cache.clone() else {
             return;
@@ -3271,19 +3279,32 @@ impl Gui {
             )
             .show(ctx, |ui| {
                 // What we are sending, as viewers get it.
-                if self.snapshot.sharing.is_some() {
+                let own = self.snapshot.sharing.clone();
+                if !own.is_empty() {
                     ui.label(
-                        RichText::new("your stream")
-                            .family(theme::serif_italic())
-                            .size(18.0)
-                            .color(theme::HEADING),
+                        RichText::new(if own.len() > 1 {
+                            "your streams"
+                        } else {
+                            "your stream"
+                        })
+                        .family(theme::serif_italic())
+                        .size(18.0)
+                        .color(theme::HEADING),
                     );
-                    let w = ui.available_width().min(420.0);
-                    let (r, _) =
-                        ui.allocate_exact_size(Vec2::new(w, w * 9.0 / 16.0), Sense::hover());
-                    ui.painter().rect_filled(r, 0.0, Color32::BLACK);
-                    let mut v = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                    v.centered_and_justified(|ui| self.draw_preview(ui, r.size()));
+                    // Side by side, together as wide as one.
+                    let gap = ui.spacing().item_spacing.x;
+                    let n = own.len() as f32;
+                    let w = (ui.available_width().min(420.0) - gap * (n - 1.0)) / n;
+                    ui.horizontal(|ui| {
+                        for s in &own {
+                            let size = Vec2::new(w, w * 9.0 / 16.0);
+                            let (r, hover) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+                            let mut v = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                            v.centered_and_justified(|ui| self.draw_preview(ui, s.slot, r.size()));
+                            hover.on_hover_text(s.name.as_deref().unwrap_or("Stream"));
+                        }
+                    });
                     ui.add_space(6.0);
                 }
                 if ui.small_button("Copy stats").clicked() {
@@ -3483,7 +3504,7 @@ impl Gui {
             }
             // Only the voice list lights up for talking.
             let face = theme::avatar_of(&mut r, &m.name, Some(&m.id), 24.0, false);
-            if m.sharing.is_some() {
+            if !m.streams.is_empty() {
                 theme::live_ring(r.painter(), face.rect);
             }
             let (dot, status) = if m.online && m.listening {
@@ -3520,8 +3541,14 @@ impl Gui {
                 });
             });
             let mut tip = format!("{status}{}", if m.admin { " \u{00B7} admin" } else { "" });
-            if m.sharing.is_some() {
-                tip.push_str(" \u{00B7} streaming now");
+            if !m.streams.is_empty() {
+                let names: Vec<&str> = m.streams.iter().flat_map(|s| s.name.as_deref()).collect();
+                tip.push_str(" \u{00B7} streaming ");
+                tip.push_str(&if names.is_empty() {
+                    "now".to_string()
+                } else {
+                    names.join(", ")
+                });
             }
             tip.push('\n');
             tip.push_str(&m.id);
@@ -3783,8 +3810,7 @@ impl Gui {
         if let Some(t) = &self.test_video {
             return Some(t.clone());
         }
-        let peer = self.peer_of(id)?;
-        let (gen_id, img) = self.media.as_ref()?.video_of(peer)?;
+        let (gen_id, img) = self.media.as_ref()?.video_of(id.parse().ok()?)?;
         let mut slot = self.videos.remove(id);
         let tex = upload(ctx, &mut slot, "screen", gen_id, &img);
         if let Some(slot) = slot {
@@ -4203,7 +4229,11 @@ impl Gui {
     /// stream, over the video only (never part of what is sent).
     fn watermark(&self, ui: &egui::Ui, picture: Rect, who: Option<(&str, &str)>) {
         let (id, name) = match who {
-            Some((name, id)) => (id.to_string(), name.to_string()),
+            // Whose it is; the picture shows what.
+            Some((title, id)) => match self.find_stream(id) {
+                Some((m, _)) => (m.id.clone(), m.name.clone()),
+                None => (id.to_string(), title.to_string()),
+            },
             None => (self.snapshot.my_id.clone(), self.snapshot.me.clone()),
         };
         // Scales with the picture: 6% of its height (never under 14 px),
@@ -4315,25 +4345,33 @@ impl Gui {
         }
     }
 
-    /// Our own stream. Frames are made only while the app has focus.
-    fn draw_preview(&mut self, ui: &mut egui::Ui, area: Vec2) {
-        let Some(preview) = self.media.as_ref().and_then(|m| m.preview()) else {
+    /// One of our own streams. Frames are made only while the app has focus.
+    fn draw_preview(&mut self, ui: &mut egui::Ui, slot: u8, area: Vec2) {
+        let Some(preview) = self.media.as_ref().and_then(|m| m.preview(slot)) else {
             return;
         };
         let focused = ui.input(|i| i.focused);
         preview.set_wanted(focused);
         if !focused {
             ui.label(
-                RichText::new("Preview paused while ZeroCukru is in the background.")
-                    .small()
-                    .color(theme::MUTED),
+                RichText::new(if area.x < 200.0 {
+                    "Paused"
+                } else {
+                    "Preview paused while ZeroCukru is in the background."
+                })
+                .small()
+                .color(theme::MUTED),
             );
             return;
         }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         match preview.latest() {
             Some((gen_id, img)) => {
-                let tex = upload(ui.ctx(), &mut self.preview_tex, "preview", gen_id, &img);
+                let mut held = self.preview_tex.remove(&slot);
+                let tex = upload(ui.ctx(), &mut held, "preview", gen_id, &img);
+                if let Some(held) = held {
+                    self.preview_tex.insert(slot, held);
+                }
                 let shown = draw_fitted(ui, &tex, area);
                 self.watermark(ui, shown, None);
             }
@@ -5166,7 +5204,8 @@ impl Gui {
         };
         let mut close = false;
         let mut send: Option<ToBackend> = None;
-        let mut chosen_private = None;
+        let mut share: Vec<zc_video::Source> = vec![];
+        let room = zerocukru::media::MAX_SHARES.saturating_sub(self.snapshot.sharing.len());
         let mut browse_export = false;
         let title = match dialog {
             Dialog::NewGroup { .. } => "new group",
@@ -5175,8 +5214,7 @@ impl Gui {
             Dialog::Name { .. } => "your name",
             Dialog::ExportAccount { .. } => "move account to another pc",
             Dialog::DeleteAccount { .. } => "delete account",
-            Dialog::Share { camera: true, .. } => "share camera",
-            Dialog::Share { .. } => "share screen",
+            Dialog::Share { .. } => "share",
             Dialog::Text { title, .. } | Dialog::Confirm { title, .. } => title,
         };
         // A one-time ticket must not vanish on a stray click.
@@ -5388,124 +5426,31 @@ impl Gui {
                                     }
                                 });
                             }
-                            Dialog::Share {
-                                sources,
-                                pick,
-                                private,
-                                camera,
-                            } => {
-                                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                                    if sources.is_empty() {
-                                        ui.label(
-                                            RichText::new("Nothing to share was found.")
-                                                .color(theme::MUTED),
-                                        );
-                                    }
-                                    let mut heading = None;
-                                    for (i, src) in sources.iter().enumerate() {
-                                        let window =
-                                            matches!(src.source, zc_video::Source::Window(_));
-                                        if heading != Some(window) {
-                                            heading = Some(window);
-                                            ui.add_space(4.0);
-                                            let h = if *camera {
-                                                "cameras"
-                                            } else if window {
-                                                "windows and apps"
-                                            } else {
-                                                "screens"
-                                            };
-                                            ui.label(
-                                                RichText::new(h)
-                                                    .family(theme::serif_italic())
-                                                    .size(18.0)
-                                                    .color(theme::HEADING),
-                                            );
-                                        }
-                                        let glyph = if *camera {
-                                            icon::CAMERA
-                                        } else if window {
-                                            icon::APP
-                                        } else {
-                                            icon::SCREEN
-                                        };
-                                        let text = if *camera {
-                                            shorten(&src.title, 60)
-                                        } else {
-                                            format!(
-                                                "{}  -  {}  ({}x{})",
-                                                shorten(&src.title, 44),
-                                                shorten(&src.detail, 22),
-                                                src.width,
-                                                src.height
-                                            )
-                                        };
-                                        let row = egui::Button::selectable(
-                                            *pick == Some(i),
-                                            theme::with_icon(glyph, &text),
-                                        )
-                                        .min_size(Vec2::new(ui.available_width(), 28.0))
-                                        .truncate();
-                                        if ui.add(row).clicked() {
-                                            *pick = Some(i);
-                                        }
-                                    }
-                                });
-                                ui.add_space(8.0);
-                                let notes: &[&str] = if *camera {
-                                    &["Only people in the call can watch. Your mic stays the sound."]
-                                } else {
-                                    &[
-                                        "Only people in the call can watch. Shared at 1080p, 30 fps.",
-                                        "A window is shared on its own: whatever covers it stays \
-                                         private. Minimized windows can't be shared.",
-                                    ]
-                                };
-                                for n in notes {
-                                    ui.label(RichText::new(*n).small().color(theme::MUTED));
-                                }
+                            Dialog::Share { sources, picked } => {
+                                share_picker(ui, sources, picked, room);
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    let picked = pick.and_then(|i| sources.get(i));
+                                    let text = match picked.len() {
+                                        0 | 1 => "Share".to_string(),
+                                        n => format!("Share {n}"),
+                                    };
                                     if theme::primary(
                                         ui,
-                                        picked.is_some(),
-                                        theme::with_icon(
-                                            if *camera { icon::CAMERA } else { icon::SCREEN },
-                                            "Share",
-                                        ),
+                                        !picked.is_empty(),
+                                        theme::with_icon(icon::SCREEN, &text),
                                         90.0,
                                     )
                                     .clicked()
-                                        && let Some(src) = picked
                                     {
-                                        let q = if *private { "private" } else { "open" };
-                                        let line = match src.source {
-                                            zc_video::Source::Screen(id) => {
-                                                format!("/share {q} screen {id}")
-                                            }
-                                            zc_video::Source::Window(id) => {
-                                                format!("/share {q} window {id}")
-                                            }
-                                            zc_video::Source::MainScreen => format!("/share {q}"),
-                                            zc_video::Source::Camera(n) => {
-                                                format!("/share {q} camera {n}")
-                                            }
-                                        };
-                                        send = Some(ToBackend::Command(line));
-                                        chosen_private = Some(*private);
+                                        share = std::mem::take(picked);
                                         close = true;
                                     }
                                     if ui
                                         .button(theme::with_icon(icon::REFRESH, "Refresh"))
                                         .clicked()
                                     {
-                                        *sources = if *camera {
-                                            zc_video::cameras()
-                                        } else {
-                                            zc_video::sources()
-                                        };
-                                        *pick = default_pick(sources);
+                                        *sources = shareable();
+                                        picked.retain(|p| sources.iter().any(|s| s.source == *p));
                                     }
                                     if ui.button("Cancel").clicked() {
                                         close = true;
@@ -5620,8 +5565,8 @@ impl Gui {
         if let Some(msg) = send {
             self.backend.send(msg);
         }
-        if let Some(p) = chosen_private {
-            self.share_private = p;
+        for source in share {
+            self.command(share_command(source));
         }
         if close {
             self.dialog = None;
@@ -5703,27 +5648,138 @@ fn rename_group_dialog(name: String) -> Dialog {
     }
 }
 
-fn share_dialog(private: bool) -> Dialog {
-    let sources = zc_video::sources();
-    let pick = default_pick(&sources);
-    Dialog::Share {
-        sources,
-        pick,
-        private,
-        camera: false,
+/// The toolbar's share button.
+const SHARE: &str = "Share";
+
+fn live_label(n: usize) -> String {
+    theme::with_icon(icon::STOP, &format!("Live {n}"))
+}
+
+fn watching_count(n: usize) -> String {
+    match n {
+        1 => "1 person watching".into(),
+        n => format!("{n} people watching"),
     }
 }
 
-/// The same picker, for cameras.
-fn camera_dialog(private: bool) -> Dialog {
-    let sources = zc_video::cameras();
-    let pick = default_pick(&sources);
+/// Everything that can be streamed, cameras included.
+fn shareable() -> Vec<zc_video::SourceInfo> {
+    let mut all = zc_video::sources();
+    all.extend(zc_video::cameras());
+    all
+}
+
+fn share_dialog() -> Dialog {
     Dialog::Share {
-        sources,
-        pick,
-        private,
-        camera: true,
+        sources: shareable(),
+        picked: vec![],
     }
+}
+
+fn share_command(source: zc_video::Source) -> String {
+    match source {
+        zc_video::Source::MainScreen => "/share".into(),
+        zc_video::Source::Screen(id) => format!("/share screen {id}"),
+        zc_video::Source::Window(id) => format!("/share window {id}"),
+        zc_video::Source::Camera(n) => format!("/share camera {n}"),
+    }
+}
+
+/// Windows, screens and cameras to tick, at most `room` of them.
+fn share_picker(
+    ui: &mut egui::Ui,
+    sources: &[zc_video::SourceInfo],
+    picked: &mut Vec<zc_video::Source>,
+    room: usize,
+) {
+    use zc_video::Source::{Camera, MainScreen, Screen, Window};
+    let mut row = |ui: &mut egui::Ui, glyph: char, src: &zc_video::SourceInfo| {
+        let at = picked.iter().position(|p| *p == src.source);
+        let text = match src.source {
+            Camera(_) => shorten(&src.title, 60),
+            _ => format!(
+                "{}  -  {}  ({}x{})",
+                shorten(&src.title, 40),
+                shorten(&src.detail, 20),
+                src.width,
+                src.height
+            ),
+        };
+        ui.horizontal(|ui| {
+            let mut on = at.is_some();
+            let free = on || picked.len() < room;
+            ui.add_enabled_ui(free, |ui| {
+                let tick = ui.checkbox(&mut on, "").clicked();
+                let button = egui::Button::selectable(at.is_some(), theme::with_icon(glyph, &text))
+                    .min_size(Vec2::new(ui.available_width(), 28.0))
+                    .right_text("")
+                    .truncate();
+                if ui.add(button).clicked() || tick {
+                    match at {
+                        Some(i) => {
+                            picked.remove(i);
+                        }
+                        None => picked.push(src.source),
+                    }
+                }
+            });
+        });
+    };
+    let heading = |ui: &mut egui::Ui, text: &str| {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(text)
+                .family(theme::serif_italic())
+                .size(18.0)
+                .color(theme::HEADING),
+        );
+    };
+    let none = |ui: &mut egui::Ui, text: &str| {
+        ui.label(RichText::new(text).small().color(theme::MUTED));
+    };
+    let of = |want: fn(&zc_video::Source) -> bool| {
+        sources
+            .iter()
+            .filter(move |s| want(&s.source))
+            .collect::<Vec<_>>()
+    };
+    let windows = of(|s| matches!(s, Window(_)));
+    let screens = of(|s| matches!(s, Screen(_) | MainScreen));
+    let cameras = of(|s| matches!(s, Camera(_)));
+    // Only the windows scroll: there can be many, and the screens and
+    // cameras under them stay in sight.
+    heading(ui, "windows and apps");
+    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        for s in &windows {
+            row(ui, icon::APP, s);
+        }
+        if windows.is_empty() {
+            none(ui, "No open windows. Minimized ones can't be shared.");
+        }
+    });
+    heading(ui, "screens");
+    for s in &screens {
+        row(ui, icon::SCREEN, s);
+    }
+    heading(ui, "cameras");
+    for s in &cameras {
+        row(ui, icon::CAMERA, s);
+    }
+    if cameras.is_empty() {
+        none(ui, "No camera found.");
+    }
+    ui.add_space(8.0);
+    let limit = if room < zerocukru::media::MAX_SHARES {
+        format!("You can add {room} more.")
+    } else {
+        format!("Up to {room} at once.")
+    };
+    none(ui, &format!("{limit} Only people in the call can watch."));
+    none(
+        ui,
+        "A window sends its own app's sound, a screen sends everything. \
+         What covers a window stays private.",
+    );
 }
 
 /// A volume slider from 0 to 4 where 2 is 100%: the bar fills up to the
@@ -5764,13 +5820,6 @@ pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Op
 }
 
 /// The main screen, else the first thing listed.
-fn default_pick(sources: &[zc_video::SourceInfo]) -> Option<usize> {
-    sources
-        .iter()
-        .position(|s| s.title.ends_with("(main)"))
-        .or((!sources.is_empty()).then_some(0))
-}
-
 /// The first time a new version runs, points old shortcuts (Start Menu,
 /// Desktop, taskbar pins) at the exe's own icon, so an in-place update
 /// shows the new one. The version last run is kept next to the prefs.
@@ -6661,12 +6710,26 @@ mod tests {
             online: me,
             listening: false,
             in_voice: true,
-            sharing: (!me).then(|| "1080p 30 fps".to_string()),
-            viewers: None,
-            sharing_private: false,
+            streams: if me {
+                vec![]
+            } else {
+                vec![stream(name, 0, "Chrome")]
+            },
             admin: false,
-            live_since: (!me)
-                .then(|| std::time::Instant::now() - std::time::Duration::from_secs(754)),
+        }
+    }
+
+    fn stream(who: &str, slot: u8, name: &str) -> zerocukru::app::StreamView {
+        zerocukru::app::StreamView {
+            id: match slot {
+                0 => format!("{who}-id"),
+                n => format!("{who}-id/{n}"),
+            },
+            slot,
+            name: Some(name.into()),
+            quality: "1080p 30 fps".into(),
+            viewers: 0,
+            since: std::time::Instant::now() - Duration::from_secs(754 - 60 * u64::from(slot)),
         }
     }
 
@@ -6680,6 +6743,7 @@ mod tests {
         let out = std::path::PathBuf::from(std::env::var("ZC_SHOT_DIR").unwrap());
         let call = std::env::var("ZC_SHOT_CALL").is_ok();
         let settings = std::env::var("ZC_SHOT_SETTINGS").is_ok();
+        let live = std::env::var("ZC_SHOT_LIVE").is_ok();
         // "static": TV on, nothing tuned in. "stream": watching Cago.
         let tv = std::env::var("ZC_SHOT_TV").ok();
         let dir = tempfile::tempdir().unwrap();
@@ -6690,6 +6754,8 @@ mod tests {
             call: bool,
             settings: bool,
             tv: Option<String>,
+            /// ZC_SHOT_LIVE: we stream two things, the list is open.
+            live: bool,
             faces: Vec<(String, Arc<Vec<u8>>)>,
             done: Arc<std::sync::atomic::AtomicBool>,
         }
@@ -6785,8 +6851,11 @@ mod tests {
                     archived: false,
                 };
                 let mut timmy = member("Timmy", true);
-                timmy.sharing = Some("1080p 60 fps".into());
-                timmy.viewers = Some(36);
+                timmy.streams = vec![
+                    stream("Timmy", 0, "Minecraft"),
+                    stream("Timmy", 1, "Camera"),
+                ];
+                let own = timmy.streams.clone();
                 self.gui.screen = Screen::Main;
                 if self.settings {
                     self.gui.tab = Tab::Settings;
@@ -6806,7 +6875,7 @@ mod tests {
                     current: Some(0),
                     members: vec![timmy, member("Cago", false), {
                         let mut w = member("Walen", false);
-                        w.sharing = None;
+                        w.streams.clear();
                         w
                     }],
                     channels: vec![
@@ -6822,6 +6891,7 @@ mod tests {
                         },
                     ],
                     in_call: self.call,
+                    sharing: if self.live { own } else { vec![] },
                     messages: vec![
                         msg(
                             "Timmy",
@@ -6851,6 +6921,34 @@ mod tests {
                 };
                 if self.tv.is_some() && self.frames == 0 {
                     self.gui.tv_off = false;
+                }
+                // ZC_SHOT_SHARE: the picker open, two things ticked.
+                if self.frames == 0 && std::env::var("ZC_SHOT_SHARE").is_ok() {
+                    use zc_video::{Source, SourceInfo};
+                    let source = |source, title: &str, detail: &str| SourceInfo {
+                        source,
+                        title: title.into(),
+                        detail: detail.into(),
+                        width: 1920,
+                        height: 1080,
+                    };
+                    let mut sources = vec![
+                        source(Source::Window(1), "Minecraft 1.21", "Minecraft"),
+                        source(Source::Screen(1), "Screen 1 (main)", "Dell"),
+                        source(Source::Screen(2), "Screen 2", "LG"),
+                        source(Source::Camera(0), "HD Webcam", "Camera"),
+                    ];
+                    for i in 2..12 {
+                        sources.push(source(
+                            Source::Window(i),
+                            "New tab with a long title",
+                            "Chrome",
+                        ));
+                    }
+                    self.gui.dialog = Some(Dialog::Share {
+                        sources,
+                        picked: vec![Source::Window(1), Source::Camera(0)],
+                    });
                 }
                 self.gui.logic(&ui.ctx().clone(), frame);
                 self.gui.ui(ui, frame);
@@ -6884,6 +6982,10 @@ mod tests {
         }
         let name = if settings {
             "settings"
+        } else if live {
+            "live"
+        } else if std::env::var("ZC_SHOT_SHARE").is_ok() {
+            "share"
         } else if let Some(tv) = &tv {
             tv.as_str()
         } else if call {
@@ -6926,6 +7028,7 @@ mod tests {
                     call,
                     settings,
                     tv,
+                    live,
                     faces: Vec::new(),
                     done: Default::default(),
                 }))
@@ -7212,6 +7315,28 @@ mod tests {
         gui.set_power(true);
         assert!(gui.tv_off && gui.pips.is_empty() && gui.file_video.is_none());
         assert_eq!(gui.last_command.as_deref(), Some("/unwatch"));
+    }
+
+    #[test]
+    fn several_streams_of_one_member_are_channels_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(egui::Context::default(), args);
+        let mut cago = member("Cago", false);
+        cago.streams.push(stream("Cago", 1, "Camera"));
+        gui.snapshot.members = vec![member("tim", true), member("alice", false), cago];
+        assert_eq!(gui.channel_of("alice-id").as_deref(), Some("CH 01"));
+        assert_eq!(gui.channel_of("Cago-id/1").as_deref(), Some("CH 02-2"));
+        let ids: Vec<&str> = gui.on_air().iter().map(|s| s.id.as_str()).collect();
+        // The earliest first; Cago's camera started last.
+        assert_eq!(ids.last(), Some(&"Cago-id/1"));
+        assert_eq!(ids.len(), 3);
     }
 
     #[test]
@@ -7868,8 +7993,8 @@ fn stats_body(ui: &mut egui::Ui, st: &zerocukru::stats::Stats) {
             );
         }
     }
-    if let Some(s) = &st.stream_out {
-        stat_head(ui, "My stream");
+    for s in &st.streams_out {
+        stat_head(ui, &format!("My stream: {}", s.name));
         stat_line(
             ui,
             "Picture",
