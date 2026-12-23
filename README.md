@@ -55,15 +55,15 @@ Voice
 Screen sharing and the TV
 - Share a screen, a window or a game with the people in your call. Only
   people in the call can watch.
-- The camera button next to it streams your webcam in one click.
-- Streams play on a small retro TV with a remote control. The up channel
-  key goes through your friends' streams. The down key tunes to a random
-  free English cartoon channel, picked from the best-connected ones, which
-  only you see.
-- The same player plays shared videos and music, with a time bar you can
-  click and drag.
-- Double-click a stream or the internet TV to pop it out into a small
-  window.
+- The camera button next to it streams your webcam; pick which camera.
+- Streams play on a small retro TV with a remote control. The channel keys
+  go through your friends' streams.
+- Double-click a stream to pop it out into its own small window. You can
+  pop out several and watch up to 4 at once; OFF on the remote closes them
+  all. The volume keys work on the stream you clicked last.
+- INFO shows the connection numbers and a preview of your own stream.
+- Shared videos and music open over the window like pictures, with play,
+  pause and a time bar.
 
 Files
 - Share files of up to 8 GB. They download in pieces from every member who
@@ -87,7 +87,7 @@ Make an account, create a group and send a friend an invite. The app isn't
 signed yet, so Windows SmartScreen may warn you: click "More info", then
 "Run anyway".
 
-Playing shared videos and the internet TV needs ffmpeg installed.
+Playing shared videos needs ffmpeg installed.
 
 To build it yourself you need Rust, NASM and CMake:
 

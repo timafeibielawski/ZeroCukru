@@ -104,7 +104,13 @@ pub(crate) fn frame_packet(g: GroupId, seq: u32, data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 impl MediaShared {
     pub(crate) fn frames_received(&self) -> u64 {
-        self.stats.received.load(Ordering::Relaxed)
+        self.first_stream()
+            .map_or(0, |s| s.stats.received.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn frames_received_of(&self, peer: PeerId) -> u64 {
+        self.stream(peer)
+            .map_or(0, |s| s.stats.received.load(Ordering::Relaxed))
     }
 }
 
@@ -283,15 +289,6 @@ pub enum Internal {
     },
 }
 
-/// One packet of the TV's sound with the levels to play it at.
-struct TvPacket {
-    seq: u32,
-    packet: Vec<u8>,
-    volume: f32,
-    muted: bool,
-    deafened: bool,
-}
-
 /// What the window reads many times a second, without going through the
 /// app: talk levels, the latest video frame, and the call controls.
 pub struct MediaShared {
@@ -299,17 +296,17 @@ pub struct MediaShared {
     mixer: Mutex<Option<Arc<Mutex<Mixer>>>>,
     audio: Mutex<Option<Arc<AudioSettings>>>,
     call_group: Mutex<Option<GroupId>>,
-    video: Mutex<Option<(u64, Arc<zc_video::Image>)>>,
+    /// The watched streams, in the order started.
+    streams: Mutex<Vec<Arc<Stream>>>,
+    /// Numbers frames across all streams, so a change of stream shows too.
     video_gen: AtomicU64,
-    /// When the last second's frames of the watched screen arrived.
-    frame_times: Mutex<std::collections::VecDeque<Instant>>,
+    /// Streams given a volume of their own.
+    stream_volumes: Mutex<HashMap<[u8; 32], f32>>,
     muted: AtomicBool,
     deafened: AtomicBool,
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
     local_previewing: AtomicBool,
-    /// Feeds the TV's sound to a speaker of its own when there is no call.
-    tv_out: Mutex<Option<std::sync::mpsc::Sender<TvPacket>>>,
     /// Position and length (ms) of the file playing on this PC.
     preview_progress: Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
     /// The microphone and speakers picked in settings.
@@ -332,8 +329,6 @@ pub struct MediaShared {
     preview: Mutex<Option<Arc<zc_video::Preview>>>,
     /// How much of each speaker's voice we lose, per thousand.
     loss: Mutex<HashMap<[u8; 32], (u16, Instant)>>,
-    /// What happens to the stream we watch.
-    pub stats: VideoStats,
     /// What happens to the stream we share.
     share_stats: Mutex<Option<Arc<zc_video::ShareStats>>>,
     /// How the links to the people watching it hold up.
@@ -365,7 +360,38 @@ struct SendLink {
     resets: AtomicU64,
 }
 
-/// Counters for the screen we watch.
+/// One watched share: its newest picture and what happens to it.
+struct Stream {
+    peer: PeerId,
+    video: Mutex<Option<(u64, Arc<zc_video::Image>)>>,
+    /// When the last second's frames arrived.
+    frame_times: Mutex<std::collections::VecDeque<Instant>>,
+    stats: VideoStats,
+}
+
+impl Stream {
+    fn new(peer: PeerId) -> Self {
+        Self {
+            peer,
+            video: Mutex::new(None),
+            frame_times: Mutex::default(),
+            stats: VideoStats::default(),
+        }
+    }
+
+    fn fps(&self) -> usize {
+        let mut t = self.frame_times.lock().unwrap();
+        while t
+            .front()
+            .is_some_and(|f| f.elapsed() > Duration::from_secs(1))
+        {
+            t.pop_front();
+        }
+        t.len()
+    }
+}
+
+/// Counters for a screen we watch.
 #[derive(Default)]
 pub struct VideoStats {
     received: AtomicU64,
@@ -374,6 +400,7 @@ pub struct VideoStats {
     dropped: AtomicU64,
     decoded: AtomicU64,
     decode_us: AtomicU64,
+    shown: AtomicU64,
 }
 
 impl VideoStats {
@@ -407,14 +434,13 @@ impl MediaShared {
             mixer: Mutex::new(None),
             audio: Mutex::new(None),
             call_group: Mutex::new(None),
-            video: Mutex::new(None),
+            streams: Mutex::default(),
             video_gen: AtomicU64::new(0),
-            frame_times: Mutex::new(std::collections::VecDeque::new()),
+            stream_volumes: Mutex::default(),
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
             local_previewing: AtomicBool::new(false),
-            tv_out: Mutex::new(None),
             preview_progress: Mutex::new(None),
             devices: Mutex::new(Default::default()),
             prefs: Mutex::new(None),
@@ -428,7 +454,6 @@ impl MediaShared {
             repaint: Mutex::new(None),
             preview: Mutex::new(None),
             loss: Mutex::new(HashMap::new()),
-            stats: VideoStats::default(),
             share_stats: Mutex::new(None),
             send_link: Arc::default(),
             diag_prev: Mutex::new(None),
@@ -438,15 +463,15 @@ impl MediaShared {
     }
 
     fn counters(&self) -> Counters {
-        let v = &self.stats;
-        let mut c = Counters {
-            received: v.received.load(Ordering::Relaxed),
-            bytes: v.bytes.load(Ordering::Relaxed),
-            dropped: v.dropped.load(Ordering::Relaxed),
-            decoded: v.decoded.load(Ordering::Relaxed),
-            shown: self.video_gen.load(Ordering::Relaxed),
-            ..Default::default()
-        };
+        let mut c = Counters::default();
+        if let Some(s) = self.first_stream() {
+            let v = &s.stats;
+            c.received = v.received.load(Ordering::Relaxed);
+            c.bytes = v.bytes.load(Ordering::Relaxed);
+            c.dropped = v.dropped.load(Ordering::Relaxed);
+            c.decoded = v.decoded.load(Ordering::Relaxed);
+            c.shown = v.shown.load(Ordering::Relaxed);
+        }
         if let Some(s) = &*self.share_stats.lock().unwrap() {
             c.captured = s.captured.load(Ordering::Relaxed);
             c.unchanged = s.unchanged.load(Ordering::Relaxed);
@@ -533,7 +558,9 @@ impl MediaShared {
                 ),
             ));
         }
-        if self.video.lock().unwrap().is_some() {
+        if let Some(s) = self.first_stream()
+            && s.video.lock().unwrap().is_some()
+        {
             out.push((
                 "Watching",
                 format!(
@@ -548,7 +575,7 @@ impl MediaShared {
                 "Watching",
                 format!(
                     "decoding {:.1} ms a frame, {:.0} dropped a second",
-                    self.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                    s.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
                     rate(cur.dropped, prev.dropped),
                 ),
             ));
@@ -706,7 +733,9 @@ impl MediaShared {
                 viewers,
             });
         }
-        if let Some((_, img)) = &*self.video.lock().unwrap() {
+        if let Some(s) = self.first_stream()
+            && let Some((_, img)) = &*s.video.lock().unwrap()
+        {
             out.stream_in = Some(StreamIn {
                 width: img.width,
                 height: img.height,
@@ -714,7 +743,7 @@ impl MediaShared {
                 shown_fps: rate(cur.shown, prev.shown),
                 mbit: rate(cur.bytes, prev.bytes) * 8.0 / 1e6,
                 dropped_per_s: rate(cur.dropped, prev.dropped),
-                decode_ms: self.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
+                decode_ms: s.stats.decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
             });
         }
         out
@@ -768,15 +797,21 @@ impl MediaShared {
             .collect()
     }
 
-    /// Loudness of the watched share's sound (0 when silent or none).
+    /// Loudness of the first watched share's sound (0 when silent or none).
     pub fn screen_level(&self) -> f32 {
+        self.first_stream()
+            .map_or(0.0, |s| self.stream_level(s.peer))
+    }
+
+    /// Loudness of `peer`'s share sound (0 when silent or not watched).
+    pub fn stream_level(&self, peer: PeerId) -> f32 {
         let Some(mixer) = self.mixer.lock().unwrap().clone() else {
             return 0.0;
         };
         let levels = mixer.lock().unwrap().levels();
         levels
             .into_iter()
-            .filter(|(k, _)| k.kind == TrackKind::Screen)
+            .filter(|(k, _)| k.kind == TrackKind::Screen && k.peer == peer.0)
             .map(|(_, l)| l)
             .fold(0.0, f32::max)
     }
@@ -948,6 +983,21 @@ impl MediaShared {
         self.save_prefs();
     }
 
+    /// One share's volume: its own if set, else [`Self::screen_volume`].
+    pub fn stream_volume(&self, peer: PeerId) -> f32 {
+        let own = self.stream_volumes.lock().unwrap().get(&peer.0).copied();
+        own.unwrap_or_else(|| self.screen_volume())
+    }
+
+    /// Kept until that share is no longer watched.
+    pub fn set_stream_volume(&self, peer: PeerId, v: f32) {
+        let v = v.clamp(0.0, MAX_GAIN);
+        self.stream_volumes.lock().unwrap().insert(peer.0, v);
+        self.with_mixer(|m| {
+            m.peer_screen_volume.insert(peer.0, loudness(v));
+        });
+    }
+
     pub fn stream_muted(&self) -> bool {
         self.stream_muted.load(Ordering::Relaxed)
     }
@@ -1033,59 +1083,6 @@ impl MediaShared {
         }
     }
 
-    /// A packet of the internet TV's sound. In a call it joins the call's
-    /// mixer; otherwise a speaker is opened for it on its own thread.
-    pub fn tv_push(&self, seq: u32, packet: Vec<u8>) {
-        let key = TrackKey {
-            peer: [0xEE; 32],
-            kind: TrackKind::Tv,
-        };
-        if let Some(m) = self.mixer.lock().unwrap().clone() {
-            m.lock().unwrap().push(key, seq, &packet);
-            return;
-        }
-        let mut out = self.tv_out.lock().unwrap();
-        if out.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<TvPacket>();
-            let devices = self.devices();
-            let _ = std::thread::Builder::new()
-                .name("zc-tv-speaker".into())
-                .spawn(move || {
-                    let Ok(audio) = Audio::playback(&devices) else {
-                        return;
-                    };
-                    while let Ok(p) = rx.recv() {
-                        let mut m = audio.mixer.lock().unwrap();
-                        // The remote's volume and mute, and deafen, as of now.
-                        m.deafened = p.deafened;
-                        m.screen_volume = p.volume;
-                        m.screen_muted = p.muted;
-                        m.push(key, p.seq, &p.packet);
-                    }
-                });
-            *out = Some(tx);
-        }
-        if let Some(tx) = &*out {
-            let _ = tx.send(TvPacket {
-                seq,
-                packet,
-                volume: loudness(self.screen_volume()),
-                muted: self.stream_muted(),
-                deafened: self.deafened(),
-            });
-        }
-    }
-
-    /// The TV is off: its sound goes too.
-    pub fn tv_stop(&self) {
-        *self.tv_out.lock().unwrap() = None;
-        let key = TrackKey {
-            peer: [0xEE; 32],
-            kind: TrackKind::Tv,
-        };
-        self.with_mixer(|m| m.remove(&key));
-    }
-
     /// The cue for a message from someone else. Out of a call there is no
     /// open speaker, so one is opened just for the cue.
     pub fn message_chime(&self) {
@@ -1134,27 +1131,39 @@ impl MediaShared {
         self.preview.lock().unwrap().clone()
     }
 
-    /// The newest decoded frame of the screen we watch, with a counter that
-    /// changes on every new frame.
+    fn stream(&self, peer: PeerId) -> Option<Arc<Stream>> {
+        let streams = self.streams.lock().unwrap();
+        streams.iter().find(|s| s.peer == peer).cloned()
+    }
+
+    fn first_stream(&self) -> Option<Arc<Stream>> {
+        self.streams.lock().unwrap().first().cloned()
+    }
+
+    /// The newest decoded frame of the first screen we watch, with a counter
+    /// that changes on every new frame.
     pub fn video(&self) -> Option<(u64, Arc<zc_video::Image>)> {
-        self.video.lock().unwrap().clone()
+        self.first_stream()?.video.lock().unwrap().clone()
     }
 
-    /// Frames of the watched screen shown in the last second.
+    /// The same for `peer`'s screen.
+    pub fn video_of(&self, peer: PeerId) -> Option<(u64, Arc<zc_video::Image>)> {
+        self.stream(peer)?.video.lock().unwrap().clone()
+    }
+
+    /// Frames of the first watched screen shown in the last second.
     pub fn fps(&self) -> usize {
-        let mut t = self.frame_times.lock().unwrap();
-        while t
-            .front()
-            .is_some_and(|f| f.elapsed() > Duration::from_secs(1))
-        {
-            t.pop_front();
-        }
-        t.len()
+        self.first_stream().map_or(0, |s| s.fps())
     }
 
-    fn set_video(&self, image: zc_video::Image) {
+    /// Frames of `peer`'s screen shown in the last second.
+    pub fn fps_of(&self, peer: PeerId) -> usize {
+        self.stream(peer).map_or(0, |s| s.fps())
+    }
+
+    fn set_video(&self, stream: &Stream, image: zc_video::Image) {
         {
-            let mut t = self.frame_times.lock().unwrap();
+            let mut t = stream.frame_times.lock().unwrap();
             t.push_back(Instant::now());
             while t
                 .front()
@@ -1163,13 +1172,23 @@ impl MediaShared {
                 t.pop_front();
             }
         }
+        stream.stats.shown.fetch_add(1, Ordering::Relaxed);
         let n = self.video_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.video.lock().unwrap() = Some((n, Arc::new(image)));
+        *stream.video.lock().unwrap() = Some((n, Arc::new(image)));
         self.repaint();
     }
 
-    fn clear_video(&self) {
-        *self.video.lock().unwrap() = None;
+    /// Forgets a stream no longer watched: picture, volume and sound.
+    fn drop_stream(&self, peer: PeerId) {
+        self.streams.lock().unwrap().retain(|s| s.peer != peer);
+        self.stream_volumes.lock().unwrap().remove(&peer.0);
+        self.with_mixer(|m| {
+            m.peer_screen_volume.remove(&peer.0);
+            m.remove(&TrackKey {
+                peer: peer.0,
+                kind: TrackKind::Screen,
+            });
+        });
         self.repaint();
     }
 
@@ -1183,6 +1202,13 @@ impl MediaShared {
             m.radio_volume = self.radio_volume();
             m.screen_volume = loudness(self.screen_volume());
             m.screen_muted = self.stream_muted();
+            m.peer_screen_volume = self
+                .stream_volumes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(peer, volume)| (*peer, loudness(*volume)))
+                .collect();
             m.peer_voice_volume = self
                 .peer_voice_volumes
                 .lock()
@@ -1314,12 +1340,8 @@ type SystemSound = zc_voice::loopback::SystemAudio;
 #[cfg(not(windows))]
 type SystemSound = ();
 
-struct Watching {
-    group: GroupId,
-    peer: PeerId,
-    /// Speakers for the share's sound when we are not in the call.
-    speaker: Option<Audio>,
-}
+/// How many streams can be watched at once.
+const MAX_WATCHES: usize = 4;
 
 struct RadioPlayer {
     group: GroupId,
@@ -1345,12 +1367,19 @@ struct Routes {
     targets: HashMap<GroupId, Arc<Mutex<Vec<PeerId>>>>,
     /// Whose radio we play, per group.
     djs: HashMap<GroupId, PeerId>,
-    /// The share we watch: group, sharer, and the decoder's queue.
-    watch: Option<(GroupId, PeerId, std::sync::mpsc::SyncSender<Vec<u8>>)>,
+    /// The shares we watch, by sharer.
+    watches: HashMap<PeerId, WatchRoute>,
     /// Our own share, for viewers asking for a keyframe.
     share: Option<ShareRoute>,
     /// What we receive of each speaker.
     reception: HashMap<PeerId, Reception>,
+}
+
+struct WatchRoute {
+    group: GroupId,
+    /// The decoder's queue.
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    stream: Arc<Stream>,
 }
 
 struct ShareRoute {
@@ -1403,11 +1432,13 @@ impl Inbound {
                 }
             }
             KIND_SCREEN_AUDIO => {
-                let Some((g, peer, _)) = &r.watch else { return };
-                if *peer != from || gtag(*g) != tag {
+                let Some(w) = r.watches.get(&from) else {
+                    return;
+                };
+                if gtag(w.group) != tag {
                     return;
                 }
-                let g = *g;
+                let g = w.group;
                 drop(r);
                 let key = TrackKey {
                     peer: from.0,
@@ -1466,12 +1497,10 @@ impl Inbound {
     }
 
     fn frame(&self, from: PeerId, data: Vec<u8>) {
-        if let Some((_, peer, tx)) = &self.routes.lock().unwrap().watch
-            && *peer == from
-        {
-            self.shared.stats.received(data.len());
-            if tx.try_send(data).is_err() {
-                self.shared.stats.dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(w) = self.routes.lock().unwrap().watches.get(&from) {
+            w.stream.stats.received(data.len());
+            if w.tx.try_send(data).is_err() {
+                w.stream.stats.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1495,7 +1524,10 @@ pub struct Media {
     pub inbound: Arc<Inbound>,
     call: Option<Call>,
     share: Option<Outgoing>,
-    watch: Option<Watching>,
+    /// Watched shares (group and sharer), in the order started.
+    watches: Vec<(GroupId, PeerId)>,
+    /// Speakers for the shares' sound when we are not in the call.
+    watch_speaker: Option<Audio>,
     radio: Option<RadioPlayer>,
     local_preview: Option<zc_radio::Player>,
     preview_audio: Option<Audio>,
@@ -1536,7 +1568,8 @@ impl Media {
             inbound,
             call: None,
             share: None,
-            watch: None,
+            watches: Vec::new(),
+            watch_speaker: None,
             radio: None,
             local_preview: None,
             preview_audio: None,
@@ -1590,10 +1623,8 @@ impl Media {
     pub fn join_call(&mut self, g: GroupId) -> AppResult<()> {
         self.stop_local_preview();
         self.leave_call();
-        // The call's own speakers take over the share's sound.
-        if let Some(w) = &mut self.watch
-            && w.speaker.take().is_some()
-        {
+        // The call's own speakers take over the shares' sound.
+        if self.watch_speaker.take().is_some() {
             self.shared.detach();
         }
         let targets = self.targets(g);
@@ -1677,9 +1708,7 @@ impl Media {
             self.join_call(g)?;
             return Ok(true);
         }
-        if let Some(w) = &mut self.watch
-            && w.speaker.take().is_some()
-        {
+        if self.watch_speaker.take().is_some() {
             self.shared.detach();
             self.ensure_watch_speaker();
             return Ok(true);
@@ -1896,55 +1925,88 @@ impl Media {
             .is_some_and(|s| s.viewers.lock().unwrap().remove(&peer).is_some())
     }
 
+    /// The first share watched.
     pub fn watching(&self) -> Option<(GroupId, PeerId)> {
-        self.watch.as_ref().map(|w| (w.group, w.peer))
+        self.watches.first().copied()
     }
 
-    pub fn watch(&mut self, g: GroupId, peer: PeerId) {
+    /// Every share watched, in the order started.
+    pub fn watching_all(&self) -> Vec<(GroupId, PeerId)> {
+        self.watches.clone()
+    }
+
+    /// Adds a share to those watched. They are all in one group: watching
+    /// elsewhere stops the others.
+    pub fn watch(&mut self, g: GroupId, peer: PeerId) -> AppResult<()> {
+        if self.watches.contains(&(g, peer)) {
+            return Ok(());
+        }
+        if self.watches.iter().any(|w| w.0 != g) {
+            self.stop_watch();
+        }
+        if self.watches.len() >= MAX_WATCHES {
+            return Err(format!("watching {MAX_WATCHES} streams already").into());
+        }
         self.stop_local_preview();
-        self.stop_watch();
         // Room for a burst: a frame dropped here costs a freeze until the
         // next keyframe.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE);
+        let stream = Arc::new(Stream::new(peer));
+        self.shared.streams.lock().unwrap().push(stream.clone());
         let shared = self.shared.clone();
         let node = self.node.clone();
         let tag = gtag(g);
+        let decoding = stream.clone();
         let _ = std::thread::Builder::new()
             .name("zc-video-decoder".into())
-            .spawn(move || decode_loop(rx, shared, node, peer, tag));
-        self.inbound.routes.lock().unwrap().watch = Some((g, peer, tx));
-        self.watch = Some(Watching {
-            group: g,
+            .spawn(move || decode_loop(rx, shared, decoding, node, tag));
+        self.inbound.routes.lock().unwrap().watches.insert(
             peer,
-            speaker: None,
-        });
+            WatchRoute {
+                group: g,
+                tx,
+                stream,
+            },
+        );
+        self.watches.push((g, peer));
         self.ensure_watch_speaker();
+        Ok(())
     }
 
-    /// Outside a call there are no speakers open: open some for the share's
+    /// Outside a call there are no speakers open: open some for the shares'
     /// sound.
     fn ensure_watch_speaker(&mut self) {
-        if self.call.is_some() {
+        if self.call.is_some() || self.watch_speaker.is_some() {
             return;
         }
-        let Some(w) = &mut self.watch else { return };
-        if w.speaker.is_some() {
+        let Some(&(g, _)) = self.watches.first() else {
             return;
-        }
+        };
         // Without speakers the picture plays silently; nothing else to do.
         if let Ok(a) = Audio::playback(&self.shared.devices()) {
-            self.shared.attach(w.group, &a);
-            w.speaker = Some(a);
+            self.shared.attach(g, &a);
+            self.watch_speaker = Some(a);
         }
     }
 
+    /// Stops watching `peer`'s share; whether we were.
+    pub fn stop_watch_of(&mut self, peer: PeerId) -> bool {
+        let Some(at) = self.watches.iter().position(|w| w.1 == peer) else {
+            return false;
+        };
+        self.inbound.routes.lock().unwrap().watches.remove(&peer);
+        self.watches.remove(at);
+        self.shared.drop_stream(peer);
+        if self.watches.is_empty() && self.watch_speaker.take().is_some() {
+            self.shared.detach();
+        }
+        true
+    }
+
+    /// Stops watching every share.
     pub fn stop_watch(&mut self) {
-        self.inbound.routes.lock().unwrap().watch = None;
-        if let Some(w) = self.watch.take() {
-            self.shared.clear_video();
-            if w.speaker.is_some() {
-                self.shared.detach();
-            }
+        for (_, peer) in self.watching_all() {
+            self.stop_watch_of(peer);
         }
     }
 
@@ -2064,7 +2126,7 @@ impl Media {
 
     /// Files slow down while we talk, share or watch (if the user wants).
     pub fn update_busy(&self) {
-        let busy = self.call_group().is_some() || self.share.is_some() || self.watch.is_some();
+        let busy = self.call_group().is_some() || self.share.is_some() || !self.watches.is_empty();
         self.transfers.set_busy(busy);
     }
 }
@@ -2161,10 +2223,11 @@ impl Pacer {
 fn decode_loop(
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     shared: Arc<MediaShared>,
+    stream: Arc<Stream>,
     node: Node,
-    peer: PeerId,
     tag: [u8; 4],
 ) {
+    let peer = stream.peer;
     let Ok(mut decoder) = zc_video::VideoDecoder::new() else {
         return;
     };
@@ -2181,7 +2244,7 @@ fn decode_loop(
     let mut pacer = Pacer::default();
     loop {
         if let Some(img) = pacer.due(Instant::now()) {
-            shared.set_video(img);
+            shared.set_video(&stream, img);
         }
         let data = match rx.recv_timeout(pacer.wait(Instant::now())) {
             Ok(d) => d,
@@ -2219,12 +2282,12 @@ fn decode_loop(
                 let t = Instant::now();
                 let decoded = decoder.decode(&frame);
                 let us = t.elapsed().as_micros() as u64;
-                let old = shared.stats.decode_us.load(Ordering::Relaxed);
+                let old = stream.stats.decode_us.load(Ordering::Relaxed);
                 let avg = if old == 0 { us } else { (old * 7 + us) / 8 };
-                shared.stats.decode_us.store(avg, Ordering::Relaxed);
+                stream.stats.decode_us.store(avg, Ordering::Relaxed);
                 match decoded {
                     Ok(Some(img)) => {
-                        shared.stats.decoded.fetch_add(1, Ordering::Relaxed);
+                        stream.stats.decoded.fetch_add(1, Ordering::Relaxed);
                         pacer.push(Instant::now(), img)
                     }
                     Ok(None) => {}

@@ -438,7 +438,7 @@ async fn frames_skip_the_event_loop() {
     let shared = {
         let mut app = bob.app.lock().await;
         let (g, _, media) = app.test_parts();
-        media.watch(g.unwrap(), alice_id);
+        media.watch(g.unwrap(), alice_id).unwrap();
         media.shared.clone()
     };
     let (g, node) = {
@@ -461,6 +461,113 @@ async fn frames_skip_the_event_loop() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(held);
+}
+
+/// Sends Bob one frame from `from` and waits until it is counted.
+async fn send_frame_to(from: &Peer, to: &Peer, seq: u32) {
+    let to_id = to.app.lock().await.peer_id();
+    let (from_id, g, node) = {
+        let mut app = from.app.lock().await;
+        let id = app.peer_id();
+        let (g, node, _) = app.test_parts();
+        (id, g.unwrap(), node)
+    };
+    let shared = to.app.lock().await.test_parts().2.shared.clone();
+    let before = shared.frames_received_of(from_id);
+    drop(
+        node.send_frame(to_id, &crate::media::frame_packet(g, seq, &[0u8; 2000]))
+            .await
+            .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while shared.frames_received_of(from_id) == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "frame {seq} from {from_id} didn't arrive (bob {to_id}, {:?})",
+            to.app.lock().await.snapshot().watches
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Alice and Carol, with Bob watching both (no real capture or call).
+async fn watching_two() -> (Peer, Peer, Peer) {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create screens").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"screens\"").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+    // A newcomer's greeting clears what we thought they were doing: let the
+    // greetings arrive before watching.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let carol_id = carol.app.lock().await.peer_id();
+    {
+        let mut app = bob.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        media.watch(g.unwrap(), alice_id).unwrap();
+        media.watch(g.unwrap(), carol_id).unwrap();
+        // Again: nothing changes.
+        media.watch(g.unwrap(), alice_id).unwrap();
+    }
+    (alice, bob, carol)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_streams_can_be_watched_at_once() {
+    let (alice, bob, carol) = watching_two().await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let carol_id = carol.app.lock().await.peer_id();
+    let watches = bob.app.lock().await.snapshot().watches;
+    let ids: Vec<String> = watches.into_iter().map(|w| w.1).collect();
+    assert_eq!(ids, [alice_id.to_string(), carol_id.to_string()]);
+    send_frame_to(&alice, &bob, 1).await;
+    send_frame_to(&carol, &bob, 1).await;
+    // Four at most.
+    let mut app = bob.app.lock().await;
+    let (g, _, media) = app.test_parts();
+    let g = g.unwrap();
+    let other = |n: u8| Identity::from_secret(&[n; 32]).peer_id();
+    media.watch(g, other(1)).unwrap();
+    media.watch(g, other(2)).unwrap();
+    let err = media.watch(g, other(3)).unwrap_err().to_string();
+    assert!(err.contains("watching 4 streams already"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_sharer_stopping_leaves_the_other_watched() {
+    let (alice, bob, carol) = watching_two().await;
+    let carol_id = carol.app.lock().await.peer_id().to_string();
+    alice.app.lock().await.test_send_stream_end();
+    bob.until("only carol is watched", |s| {
+        s.watches.len() == 1 && s.watches[0].1 == carol_id
+    })
+    .await;
+    send_frame_to(&carol, &bob, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unwatch_stops_one_stream_or_all() {
+    let (alice, bob, carol) = watching_two().await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let carol_id = carol.app.lock().await.peer_id();
+    bob.cmd(&format!("/unwatch {alice_id}")).await;
+    let snap = bob.app.lock().await.snapshot();
+    assert_eq!(snap.watches.len(), 1);
+    assert_eq!(snap.watching.unwrap().1, carol_id.to_string());
+    {
+        let mut app = bob.app.lock().await;
+        let (g, _, media) = app.test_parts();
+        media.watch(g.unwrap(), alice_id).unwrap();
+    }
+    bob.cmd("/unwatch").await;
+    let snap = bob.app.lock().await.snapshot();
+    assert!(snap.watches.is_empty() && snap.watching.is_none());
 }
 
 /// Three members; Carol is away while the group is deleted. When she comes

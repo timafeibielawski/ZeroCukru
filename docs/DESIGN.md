@@ -246,39 +246,23 @@ a few viewers on a decent upload. Forwarding through viewers is planned
 Streams play on a retro TV with a remote control. The TV screen is always
 16:9 and never changes size, whatever is on it. Other shapes get black bars.
 
-- ON/OFF turns the TV on (it tunes the first stream) or off (screensaver).
-- CH▲ goes through the streams of people in the call, in the order they
-  started.
-- CH▼ tunes a random free English cartoon channel. Only you watch it;
-  nothing is sent to the call. The channel list comes from public lists,
-  filtered to English cartoons. Adult channels, re-streams of paid TV brands,
-  and channels that are blocked abroad or only on part of the day are
-  dropped. Then every channel is speed-tested, and only the 25 fastest are
-  kept, at most two of any one show. The list is refreshed once a day.
-  Channels that fail while playing are skipped automatically. The first time you use it, the app tells you that
-  it will contact those TV stations directly.
-- VOL and MUTE control the TV's sound. INFO opens the stats panel.
+- ON/OFF turns the TV on (it tunes the first stream) or off. Off stops
+  every stream, closes every pop-out window and any open file.
+- CH▲ and CH▼ go through the streams of people in the call, in the order
+  they started.
+- VOL changes the sound of what is in front: a file open over the window,
+  else the stream you clicked last (the TV's by default). MUTE silences
+  all streams. INFO opens the stats panel, with a preview of your own
+  stream while you share.
 
-How the internet TV plays: one ffmpeg reads the channel and gives out
-both the picture and the sound, each counted from the same starting
-moment, so picture number 250 and the sound at 10 seconds belong
-together. The app reads up to 2 seconds ahead, which rides over network
-hiccups instead of freezing, and starts once 1 second is waiting. One clock
-then sends each bit of sound when it is due, and shows each picture a
-little later (120 ms by default), because the sound still waits in the
-speakers' buffer before you hear it. "TV picture delay" in Settings changes
-that. Before a channel is kept, the app loads its playlist down to the
-start of a real video piece, so channels behind a login, an error page or
-DRM never make the list; a channel that still fails to play is dropped
-from the list for the day.
+You can watch up to 4 streams at once. Each one is asked for separately
+from its sharer, decoded on its own, and has its own volume. Double-click
+the TV to pop the stream out into a small always-on-top window, then tune
+another one in; double-click a window to put it back on the TV.
 
-Double-clicking a stream or the internet TV opens it in a small
-always-on-top window; double-clicking that window puts it back.
-
-The same player plays shared videos and music. You can click or drag the
-time bar to jump, Space plays and pauses, and the arrow keys jump 5
-seconds. Videos and the internet TV are decoded by ffmpeg, which has to be
-installed.
+Shared videos and music open over the window, like pictures. You can click
+or drag the time bar to jump, Space plays and pauses, and the arrow keys
+jump 5 seconds. Videos are decoded by ffmpeg, which has to be installed.
 
 The radio: paste a song link, and the first person to add one becomes the
 DJ. Their PC fetches the audio and streams it to everyone in the call at
@@ -338,8 +322,6 @@ shortcuts are pointed at the new icon.
   not your IP.
 - A bad member: anyone can mute a person for themselves at once. Removing a
   member from a group isn't built yet.
-- Internet TV: ffmpeg is only allowed to use web protocols, so a channel
-  list can't make it open files on your PC.
 
 
 ## 13. Known gaps and plans
@@ -359,7 +341,7 @@ shortcuts are pointed at the new icon.
   the DHT both work without it), but the free plan it runs on can't host a
   relay. The plan is our own relay later, plus finding friends on the same
   local network.
-- ffmpeg has to be installed separately for videos and the internet TV.
+- ffmpeg has to be installed separately for videos.
 - Not built yet: removing a member from a group, stripping location data
   from shared photos, one-to-one mail, custom profile styles, and sharing
   old history with new members.

@@ -14,9 +14,6 @@ pub enum TrackKind {
     Preview,
     /// The sound of a screen share being watched.
     Screen,
-    /// An internet TV channel, played on this PC only; follows the
-    /// remote's volume and mute, and deafen silences it.
-    Tv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +41,9 @@ pub struct Mixer {
     pub radio_volume: f32,
     /// The sound of a watched screen share, apart from voices.
     pub screen_volume: f32,
+    /// Shares with a volume of their own, by sharer, in place of
+    /// `screen_volume`.
+    pub peer_screen_volume: HashMap<[u8; 32], f32>,
     /// The stream has its own mute; deafen leaves it playing.
     pub screen_muted: bool,
     /// Silences voices and the radio, not a watched stream.
@@ -141,6 +141,7 @@ impl Default for Mixer {
             voice_volume: 1.0,
             radio_volume: 0.6,
             screen_volume: 1.0,
+            peer_screen_volume: HashMap::new(),
             screen_muted: false,
             deafened: false,
             chime: Default::default(),
@@ -222,6 +223,7 @@ impl Mixer {
         let radio_volume = self.radio_volume;
         let screen_volume = self.screen_volume;
         let screen_muted = self.screen_muted;
+        let peer_screen_volume = &self.peer_screen_volume;
         self.tracks
             .retain(|_, t| t.last_packet.elapsed() < TRACK_TIMEOUT);
         for (key, t) in self.tracks.iter_mut() {
@@ -237,8 +239,14 @@ impl Mixer {
                         TrackKind::Radio => (radio_volume, &mut out, deafened),
                         // A file played here goes quiet with the stream's mute.
                         TrackKind::Preview => (radio_volume, &mut out, deafened || screen_muted),
-                        TrackKind::Screen => (screen_volume, &mut out, screen_muted),
-                        TrackKind::Tv => (screen_volume, &mut out, deafened || screen_muted),
+                        TrackKind::Screen => (
+                            peer_screen_volume
+                                .get(&key.peer)
+                                .copied()
+                                .unwrap_or(screen_volume),
+                            &mut out,
+                            screen_muted,
+                        ),
                     };
                     let (gl, gr) = match key.kind {
                         TrackKind::Voice => {

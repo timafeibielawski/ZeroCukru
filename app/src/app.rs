@@ -439,6 +439,8 @@ pub struct Snapshot {
     pub sharing_private: bool,
     /// Whose screen we watch: name and full id.
     pub watching: Option<(String, String)>,
+    /// Every screen we watch (name and full id), in the order started.
+    pub watches: Vec<(String, String)>,
     pub radio: Option<RadioView>,
     /// The current group's text channels, in order.
     pub channels: Vec<ChannelView>,
@@ -814,6 +816,12 @@ impl App {
                 .media
                 .watching()
                 .map(|(_, p)| (self.name_of(&p), p.to_string())),
+            watches: self
+                .media
+                .watching_all()
+                .into_iter()
+                .map(|(_, p)| (self.name_of(&p), p.to_string()))
+                .collect(),
             ..Default::default()
         };
         let Some(g) = self.current else {
@@ -1194,6 +1202,18 @@ impl App {
             .insert(peer, (Quality::FULL_HD_30.label(), true));
     }
 
+    /// For tests: tells the group our stream ended, without one running.
+    #[cfg(test)]
+    pub(crate) fn test_send_stream_end(&mut self) {
+        let g = self.current.unwrap();
+        let signal = Signal::Screen {
+            quality: None,
+            private: false,
+            viewers: 0,
+        };
+        self.send_signal(g, &signal, None).unwrap();
+    }
+
     /// For tests: sends an edit for any message id, as a cheater would.
     #[cfg(test)]
     pub(crate) fn test_forge_edit(&mut self, id: [u8; 32], text: &str) {
@@ -1529,7 +1549,7 @@ impl App {
             "share" => self.share_on(rest)?,
             "unshare" => self.share_off(),
             "watch" => self.watch(rest)?,
-            "unwatch" => self.unwatch()?,
+            "unwatch" => self.unwatch(rest)?,
             "radio" => self.radio_add(rest)?,
             "skip" => self.radio_skip()?,
             "radiostop" => self.radio_stop()?,
@@ -1857,8 +1877,8 @@ impl App {
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&who);
         }
-        if self.media.watching() == Some((g, who)) {
-            self.media.stop_watch();
+        if self.media.watching_all().contains(&(g, who)) {
+            self.media.stop_watch_of(who);
         }
         let me = self.peer_id();
         let remover = members.iter().filter(|p| **p != who).min().copied();
@@ -1901,7 +1921,7 @@ impl App {
         if self.media.sharing().is_some_and(|s| s.0 == g) {
             self.media.stop_share();
         }
-        if self.media.watching().is_some_and(|w| w.0 == g) {
+        if self.media.watching_all().iter().any(|w| w.0 == g) {
             self.media.stop_watch();
         }
         if self.radio_host.as_ref().is_some_and(|h| h.group == g) {
@@ -2648,7 +2668,7 @@ impl App {
         };
         // Streams are for people in the call: leaving ends mine and what I watch.
         self.share_off();
-        let _ = self.unwatch();
+        let _ = self.unwatch("");
         self.media.leave_call();
         let me = self.peer_id();
         if let Some(v) = self.voice.get_mut(&g) {
@@ -2779,19 +2799,28 @@ impl App {
         if !self.screens.get(&g).is_some_and(|s| s.contains_key(&peer)) {
             return Err("that member is not sharing a screen".into());
         }
-        self.unwatch()?;
-        self.media.watch(g, peer);
+        if self.media.watching_all().contains(&(g, peer)) {
+            return Ok(vec![]);
+        }
+        self.media.watch(g, peer)?;
         self.send_signal(g, &Signal::Watch { on: true }, Some(peer))?;
         Ok(vec![format!("Watching {}'s screen.", self.name_of(&peer))])
     }
 
-    fn unwatch(&mut self) -> AppResult<Vec<String>> {
-        let Some((g, peer)) = self.media.watching() else {
-            return Ok(vec![]);
+    /// `/unwatch [<member id>]`: one stream, or all of them.
+    fn unwatch(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let only: Option<PeerId> = match arg.trim() {
+            "" => None,
+            id => Some(id.parse().map_err(|_| "usage: /unwatch [<member id>]")?),
         };
-        self.media.stop_watch();
-        if self.groups.contains_key(&g) {
-            self.send_signal(g, &Signal::Watch { on: false }, Some(peer))?;
+        for (g, peer) in self.media.watching_all() {
+            if only.is_some_and(|p| p != peer) {
+                continue;
+            }
+            self.media.stop_watch_of(peer);
+            if self.groups.contains_key(&g) {
+                self.send_signal(g, &Signal::Watch { on: false }, Some(peer))?;
+            }
         }
         Ok(vec![])
     }
@@ -3121,8 +3150,8 @@ impl App {
         if let Some(s) = self.screens.get_mut(&g) {
             s.remove(&p);
         }
-        if self.media.watching() == Some((g, p)) {
-            self.media.stop_watch();
+        if self.media.watching_all().contains(&(g, p)) {
+            self.media.stop_watch_of(p);
         }
         if self.media.remove_viewer(p) {
             let _ = self.announce_viewers(g);
@@ -3261,8 +3290,8 @@ impl App {
                     }
                     None => {
                         screens.remove(&sender);
-                        if self.media.watching() == Some((g, sender)) {
-                            self.media.stop_watch();
+                        if self.media.watching_all().contains(&(g, sender)) {
+                            self.media.stop_watch_of(sender);
                             out.push(format!("{} stopped sharing.", self.name_of(&sender)));
                         }
                     }
@@ -3270,8 +3299,8 @@ impl App {
             }
             Signal::Leave => out.extend(self.member_left(g, sender)?),
             Signal::WatchRefused => {
-                if self.media.watching() == Some((g, sender)) {
-                    self.media.stop_watch();
+                if self.media.watching_all().contains(&(g, sender)) {
+                    self.media.stop_watch_of(sender);
                     out.push(format!(
                         "{}'s stream is only for people in the call.",
                         self.name_of(&sender)
@@ -3373,7 +3402,8 @@ Commands:
   /share [open|private] [screen <id> | window <id> | camera [<n>]], /unshare
                       share your screen or one window at 1080p 30 fps;
                       private: only people in the call can watch
-  /watch <member id>, /unwatch          watch a member's screen
+  /watch <member id>                    watch a member's screen (up to 4 at once)
+  /unwatch [<member id>]                stop one stream, or all of them
   /radio <link>       queue a song; /skip, /radiostop
   /export <path>      save your account to open on another PC (terminal client)
   /whoami             show your peer id

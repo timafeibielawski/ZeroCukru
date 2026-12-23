@@ -1073,32 +1073,6 @@ pub fn paint_avatar(
     );
 }
 
-/// Small text with a soft glow of its own colour behind it.
-pub fn glowing(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        text.to_string(),
-        egui::TextStyle::Small.resolve(ui.style()),
-        color,
-    );
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(4.0, 2.0), Sense::hover());
-    let at = rect.min + vec2(2.0, 1.0);
-    // A little softer than the plain colour.
-    let color = color.gamma_multiply(0.85);
-    let p = ui.painter();
-    for (r, alpha) in [(1.4, 15u8), (0.8, 26)] {
-        for i in 0..8 {
-            let a = i as f32 / 8.0 * std::f32::consts::TAU;
-            p.galley_with_override_text_color(
-                at + vec2(a.cos(), a.sin()) * r,
-                galley.clone(),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
-            );
-        }
-    }
-    p.galley(at, galley, color);
-    resp
-}
-
 /// The red ring around a member who is streaming.
 pub fn live_ring(p: &egui::Painter, face: Rect) {
     let r = face.width() / 2.0 + 3.5;
