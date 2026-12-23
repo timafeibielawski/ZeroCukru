@@ -559,6 +559,34 @@ async fn one_sharer_stopping_leaves_the_other_watched() {
     send_frame_to(&carol, &bob, 1).await;
 }
 
+/// Every viewer tuning in makes the streamer tell everything again; the
+/// channels must keep their order through that.
+#[tokio::test(flavor = "multi_thread")]
+async fn telling_again_keeps_the_channel_order() {
+    let (alice, bob, _carol) = watching_two().await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let starts = |s: &crate::app::Snapshot| -> Vec<std::time::Instant> {
+        let a = s.members.iter().find(|m| m.key == alice_id.0).unwrap();
+        a.streams.iter().map(|s| s.since).collect()
+    };
+    let tell = async |last: &str| {
+        let live = [(0, "Chrome"), (1, "Camera"), (2, last)];
+        alice.app.lock().await.test_send_streams(&live);
+        bob.until("bob hears it", |s| {
+            let a = s.members.iter().find(|m| m.key == alice_id.0).unwrap();
+            a.streams
+                .last()
+                .is_some_and(|l| l.name.as_deref() == Some(last))
+        })
+        .await;
+        starts(&bob.app.lock().await.snapshot())
+    };
+    let first = tell("one").await;
+    assert_eq!(first.len(), 3);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(tell("two").await, first);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_member_can_stream_several_things() {
     let (alice, bob, _carol) = watching_two().await;

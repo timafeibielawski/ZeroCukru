@@ -265,8 +265,10 @@ Streams play on a retro TV with a remote control. The TV screen is always
 
 - ON/OFF turns the TV on (it tunes the first stream) or off. Off stops
   every stream, closes every pop-out window and any open file.
-- CH▲ and CH▼ go through the streams of people in the call, in the order
-  they started.
+- CH▲ and CH▼ go through every stream in the call, your own included, in
+  the order they started. The TV shows the place, like "CH 2/4", with "ME"
+  for your own. A popped-out stream is a channel too: its window plays on
+  when you tune away.
 - VOL changes the sound of what is in front: a file open over the window,
   else the stream you clicked last (the TV's by default). MUTE silences
   all streams. INFO opens the stats panel, with a preview of your own

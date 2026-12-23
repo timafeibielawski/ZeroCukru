@@ -818,6 +818,32 @@ impl Gui {
             31,
         );
         let media = self.media.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Notifications").font(hand(21.0)).color(INK));
+            let r = ui.add(
+                egui::Slider::new(&mut self.cue_volume, 0.0..=super::CUE_VOLUME_MAX)
+                    .show_value(false)
+                    .step_by(0.05),
+            );
+            ui.label(
+                RichText::new(format!("{:.0}%", self.cue_volume * 100.0))
+                    .font(hand(19.0))
+                    .color(INK),
+            );
+            if r.double_clicked() {
+                self.cue_volume = 1.0;
+            }
+            // Saved, and heard once, when the slider is let go.
+            if r.drag_stopped() || r.double_clicked() || (r.changed() && !r.dragged()) {
+                self.save_window_prefs();
+                if let Some(m) = &media {
+                    m.set_cue_volume(self.cue_volume);
+                    m.message_chime();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Message, join and leave sounds. Double-click for 100%");
         match &media {
             // The design screenshot shows the menus with made-up devices.
             None if cfg!(test) && std::env::var("ZC_SHOT_MENU").is_ok() => {

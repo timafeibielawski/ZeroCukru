@@ -1402,15 +1402,16 @@ pub fn viewer_eye(ui: &mut Ui, height: f32) -> Response {
     let c = rect.center();
     let (hw, hh) = (rect.width() / 2.0, rect.height() / 2.0);
     let n = 24;
+    // sin(pi) comes out just under 0, and a power of that is no number.
     let mut lid: Vec<Pos2> = (0..=n)
         .map(|i| {
             let t = i as f32 / n as f32 * std::f32::consts::PI;
-            pos2(c.x - hw * t.cos(), c.y - hh * t.sin().powf(0.8))
+            pos2(c.x - hw * t.cos(), c.y - hh * t.sin().max(0.0).powf(0.8))
         })
         .collect();
     lid.extend((1..n).map(|i| {
         let t = i as f32 / n as f32 * std::f32::consts::PI;
-        pos2(c.x + hw * t.cos(), c.y + hh * t.sin().powf(0.8))
+        pos2(c.x + hw * t.cos(), c.y + hh * t.sin().max(0.0).powf(0.8))
     }));
     p.add(Shape::convex_polygon(
         lid,

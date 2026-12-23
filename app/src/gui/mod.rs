@@ -233,6 +233,9 @@ pub struct Gui {
     tuned: Option<(std::time::Instant, String)>,
     /// The stream the player showed last frame, to notice a change.
     last_watch: Option<String>,
+    /// The channel picked for the TV: any stream on air, ours and popped-out
+    /// ones too. None: whatever we watch, else our own.
+    tv: Option<String>,
     /// Where the remote was drawn last (the tests click on it).
     remote_rect: Rect,
     /// The remote's bottom right corner, from the stage's bottom right.
@@ -292,6 +295,8 @@ pub struct Gui {
     notify: bool,
     /// A sound for each burst of incoming messages.
     message_sound: bool,
+    /// Loudness of the message, join and leave sounds, 1 = 100%.
+    cue_volume: f32,
     sound_burst: Burst,
     /// Chat message text size, as a multiple of the normal size.
     pub(super) chat_text: f32,
@@ -465,6 +470,11 @@ impl Gui {
             set_background(true, &data_dir);
         }
         let message_sound = !prefs.contains("msound=off");
+        let cue_volume = prefs
+            .lines()
+            .find_map(|l| l.strip_prefix("cuevol="))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map_or(1.0, |v| v.clamp(0.0, CUE_VOLUME_MAX));
         let chat_text = prefs
             .lines()
             .find_map(|l| l.strip_prefix("chattext="))
@@ -511,6 +521,7 @@ impl Gui {
             bounce: (egui::Pos2::ZERO, Vec2::ZERO),
             tuned: None,
             last_watch: None,
+            tv: None,
             remote_rect: Rect::NOTHING,
             remote_offset: Vec2::ZERO,
             player_rect: Rect::NOTHING,
@@ -542,6 +553,7 @@ impl Gui {
             editing: None,
             notify,
             message_sound,
+            cue_volume,
             sound_burst: Burst::default(),
             chat_text,
             notified: Default::default(),
@@ -590,13 +602,14 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
                 on_off(self.message_sound),
                 self.chat_text,
-                on_off(self.background)
+                on_off(self.background),
+                self.cue_volume
             ),
         );
     }
@@ -922,6 +935,7 @@ impl Gui {
         self.status = None;
         self.videos.clear();
         self.pips.clear();
+        self.tv = None;
         self.preview_tex.clear();
         self.fullscreen = false;
         self.snapshot = Snapshot::default();
@@ -1003,6 +1017,7 @@ impl Gui {
             match msg {
                 ToUi::Opened(media) => {
                     self.screen = Screen::Main;
+                    media.set_cue_volume(self.cue_volume);
                     self.media = Some(media);
                     self.busy = false;
                     self.profile_exists = true;
@@ -2469,6 +2484,7 @@ impl Gui {
             // Everything goes: every stream, every pop-out, any file.
             self.stop_files();
             self.pips.clear();
+            self.tv = None;
             if !self.watches().is_empty() {
                 self.command("/unwatch");
             }
@@ -2602,11 +2618,81 @@ impl Gui {
         }
     }
 
-    /// The stream on the TV: the first watched one that isn't popped out.
+    /// The stream of someone else's on the TV: the channel picked, else the
+    /// first watched one that isn't popped out.
     fn tv_stream(&self) -> Option<(String, String)> {
+        if let Some(id) = &self.tv {
+            if self.snapshot.sharing.iter().any(|s| s.id == *id) {
+                return None;
+            }
+            if let Some(w) = self.watches().into_iter().find(|w| w.1 == *id) {
+                return Some(w);
+            }
+            // Just picked: its first picture is on the way.
+            if let Some((m, s)) = self.find_stream(id) {
+                let title = match &s.name {
+                    Some(name) => format!("{}: {name}", m.name),
+                    None => m.name.clone(),
+                };
+                return Some((title, id.clone()));
+            }
+        }
         self.watches()
             .into_iter()
             .find(|(_, id)| !self.pips.contains(id))
+    }
+
+    /// Our own stream on the TV: the one picked, else the first while
+    /// nothing else is on.
+    fn tv_own(&self) -> Option<&zerocukru::app::StreamView> {
+        let own = &self.snapshot.sharing;
+        let picked = own.iter().find(|s| Some(&s.id) == self.tv.as_ref());
+        picked.or_else(|| own.first().filter(|_| self.tv_stream().is_none()))
+    }
+
+    /// Whatever stream is on the TV, ours or not.
+    fn tv_id(&self) -> Option<String> {
+        let own = || self.tv_own().map(|s| s.id.clone());
+        self.tv_stream().map(|w| w.1).or_else(own)
+    }
+
+    /// Puts a channel on the TV. What was on stops, unless it is ours or
+    /// also plays in a pop-out.
+    fn tune(&mut self, id: String) {
+        let old = self.tv_stream().map(|w| w.1);
+        if old.as_ref() == Some(&id) {
+            return;
+        }
+        let own = self.snapshot.sharing.iter().any(|s| s.id == id);
+        let watched = self.watches().iter().any(|w| w.1 == id);
+        if let Some(old) = old.filter(|o| !self.pips.contains(o)) {
+            self.command(format!("/unwatch {old}"));
+        } else if !own && !watched && self.watches().len() >= zerocukru::media::MAX_WATCHES {
+            self.note(
+                "4 streams are on already: close a pop-out first.".into(),
+                false,
+            );
+            return;
+        }
+        if !own && !watched {
+            self.command(format!("/watch {id}"));
+        }
+        self.tv_off = false;
+        self.focus = Some(id.clone());
+        self.tv = Some(id);
+    }
+
+    /// CH up (1) or down (-1): round all the channels, the earliest first.
+    fn change_channel(&mut self, step: i32) {
+        let ids: Vec<String> = self.channels().iter().map(|s| s.id.clone()).collect();
+        let now = self.tv_id();
+        let osd = match next_stream(&ids, now.as_deref(), step) {
+            Some(i) if Some(&ids[i]) != now.as_ref() => return self.tune(ids[i].clone()),
+            // The only one there is: say so, so the key isn't dead.
+            Some(i) => self.channel_of(&ids[i]).unwrap_or_default(),
+            None => "NO STREAMS".into(),
+        };
+        self.tuned = Some((std::time::Instant::now(), osd));
     }
 
     /// The stream the remote's volume works on: the last one clicked if it
@@ -2681,7 +2767,7 @@ impl Gui {
             .find_map(|m| Some((m, m.streams.iter().find(|s| s.id == id)?)))
     }
 
-    /// Every stream we could watch, the earliest first.
+    /// Everyone else's streams, the earliest first.
     fn on_air(&self) -> Vec<&zerocukru::app::StreamView> {
         let others = self.snapshot.members.iter().filter(|m| !m.me);
         let mut live: Vec<_> = others.flat_map(|m| &m.streams).collect();
@@ -2689,13 +2775,32 @@ impl Gui {
         live
     }
 
+    /// The TV's channels: every stream in the call, ours too, the earliest
+    /// first.
+    fn channels(&self) -> Vec<&zerocukru::app::StreamView> {
+        if !self.snapshot.in_call {
+            return vec![];
+        }
+        let mut all = self.on_air();
+        all.extend(&self.snapshot.sharing);
+        all.sort_by_key(|s| s.since);
+        all
+    }
+
     /// The player: the stream on the TV, else our own, else static (or a
     /// note when every stream is popped out). Files from the chat open
     /// over the window instead.
     fn player(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let tv_off = self.tv_off;
+        // A channel that went off air is forgotten: it mustn't come back by
+        // itself when the same person streams again.
+        if let Some(id) = &self.tv
+            && !self.channels().iter().any(|s| s.id == *id)
+        {
+            self.tv = None;
+        }
         let on_tv = self.tv_stream();
-        let own = self.snapshot.sharing.first().cloned();
+        let own = self.tv_own().cloned();
         let popped = !self.pips.is_empty();
         let on = match &on_tv {
             Some((_, id)) => self.find_stream(id).map(|(_, s)| s.clone()),
@@ -2797,7 +2902,7 @@ impl Gui {
         let time = ui.input(|i| i.time);
         ui.painter().rect_filled(video, 0.0, Color32::BLACK);
         let mut v = ui.new_child(egui::UiBuilder::new().max_rect(video));
-        let watch_id = on_tv.as_ref().map(|w| w.1.clone());
+        let watch_id = self.tv_id();
         if watch_id != self.last_watch {
             let label = match &watch_id {
                 Some(id) => self.channel_of(id).unwrap_or_else(|| "CH --".into()),
@@ -2868,7 +2973,10 @@ impl Gui {
                 self.focus = Some(id.clone());
             }
             if hit.double_clicked() {
-                self.pips.push(id.clone());
+                if !self.pips.contains(id) {
+                    self.pips.push(id.clone());
+                }
+                self.tv = None;
             }
             hit.on_hover_text("Double-click for picture-in-picture");
         }
@@ -2914,20 +3022,16 @@ impl Gui {
         egui::pos2(x + 66.0, top + 50.0)
     }
 
-    /// A stream's channel: its sender's place among the other members, from
-    /// 1, and which of their streams it is when they send several.
+    /// A stream's place among the channels, as the TV shows it.
     fn channel_of(&self, id: &str) -> Option<String> {
-        let others = self.snapshot.members.iter().filter(|m| !m.me);
-        for (i, m) in others.enumerate() {
-            if let Some(at) = m.streams.iter().position(|s| s.id == id) {
-                return Some(if m.streams.len() > 1 {
-                    format!("CH {:02}-{}", i + 1, at + 1)
-                } else {
-                    format!("CH {:02}", i + 1)
-                });
-            }
-        }
-        None
+        let all = self.channels();
+        let at = all.iter().position(|s| s.id == id)? + 1;
+        let mine = self.snapshot.sharing.iter().any(|s| s.id == id);
+        Some(format!(
+            "CH {at}/{}{}",
+            all.len(),
+            if mine { " ME" } else { "" }
+        ))
     }
 
     /// A remote floating over the window, standing upright: OFF and INFO
@@ -2941,15 +3045,12 @@ impl Gui {
             return;
         }
         let in_call = self.snapshot.in_call;
-        // Channels: the streams you can watch now, in the order they went on
-        // air. Popped-out ones keep playing; the channel keys move the TV
-        // among the others.
-        let live: Vec<String> = self
+        let first = self
             .on_air()
-            .into_iter()
-            .filter(|s| in_call && !self.pips.contains(&s.id))
-            .map(|s| s.id.clone())
-            .collect();
+            .first()
+            .filter(|_| in_call)
+            .map(|s| s.id.clone());
+        let on_air = self.channels().len();
         let watching = self.tv_stream().map(|w| w.1);
         let focus = self.focus_stream();
         let media = self.media.clone();
@@ -2963,7 +3064,6 @@ impl Gui {
         let stretch = 1.15;
         let height = (30.0 + 26.0 + 16.0 + pad_d + 22.0) * stretch;
 
-        let mut cmd: Vec<String> = Vec::new();
         let mut moved = Vec2::ZERO;
         let mut details = false;
         let mut power = false;
@@ -3023,7 +3123,7 @@ impl Gui {
                 p.circle_filled(
                     led,
                     3.0,
-                    if live.is_empty() {
+                    if on_air == 0 {
                         Color32::from_rgb(70, 30, 34)
                     } else {
                         Color32::from_rgb(255, 60, 70)
@@ -3187,9 +3287,9 @@ impl Gui {
             // Switching on tunes the first transmission, if nothing is watched.
             if tv_off
                 && watching.is_none()
-                && let Some(first) = live.first()
+                && let Some(first) = first
             {
-                cmd.push(format!("/watch {first}"));
+                self.tune(first);
             }
         }
         if mute {
@@ -3224,21 +3324,7 @@ impl Gui {
             ));
         }
         if channel != 0 {
-            // The live streams, earliest first, round and round.
-            match next_stream(&live, watching.as_deref(), channel) {
-                Some(i) if Some(&live[i]) != watching.as_ref() => {
-                    if let Some(old) = &watching {
-                        cmd.push(format!("/unwatch {old}"));
-                    }
-                    cmd.push(format!("/watch {}", live[i]));
-                    self.focus = Some(live[i].clone());
-                }
-                Some(_) => {}
-                None => self.tuned = Some((std::time::Instant::now(), "NO STREAMS".into())),
-            }
-        }
-        for c in cmd {
-            self.command(&c);
+            self.change_channel(channel);
         }
     }
 
@@ -3467,14 +3553,19 @@ impl Gui {
             self.pips.retain(|p| *p != id);
             if let Some(old) = was
                 && old != id
+                && !self.pips.contains(&old)
             {
                 self.command(format!("/unwatch {old}"));
             }
-            self.focus = Some(id);
+            self.focus = Some(id.clone());
+            self.tv = Some(id);
         }
         if let Some(id) = close {
             self.pips.retain(|p| *p != id);
-            self.command(format!("/unwatch {id}"));
+            // Still wanted if the TV shows it too.
+            if self.tv.as_ref() != Some(&id) {
+                self.command(format!("/unwatch {id}"));
+            }
         }
     }
 
@@ -5648,6 +5739,9 @@ fn rename_group_dialog(name: String) -> Dialog {
     }
 }
 
+/// Notification sounds go up to 200%.
+const CUE_VOLUME_MAX: f32 = 2.0;
+
 /// The toolbar's share button.
 const SHARE: &str = "Share";
 
@@ -5819,7 +5913,6 @@ pub(super) fn volume_slider(ui: &mut egui::Ui, label: RichText, gain: f32) -> Op
     moved
 }
 
-/// The main screen, else the first thing listed.
 /// The first time a new version runs, points old shortcuts (Start Menu,
 /// Desktop, taskbar pins) at the exe's own icon, so an in-place update
 /// shows the new one. The version last run is kept next to the prefs.
@@ -7331,12 +7424,98 @@ mod tests {
         let mut cago = member("Cago", false);
         cago.streams.push(stream("Cago", 1, "Camera"));
         gui.snapshot.members = vec![member("tim", true), member("alice", false), cago];
-        assert_eq!(gui.channel_of("alice-id").as_deref(), Some("CH 01"));
-        assert_eq!(gui.channel_of("Cago-id/1").as_deref(), Some("CH 02-2"));
+        gui.snapshot.in_call = true;
+        gui.snapshot.sharing = vec![stream("tim", 2, "Chrome")];
+        assert_eq!(gui.channel_of("Cago-id/1").as_deref(), Some("CH 3/4"));
+        assert_eq!(gui.channel_of("tim-id/2").as_deref(), Some("CH 4/4 ME"));
         let ids: Vec<&str> = gui.on_air().iter().map(|s| s.id.as_str()).collect();
         // The earliest first; Cago's camera started last.
         assert_eq!(ids.last(), Some(&"Cago-id/1"));
         assert_eq!(ids.len(), 3);
+        // CH up goes through all four and round again, ours included. The
+        // app does what it's told: one stream watched beside the pop-outs.
+        let mut round = vec![];
+        for _ in 0..5 {
+            gui.change_channel(1);
+            let on = gui.tv_id().unwrap();
+            let own = on.starts_with("tim");
+            assert_eq!(gui.tv_own().is_some(), own);
+            gui.snapshot.watches = if own {
+                vec![]
+            } else {
+                vec![(on.clone(), on.clone())]
+            };
+            round.push(on);
+        }
+        let mut sorted = round[..4].to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 4, "a channel was skipped: {round:?}");
+        assert_eq!(round[0], round[4]);
+        // A popped-out stream is a channel too, and plays on when left.
+        gui.tv = Some("Cago-id".into());
+        gui.pips = vec!["Cago-id".into()];
+        gui.snapshot.watches = vec![("Cago".into(), "Cago-id".into())];
+        gui.last_command = None;
+        gui.tune("tim-id/2".into());
+        assert_eq!(gui.last_command, None);
+        gui.tune("Cago-id".into());
+        assert_eq!(gui.last_command, None);
+        assert_eq!(gui.tv_id().as_deref(), Some("Cago-id"));
+    }
+
+    /// With a stream on the TV, everything drawn has a real place, from the
+    /// very first frame on.
+    #[test]
+    fn the_tv_draws_only_real_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.tv_off = false;
+        gui.snapshot = Snapshot {
+            me: "tim".into(),
+            groups: vec![GroupView {
+                name: "cool kids".into(),
+                members: 2,
+            }],
+            current: Some(0),
+            members: vec![member("alice", false), member("tim", true)],
+            watching: Some(("alice".into(), "alice-id".into())),
+            in_call: true,
+            ..Default::default()
+        };
+        let picture = egui::ColorImage::filled([1280, 720], Color32::WHITE);
+        gui.test_video = Some(ctx.load_texture("test", picture, TextureOptions::LINEAR));
+        for n in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1184.0, 998.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                gui.main_layout(ui);
+            });
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                // Empty text has no bounds; that's fine.
+                if !matches!(s.shape, egui::Shape::Text(_)) {
+                    let r = s.shape.visual_bounding_rect();
+                    assert!(!r.any_nan(), "frame {n}: {:?}", s.shape);
+                }
+            }
+            let _ = ctx.tessellate(out.shapes, 1.0);
+        }
     }
 
     #[test]

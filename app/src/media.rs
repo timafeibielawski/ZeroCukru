@@ -309,6 +309,8 @@ pub struct MediaShared {
     deafened: AtomicBool,
     /// The watched stream's sound is off (deafen leaves it alone).
     stream_muted: AtomicBool,
+    /// Loudness of the join, leave and message sounds (f32 bits, 1 = 100%).
+    cue_volume: AtomicU32,
     local_previewing: AtomicBool,
     /// Position and length (ms) of the file playing on this PC.
     preview_progress: Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
@@ -445,6 +447,8 @@ impl MediaShared {
             muted: AtomicBool::new(false),
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
+            // Tests join calls: not a sound from them.
+            cue_volume: AtomicU32::new(if cfg!(test) { 0f32 } else { 1.0 }.to_bits()),
             local_previewing: AtomicBool::new(false),
             preview_progress: Mutex::new(None),
             devices: Mutex::new(Default::default()),
@@ -1088,17 +1092,29 @@ impl MediaShared {
         self.with_mixer(|m| m.radio_volume = v);
     }
 
+    pub fn set_cue_volume(&self, v: f32) {
+        self.cue_volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    /// A cue at the volume chosen in Settings; none at 0.
+    fn cue(&self, n: usize) -> Option<Arc<Vec<f32>>> {
+        at_volume(
+            cues()[n].as_ref()?,
+            f32::from_bits(self.cue_volume.load(Ordering::Relaxed)),
+        )
+    }
+
     /// The short cue for someone joining (or leaving) the call.
     pub fn chime(&self, join: bool) {
-        if let Some(cue) = &cues()[usize::from(!join)] {
-            self.with_mixer(|m| m.chime(cue.clone()));
+        if let Some(cue) = self.cue(usize::from(!join)) {
+            self.with_mixer(|m| m.chime(cue));
         }
     }
 
     /// The cue for a message from someone else. Out of a call there is no
     /// open speaker, so one is opened just for the cue.
     pub fn message_chime(&self) {
-        if let Some(cue) = cues()[2].clone() {
+        if let Some(cue) = self.cue(2) {
             self.play_cue(cue);
         }
     }
@@ -1356,7 +1372,7 @@ type SystemSound = zc_voice::loopback::SystemAudio;
 type SystemSound = ();
 
 /// How many streams can be watched at once.
-const MAX_WATCHES: usize = 4;
+pub const MAX_WATCHES: usize = 4;
 /// How many streams one person can send at once.
 pub const MAX_SHARES: usize = 3;
 
@@ -2555,6 +2571,16 @@ fn decode_loop(
     }
 }
 
+fn at_volume(cue: &Arc<Vec<f32>>, v: f32) -> Option<Arc<Vec<f32>>> {
+    if v <= 0.0 {
+        None
+    } else if v == 1.0 {
+        Some(cue.clone())
+    } else {
+        Some(Arc::new(cue.iter().map(|s| s * v).collect()))
+    }
+}
+
 /// The sound cues, decoded once: join, leave, message.
 fn cues() -> &'static [Option<Arc<Vec<f32>>>; 3] {
     static CUES: std::sync::OnceLock<[Option<Arc<Vec<f32>>>; 3]> = std::sync::OnceLock::new();
@@ -2591,6 +2617,14 @@ mod voice_packet_tests {
         // The first stream is written as older versions write a member.
         assert_eq!(StreamId::from(peer).to_string(), peer.to_string());
         assert!("nobody/1".parse::<StreamId>().is_err());
+    }
+
+    #[test]
+    fn cues_follow_their_volume() {
+        let cue = Arc::new(vec![0.5, -0.25]);
+        assert_eq!(at_volume(&cue, 0.0), None);
+        assert_eq!(*at_volume(&cue, 1.0).unwrap(), [0.5, -0.25]);
+        assert_eq!(*at_volume(&cue, 2.0).unwrap(), [1.0, -0.5]);
     }
 
     #[test]

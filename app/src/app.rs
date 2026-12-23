@@ -306,6 +306,18 @@ struct Live {
     since: std::time::Instant,
 }
 
+impl Live {
+    /// They said again when it started. Each telling is a little off, so
+    /// the first one stands unless it was plainly wrong: otherwise the
+    /// channels would change places every time someone tunes in.
+    fn started(&mut self, at: std::time::Instant) {
+        let off = self.since.max(at) - self.since.min(at);
+        if off > std::time::Duration::from_secs(5) {
+            self.since = at;
+        }
+    }
+}
+
 /// A stream's name from another member, fit to show.
 fn clean_stream_name(name: &str) -> Option<String> {
     let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
@@ -1296,6 +1308,8 @@ impl App {
             viewers: 0,
         };
         self.send_signal(g, &screen, None).unwrap();
+        self.send_signal(g, &Signal::ScreenSince { secs: 0 }, None)
+            .unwrap();
         let live = live
             .iter()
             .map(|(slot, name)| LiveInfo {
@@ -3337,7 +3351,7 @@ impl App {
             Signal::ScreenSince { secs } => {
                 let theirs = self.screens.get_mut(&g).and_then(|s| s.get_mut(&sender));
                 if let Some(l) = theirs.and_then(|t| t.get_mut(&0)) {
-                    l.since = secs_ago(secs);
+                    l.started(secs_ago(secs));
                 }
             }
             Signal::Voice { on } => {
@@ -3438,15 +3452,11 @@ impl App {
                         out.push(format!("{} is sharing {what}.", self.name_of(&sender)));
                     }
                 }
-                // Each telling is a little off: keep the first start time, so
-                // the channels don't change places.
                 let known = self.screens.entry(g).or_default();
-                for (slot, l) in known.get(&sender).into_iter().flatten() {
-                    if let Some(new) = live.get_mut(slot)
-                        && new.since.max(l.since) - new.since.min(l.since)
-                            < std::time::Duration::from_secs(5)
-                    {
-                        new.since = l.since;
+                for (slot, l) in known.remove(&sender).into_iter().flatten() {
+                    if let Some(new) = live.get_mut(&slot) {
+                        let at = std::mem::replace(&mut new.since, l.since);
+                        new.started(at);
                     }
                 }
                 known.insert(sender, live);

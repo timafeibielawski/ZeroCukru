@@ -40,7 +40,8 @@ Chat
   sent, with "Today" and "Yesterday" lines between days.
 - Photos and GIFs show right in the chat. Web links are clickable.
 - Paste a screenshot or files with Ctrl+V to send them.
-- Windows notifications and a soft sound for new messages.
+- Windows notifications and a soft sound for new messages, as loud as you
+  like.
 - Adjustable chat text size.
 - Friends show as online (green), listening (yellow, the app is in the
   background) or offline.
@@ -58,7 +59,7 @@ Screen sharing and the TV
 - Share up to three things at once: a game, your browser and your webcam,
   for example. "Live" in the toolbar lists them, each with its own Stop.
 - Streams play on a small retro TV with a remote control. The channel keys
-  go through your friends' streams, also when one friend has several.
+  go through every stream in the call: all of a friend's, and your own.
 - Double-click a stream to pop it out into its own small window. You can
   pop out several and watch up to 4 at once; OFF on the remote closes them
   all. The volume keys work on the stream you clicked last.
