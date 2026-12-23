@@ -240,6 +240,10 @@ pub struct Gui {
     remote_rect: Rect,
     /// The remote's bottom right corner, from the stage's bottom right.
     remote_offset: Vec2,
+    /// The same in full screen, from the bottom right corner.
+    remote_offset_full: Vec2,
+    /// When the pointer was last on the remote or by it.
+    remote_used: std::time::Instant,
     /// Where the player was drawn: the remote starts out on its top edge.
     player_rect: Rect,
     /// Where the chat column was drawn (tests check it fits the window).
@@ -353,8 +357,8 @@ pub struct Gui {
     update: Update,
     /// Update as soon as it is downloaded: its button was clicked.
     update_now: bool,
-    /// When the window was last in front.
-    last_front: std::time::Instant,
+    /// When the window was last clicked, typed in or moved over.
+    last_touch: std::time::Instant,
     /// Closing for real (an update is taking over): skip the tray.
     quit_now: bool,
     /// Start with Windows, and come back after a crash.
@@ -385,8 +389,9 @@ pub(super) enum Update {
 
 /// How often a running copy looks for a new version.
 const UPDATE_EVERY: Duration = Duration::from_secs(30 * 60);
-/// An open window nobody has touched for this long may restart to update.
-const UPDATE_IDLE: Duration = Duration::from_secs(10 * 60);
+/// An open window restarts for an update once it has been left alone this
+/// long: never between two key presses.
+const UPDATE_PAUSE: Duration = Duration::from_secs(10);
 /// Where a window starting in the tray is while eframe insists on showing it.
 pub const OFF_SCREEN: [f32; 2] = [-20000.0, -20000.0];
 /// How long to ask for a tray icon at sign-in, when the taskbar may not be
@@ -524,6 +529,8 @@ impl Gui {
             tv: None,
             remote_rect: Rect::NOTHING,
             remote_offset: Vec2::ZERO,
+            remote_offset_full: Vec2::ZERO,
+            remote_used: std::time::Instant::now(),
             player_rect: Rect::NOTHING,
             chat_rect: Rect::NOTHING,
             paste_down: false,
@@ -590,7 +597,7 @@ impl Gui {
             update_checked: std::time::Instant::now(),
             update,
             update_now: false,
-            last_front: std::time::Instant::now(),
+            last_touch: std::time::Instant::now(),
             quit_now: false,
             background,
             start_hidden,
@@ -636,8 +643,8 @@ impl Gui {
         if cfg!(test) {
             return;
         }
-        if ctx.input(|i| i.viewport().focused) == Some(true) {
-            self.last_front = std::time::Instant::now();
+        if ctx.input(|i| i.viewport().focused == Some(true) && !i.events.is_empty()) {
+            self.last_touch = std::time::Instant::now();
         }
         // A found update downloads and goes in by itself, but never cuts
         // anyone off mid-call or mid-stream.
@@ -648,8 +655,8 @@ impl Gui {
             Update::Found(r) if !busy => self.apply_update(ctx, r.clone()),
             Update::Ready(r, fresh) => {
                 let hidden = self.out_of_sight(ctx);
-                let idle = self.last_front.elapsed() >= UPDATE_IDLE && self.input.trim().is_empty();
-                if self.update_now || (!busy && (hidden || idle)) {
+                let paused = self.last_touch.elapsed() >= UPDATE_PAUSE && !self.in_the_middle();
+                if self.update_now || (!busy && (hidden || paused)) {
                     self.update_now = false;
                     // Windows may take its time checking a brand-new exe
                     // before it starts, so not on the window's thread.
@@ -723,6 +730,17 @@ impl Gui {
             },
             _ => {}
         }
+    }
+
+    /// Something is open that a restart would lose: unsent text, a dialog,
+    /// or a file being looked at or played.
+    fn in_the_middle(&self) -> bool {
+        !self.input.trim().is_empty()
+            || self.editing.is_some()
+            || self.dialog.is_some()
+            || self.crop.is_some()
+            || self.lightbox.is_some()
+            || self.file_showing()
     }
 
     /// In the tray or minimised.
@@ -2134,7 +2152,7 @@ impl Gui {
         empty(ui, "gutter-right", true, right_pad);
         self.composer(ui);
         self.central(ui);
-        self.remote(ui.ctx(), stage);
+        self.remote(ui.ctx(), self.remote_home(stage));
         self.settings_overlay(ui.ctx());
         stage
     }
@@ -2787,11 +2805,7 @@ impl Gui {
         all
     }
 
-    /// The player: the stream on the TV, else our own, else static (or a
-    /// note when every stream is popped out). Files from the chat open
-    /// over the window instead.
-    fn player(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let tv_off = self.tv_off;
+    fn forget_dead_channel(&mut self) {
         // A channel that went off air is forgotten: it mustn't come back by
         // itself when the same person streams again.
         if let Some(id) = &self.tv
@@ -2799,6 +2813,47 @@ impl Gui {
         {
             self.tv = None;
         }
+    }
+
+    /// The channel's number comes up on the TV when it changes.
+    fn note_channel(&mut self) {
+        let watch_id = self.tv_id();
+        if watch_id != self.last_watch {
+            let label = match &watch_id {
+                Some(id) => self.channel_of(id).unwrap_or_else(|| "CH --".into()),
+                None => "OFF".into(),
+            };
+            self.tuned = Some((std::time::Instant::now(), label));
+            self.last_watch = watch_id;
+        }
+    }
+
+    /// What the remote just did, over the picture for a moment.
+    fn tv_osd(&self, ui: &egui::Ui, video: Rect) {
+        let time = ui.input(|i| i.time);
+        if let Some((at, label)) = &self.tuned {
+            let age = at.elapsed().as_secs_f32();
+            if age < CHANNEL_OSD {
+                let p = ui.painter_at(video);
+                theme::channel_flip(&p, video, time, age);
+                theme::osd(
+                    &p,
+                    egui::pos2(video.right() - 24.0, video.top() + 30.0),
+                    egui::Align2::RIGHT_CENTER,
+                    label,
+                    22.0,
+                );
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    /// The player: the stream on the TV, else our own, else static (or a
+    /// note when every stream is popped out). Files from the chat open
+    /// over the window instead.
+    fn player(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let tv_off = self.tv_off;
+        self.forget_dead_channel();
         let on_tv = self.tv_stream();
         let own = self.tv_own().cloned();
         let popped = !self.pips.is_empty();
@@ -2867,7 +2922,7 @@ impl Gui {
                 .truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if on_tv.is_some()
+                if (on_tv.is_some() || own.is_some())
                     && !tv_off
                     && ui
                         .button(theme::icon_or(icon::FULL_SCREEN, "Full screen"))
@@ -2902,15 +2957,7 @@ impl Gui {
         let time = ui.input(|i| i.time);
         ui.painter().rect_filled(video, 0.0, Color32::BLACK);
         let mut v = ui.new_child(egui::UiBuilder::new().max_rect(video));
-        let watch_id = self.tv_id();
-        if watch_id != self.last_watch {
-            let label = match &watch_id {
-                Some(id) => self.channel_of(id).unwrap_or_else(|| "CH --".into()),
-                None => "OFF".into(),
-            };
-            self.tuned = Some((std::time::Instant::now(), label));
-            self.last_watch = watch_id;
-        }
+        self.note_channel();
         let shown = if tv_off {
             // Off: the screensaver, the logo drifting about.
             self.preview_tex.clear();
@@ -2948,21 +2995,7 @@ impl Gui {
             theme::tape_counter(&ui.painter_at(video), video, Some(secs), time);
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        if let Some((at, label)) = &self.tuned {
-            let age = at.elapsed().as_secs_f32();
-            if age < CHANNEL_OSD {
-                let p = ui.painter_at(video);
-                theme::channel_flip(&p, video, time, age);
-                theme::osd(
-                    &p,
-                    egui::pos2(video.right() - 24.0, video.top() + 30.0),
-                    egui::Align2::RIGHT_CENTER,
-                    label,
-                    22.0,
-                );
-                ui.ctx().request_repaint();
-            }
-        }
+        self.tv_osd(ui, video);
         if let Some((_, id)) = &on_tv
             && !tv_off
         {
@@ -3037,9 +3070,10 @@ impl Gui {
     /// A remote floating over the window, standing upright: OFF and INFO
     /// on top, and under them a round pad: up and down change the channel
     /// (members who stream), left and right the volume, the middle mutes.
-    /// Drag it by its body; while a stream plays it fades back until the
-    /// pointer comes near.
-    fn remote(&mut self, ctx: &egui::Context, stage: Rect) {
+    /// Drag it by its body. Left alone for a moment it goes see-through,
+    /// whatever is on, until the pointer comes near. `home` is where its
+    /// bottom right corner starts.
+    fn remote(&mut self, ctx: &egui::Context, home: egui::Pos2) {
         if self.snapshot.current.is_none() {
             self.remote_rect = Rect::NOTHING;
             return;
@@ -3064,6 +3098,21 @@ impl Gui {
         let stretch = 1.15;
         let height = (30.0 + 26.0 + 16.0 + pad_d + 22.0) * stretch;
 
+        let offset = if self.fullscreen {
+            self.remote_offset_full
+        } else {
+            self.remote_offset
+        };
+        let near = ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| self.remote_rect.expand(40.0).contains(p));
+        if near {
+            self.remote_used = std::time::Instant::now();
+        }
+        let idle = self.remote_used.elapsed();
+        if idle < REMOTE_IDLE {
+            ctx.request_repaint_after(REMOTE_IDLE - idle);
+        }
         let mut moved = Vec2::ZERO;
         let mut details = false;
         let mut power = false;
@@ -3075,14 +3124,11 @@ impl Gui {
             .constrain(true)
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::RIGHT_BOTTOM)
-            .current_pos(self.remote_home(stage) + self.remote_offset)
+            .current_pos(home + offset)
             .show(ctx, |ui| {
-                let near = ctx
-                    .pointer_hover_pos()
-                    .is_some_and(|p| self.remote_rect.expand(40.0).contains(p));
                 let fade = ctx.animate_bool_with_time(
                     egui::Id::unique("remote-fade"),
-                    (watching.is_none() && self.pips.is_empty()) || near,
+                    idle < REMOTE_IDLE,
                     0.25,
                 );
                 ui.multiply_opacity(0.3 + 0.7 * fade);
@@ -3275,7 +3321,16 @@ impl Gui {
                 );
             });
         self.remote_rect = shown.response.rect;
-        self.remote_offset += moved;
+        if moved != Vec2::ZERO {
+            // From where it really is: dragged against an edge, it must not
+            // wander on out of sight.
+            let offset = shown.response.rect.right_bottom() - home + moved;
+            if self.fullscreen {
+                self.remote_offset_full = offset;
+            } else {
+                self.remote_offset = offset;
+            }
+        }
         if details {
             self.diagnostics = !self.diagnostics;
         }
@@ -3441,18 +3496,18 @@ impl Gui {
                 })
                 .unwrap_or((1280.0, 720.0));
             let ppp = ctx.pixels_per_point();
-            let (sw, sh) = (sw / ppp, sh / ppp);
-            let ratio = sw / sh;
-            let start_w = sw.min(480.0);
+            let stream = Vec2::new(sw, sh) / ppp;
             let builder = egui::ViewportBuilder::default()
                 .with_title(format!("{name} · ZeroCukru"))
-                .with_inner_size([start_w, start_w / ratio])
-                .with_min_inner_size([sw.min(200.0), sw.min(200.0) / ratio])
-                .with_max_inner_size([sw, sh])
+                .with_inner_size(pip_size(Vec2::new(480.0, 0.0), stream))
+                .with_min_inner_size(pip_size(Vec2::ZERO, stream))
+                .with_max_inner_size(stream)
                 // Just the picture: no title bar. Drag it to move it, the
-                // corner to resize it, double-click to put it back.
+                // corner or the edges by it to resize it, double-click to
+                // put it back. Windows' own resizing and snapping would
+                // bend its shape, so it isn't offered them.
                 .with_decorations(false)
-                .with_resizable(true)
+                .with_resizable(false)
                 .with_always_on_top();
             let focused = several && focus.as_deref() == Some(id.as_str());
             ctx.show_viewport_immediate(
@@ -3462,22 +3517,16 @@ impl Gui {
                     if ui.input(|i| i.viewport().close_requested()) {
                         close = Some(id.clone());
                     }
-                    // After a resize, snap back to the stream's shape.
-                    let (size, held) = ui.input(|i| {
-                        (
-                            i.viewport().inner_rect.map(|r| r.size()),
-                            i.pointer.any_down(),
-                        )
-                    });
+                    // The stream changed its shape, or the screen its scale.
+                    let size = ui.input(|i| i.viewport().inner_rect.map(|r| r.size()));
                     if let Some(size) = size
-                        && !held
+                        && (pip_size(size, stream) - size).length() > 2.0
+                        && !ui.input(|i| i.pointer.any_down())
                     {
-                        let w = size.x.min(sw);
-                        let want = Vec2::new(w, w / ratio);
-                        if (want - size).length() > 2.0 {
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
-                        }
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(pip_size(
+                                size, stream,
+                            )));
                     }
                     egui::CentralPanel::default_margins()
                         .frame(Frame::new().fill(Color32::BLACK))
@@ -3512,24 +3561,38 @@ impl Gui {
                                     egui::StrokeKind::Inside,
                                 );
                             }
-                            if ui.rect_contains_pointer(rect) || pick.dragged() {
-                                let corner = egui::Rect::from_min_size(
-                                    rect.right_bottom() - Vec2::splat(18.0),
-                                    Vec2::splat(18.0),
-                                );
-                                let grip = ui
-                                    .interact(
-                                        corner,
-                                        ui.make_persistent_id(("pip-resize", &id)),
-                                        Sense::drag(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-                                if grip.drag_started() {
-                                    ui.ctx()
-                                        .send_viewport_cmd(egui::ViewportCommand::BeginResize(
-                                            egui::viewport::ResizeDirection::SouthEast,
-                                        ));
+                            // The right and bottom edges and the corner
+                            // between them pull it bigger or smaller, always
+                            // in the stream's shape. The top left stays put.
+                            let corner = egui::Rect::from_min_size(
+                                rect.right_bottom() - Vec2::splat(18.0),
+                                Vec2::splat(18.0),
+                            );
+                            let right = rect.with_min_x(rect.right() - 6.0);
+                            let bottom = rect.with_min_y(rect.bottom() - 6.0);
+                            for (n, grip, cursor) in [
+                                (0, right, egui::CursorIcon::ResizeHorizontal),
+                                (1, bottom, egui::CursorIcon::ResizeVertical),
+                                (2, corner, egui::CursorIcon::ResizeNwSe),
+                            ] {
+                                let at = ui.make_persistent_id(("pip-resize", n, &id));
+                                let grip = ui.interact(grip, at, Sense::drag());
+                                let grip = grip.on_hover_cursor(cursor);
+                                if grip.dragged()
+                                    && let Some(p) = grip.interact_pointer_pos()
+                                {
+                                    let d = p - rect.min;
+                                    let want = match n {
+                                        0 => Vec2::new(d.x, 0.0),
+                                        1 => Vec2::new(0.0, d.y),
+                                        _ => d,
+                                    };
+                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                        pip_size(want, stream),
+                                    ));
                                 }
+                            }
+                            if ui.rect_contains_pointer(rect) || pick.dragged() {
                                 let p = ui.painter();
                                 for i in 1..4 {
                                     let d = i as f32 * 4.0;
@@ -5259,8 +5322,11 @@ impl Gui {
     }
 
     fn fullscreen_ui(&mut self, ui: &mut egui::Ui) {
+        self.forget_dead_channel();
         let on_tv = self.tv_stream();
-        if ui.input(|i| i.key_pressed(Key::Escape)) || on_tv.is_none() {
+        let own = self.tv_own().map(|s| s.slot);
+        let nothing = self.tv_off || (on_tv.is_none() && own.is_none());
+        if ui.input(|i| i.key_pressed(Key::Escape)) || nothing {
             let ctx = ui.ctx().clone();
             self.set_fullscreen(&ctx, false);
             return;
@@ -5272,8 +5338,12 @@ impl Gui {
                 let area = ui.available_size();
                 let rect = ui.max_rect();
                 if let Some((name, id)) = &on_tv {
-                    self.draw_stream(ui, id, name, area);
+                    ui.centered_and_justified(|ui| self.draw_stream(ui, id, name, area));
+                } else if let Some(slot) = own {
+                    ui.centered_and_justified(|ui| self.draw_preview(ui, slot, area));
                 }
+                self.note_channel();
+                self.tv_osd(ui, rect);
                 // Double-click leaves full screen, as it closes the pop-out.
                 if ui
                     .interact(rect, egui::Id::unique("fullscreen-exit"), Sense::click())
@@ -5286,7 +5356,14 @@ impl Gui {
         if leave {
             let ctx = ui.ctx().clone();
             self.set_fullscreen(&ctx, false);
+            return;
         }
+        let ctx = ui.ctx().clone();
+        let home = ctx.content_rect().right_bottom() - Vec2::splat(32.0);
+        self.remote(&ctx, home);
+        // Pop-outs hide in full screen; this forgets the ones that ended.
+        self.pip_windows(&ctx);
+        self.diagnostics_window(&ctx);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -5738,6 +5815,9 @@ fn rename_group_dialog(name: String) -> Dialog {
         button: "Rename",
     }
 }
+
+/// How long the remote stays solid after its last use.
+const REMOTE_IDLE: Duration = Duration::from_secs(3);
 
 /// Notification sounds go up to 200%.
 const CUE_VOLUME_MAX: f32 = 2.0;
@@ -6266,6 +6346,15 @@ fn upload(
             tex
         }
     }
+}
+
+/// The size for a pop-out pulled to `want`: always the stream's own shape,
+/// never bigger than the stream nor narrower than 200.
+fn pip_size(want: Vec2, stream: Vec2) -> Vec2 {
+    let ratio = stream.x / stream.y;
+    let w = want.x.max(want.y * ratio);
+    let w = w.clamp(stream.x.min(200.0), stream.x);
+    Vec2::new(w, w / ratio)
 }
 
 /// The next (`step` 1) or previous (-1) stream in `order`, which is
@@ -7043,10 +7132,26 @@ mod tests {
                         picked: vec![Source::Window(1), Source::Camera(0)],
                     });
                 }
+                // ZC_SHOT_FULL: the full screen view; "idle" with the remote
+                // left alone.
+                if let Ok(full) = std::env::var("ZC_SHOT_FULL") {
+                    self.gui.fullscreen = true;
+                    if full == "idle" {
+                        self.gui.remote_used = std::time::Instant::now() - REMOTE_IDLE;
+                    }
+                }
+                // ZC_SHOT_PIP: the stream popped out, for this many frames.
+                let last = match std::env::var("ZC_SHOT_PIP") {
+                    Ok(n) => {
+                        self.gui.pips = vec!["Cago-id".into()];
+                        n.parse().unwrap()
+                    }
+                    Err(_) => 40,
+                };
                 self.gui.logic(&ui.ctx().clone(), frame);
                 self.gui.ui(ui, frame);
                 self.frames += 1;
-                if self.frames == 40 {
+                if self.frames == last {
                     let out = self.out.clone();
                     let done = self.done.clone();
                     ui.ctx()
@@ -7464,6 +7569,107 @@ mod tests {
         assert_eq!(gui.tv_id().as_deref(), Some("Cago-id"));
     }
 
+    /// In full screen the remote is there, can be dragged and pressed, stays
+    /// on screen, and goes see-through when left alone.
+    #[test]
+    fn the_remote_works_in_full_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.tv_off = false;
+        gui.fullscreen = true;
+        gui.snapshot = Snapshot {
+            me: "tim".into(),
+            groups: vec![GroupView {
+                name: "cool kids".into(),
+                members: 2,
+            }],
+            current: Some(0),
+            members: vec![member("alice", false), member("tim", true)],
+            watching: Some(("alice".into(), "alice-id".into())),
+            sharing: vec![stream("tim", 1, "Camera")],
+            in_call: true,
+            ..Default::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let run = |gui: &mut Gui, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| gui.fullscreen_ui(ui));
+            out.textures_delta.clear();
+        };
+        let to = egui::Event::PointerMoved;
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        run(&mut gui, vec![]);
+        run(&mut gui, vec![]);
+        let start = gui.remote_rect;
+        assert!(start.is_positive() && screen.contains_rect(start));
+
+        // Dragged far past the top left corner, it stops at the edge, and
+        // comes straight back from there.
+        let grip = start.center_top() + Vec2::new(0.0, 6.0);
+        run(&mut gui, vec![to(grip)]);
+        run(&mut gui, vec![button(grip, true)]);
+        for p in [egui::pos2(900.0, 500.0), egui::pos2(-900.0, -900.0)] {
+            run(&mut gui, vec![to(p)]);
+        }
+        run(&mut gui, vec![]);
+        let edge = gui.remote_rect;
+        assert!(screen.contains_rect(edge) && edge.left() < 5.0, "{edge:?}");
+        run(&mut gui, vec![to(egui::pos2(-500.0, -500.0))]);
+        run(&mut gui, vec![button(egui::pos2(-500.0, -500.0), false)]);
+        run(&mut gui, vec![]);
+        let r = gui.remote_rect;
+        assert!(r.left() > 300.0, "it wandered out of sight: {r:?}");
+        assert_eq!(gui.remote_offset, Vec2::ZERO, "the window's own moved");
+
+        // CH up: over to our own stream, still in full screen.
+        let up = egui::pos2(r.center().x, r.min.y + 128.0 * 1.15 - 39.0);
+        run(&mut gui, vec![to(up)]);
+        run(&mut gui, vec![button(up, true)]);
+        run(&mut gui, vec![button(up, false)]);
+        assert_eq!(gui.last_command.as_deref(), Some("/unwatch alice-id"));
+        gui.snapshot.watching = None;
+        run(&mut gui, vec![]);
+        assert_eq!(gui.tv_id().as_deref(), Some("tim-id/1"));
+        assert!(gui.fullscreen);
+
+        // The pointer by it keeps it solid; elsewhere it only stays so for
+        // a moment.
+        gui.remote_used -= REMOTE_IDLE;
+        run(&mut gui, vec![to(up)]);
+        assert!(gui.remote_used.elapsed() < REMOTE_IDLE);
+        run(&mut gui, vec![to(egui::pos2(1900.0, 20.0))]);
+        gui.remote_used -= REMOTE_IDLE;
+        run(&mut gui, vec![]);
+        assert!(gui.remote_used.elapsed() >= REMOTE_IDLE);
+
+        // OFF leaves full screen.
+        let off = egui::pos2(r.center().x - 28.0, r.min.y + 43.0 * 1.15);
+        run(&mut gui, vec![to(off)]);
+        run(&mut gui, vec![button(off, true)]);
+        run(&mut gui, vec![button(off, false)]);
+        run(&mut gui, vec![]);
+        assert!(gui.tv_off && !gui.fullscreen);
+    }
+
     /// With a stream on the TV, everything drawn has a real place, from the
     /// very first frame on.
     #[test]
@@ -7516,6 +7722,53 @@ mod tests {
             }
             let _ = ctx.tessellate(out.shapes, 1.0);
         }
+    }
+
+    #[test]
+    fn a_pop_out_keeps_the_streams_shape() {
+        for stream in [
+            (1920.0, 1080.0),
+            (1000.0, 900.0),
+            (600.0, 1200.0),
+            (120.0, 90.0),
+        ] {
+            let stream = Vec2::from(stream);
+            for want in [
+                (0.0, 0.0),
+                (640.0, 480.0),
+                (300.0, 0.0),
+                (0.0, 333.0),
+                (9000.0, 20.0),
+                (-50.0, -50.0),
+            ] {
+                let got = pip_size(want.into(), stream);
+                let bent = got.x / got.y - stream.x / stream.y;
+                assert!(bent.abs() < 0.001, "{want:?} of {stream:?}: {got:?}");
+                assert!(got.x <= stream.x && got.y <= stream.y + 0.01, "{got:?}");
+                assert!(got.x >= stream.x.min(200.0));
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_waits_for_unsent_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(egui::Context::default(), args);
+        assert!(!gui.in_the_middle());
+        gui.input = "half a mess".into();
+        assert!(gui.in_the_middle());
+        gui.input = " ".into();
+        gui.dialog = Some(Dialog::NewGroup {
+            name: String::new(),
+        });
+        assert!(gui.in_the_middle());
     }
 
     #[test]

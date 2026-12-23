@@ -60,6 +60,8 @@ Screen sharing and the TV
   for example. "Live" in the toolbar lists them, each with its own Stop.
 - Streams play on a small retro TV with a remote control. The channel keys
   go through every stream in the call: all of a friend's, and your own.
+- Drag the remote wherever you like, in full screen too. Left alone, it
+  turns see-through.
 - Double-click a stream to pop it out into its own small window. You can
   pop out several and watch up to 4 at once; OFF on the remote closes them
   all. The volume keys work on the stream you clicked last.
@@ -79,7 +81,8 @@ Other
   voice loss and stream numbers. "Copy stats" helps with bug reports.
 - The app starts with Windows in the tray, and comes back by itself if it
   crashes.
-- The app updates itself in the background, never during a call.
+- The app updates itself without asking, also in the tray, but never during
+  a call.
 
 
 ## Try it

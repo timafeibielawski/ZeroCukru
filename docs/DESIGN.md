@@ -92,10 +92,11 @@ don't know. Versions up to 1.0.11 used their own version number as the
 protocol name and can only talk to themselves.
 
 Updates: the app checks GitHub releases at start and every 30 minutes. When
-nobody is in a call or a stream, it downloads the new version. It swaps it in
-and restarts while the window is in the tray or minimised (coming back in the
-tray), or when an open window hasn't been used for 10 minutes. The update
-button does it right away.
+nobody is in a call or a stream, it downloads the new version, swaps it in and
+restarts, without asking. From the tray it comes back in the tray. An open
+window restarts after 10 seconds without a click or a key, and waits while
+there is unsent text, a dialog or a file open. The update button does it right
+away.
 
 Running in the background: the installed app starts with Windows, hidden in
 the tray, through the user's own Run key. A second windowless copy of the exe
@@ -274,10 +275,15 @@ Streams play on a retro TV with a remote control. The TV screen is always
   all streams. INFO opens the stats panel, with a preview of your own
   streams while you share.
 
+The remote can be dragged anywhere, and works in full screen too, where it
+keeps a place of its own. After 3 seconds without the pointer near it, it
+turns see-through, whatever is on.
+
 You can watch up to 4 streams at once. Each one is asked for separately
 from its sharer, decoded on its own, and has its own volume. Double-click
 the TV to pop the stream out into a small always-on-top window, then tune
-another one in; double-click a window to put it back on the TV.
+another one in; double-click a window to put it back on the TV. While you resize a
+pop-out it always keeps the shape of the stream, and never grows past it.
 
 Shared videos and music open over the window, like pictures. You can click
 or drag the time bar to jump, Space plays and pauses, and the arrow keys
