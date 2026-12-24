@@ -1,91 +1,115 @@
 # ZeroCukru
 
-ZeroCukru is a chat app for small groups of friends, a bit like Discord, but
-without a company server in the middle. You get text channels, voice calls,
-screen sharing, a shared TV and file sharing. Every friend's PC is part of
-the network, and the messages go straight from one PC to another.
+ZeroCukru is a P2P Discord-like communication app for small groups of
+friends. Text, voice, streams, files, music and LAN games are in one light
+program, and there is no company server in the middle. Your PCs are the
+network.
 
-The name is Polish for "zero sugar": everything you need to talk, and
-nothing added on top.
+The name is Polish for "zero sugar". Same drink, without the stuff you
+didn't ask for.
 
-It runs on Windows. It is made for groups of up to about 25 people.
-
-
-## Why I made it
-
-Most chat apps work like renting a room in someone else's building. Your
-messages and calls pass through their servers, they keep copies, and they
-can change the rules or the price whenever they want.
-
-I wanted to try the other way around. In ZeroCukru a group is just the
-people in it:
-
-- Your PCs are the network. Nobody has to run a server for the group.
-- Only members can connect. Every account is a key, and a PC only talks to
-  keys its groups have let in. A stranger can't even start a connection.
-- Everything is end-to-end encrypted. Groups use MLS, the same standard
-  modern secure messengers use. When someone leaves, the keys change, so
-  they can't read anything that comes after.
-- Admins run the group. They make invites and manage channels. The person
-  who created the group can't be kicked out, and only they can delete it.
-- It's a small native program written in Rust, with no web browser built in.
+It runs on Windows and is made for groups of up to about 25 people.
 
 
-## What you can do with it
+## The problem I wanted to solve
 
-Chat
-- Text channels with invites. When you come back online, any friend who is
-  online sends you what you missed.
-- Edit and delete your own messages. Every message shows the time it was
-  sent, with "Today" and "Yesterday" lines between days.
-- Photos and GIFs show right in the chat. Web links are clickable.
-- Paste a screenshot or files with Ctrl+V to send them.
-- Windows notifications and a soft sound for new messages, as loud as you
-  like.
-- Adjustable chat text size.
-- Friends show as online (green), listening (yellow, the app is in the
-  background) or offline.
+I wanted to talk to my friends, stream to them in 1080p and send them files,
+and I wanted it to belong to us. With most apps it doesn't. Your messages go
+through somebody else's servers, big files hit a limit, and for LAN games you
+install one more program.
 
-Voice
-- Voice calls with the usual clean-up: echo removal, noise removal,
-  automatic volume and "voice focus". Each one can be switched off.
-- A mixer where you can turn each person up, down or off just for you.
-- Voices are placed slightly left and right, like people around a table.
-- The sound stays clear on bad connections (more about that below).
-- Play LAN games with the people in your call, as if you were at the same
-  place: join voice, open the game and look for LAN games. Windows asks for
-  permission once, and Settings can turn it off.
+So I set myself a few rules before writing any code:
 
-Screen sharing and the TV
-- Share a screen, a window or a game with the people in your call. Only
-  people in the call can watch.
-- Share up to three things at once: a game, your browser and your webcam,
-  for example. "Live" in the toolbar lists them, each with its own Stop.
-- Streams play on a small retro TV with a remote control. The channel keys
-  go through every stream in the call: all of a friend's, and your own.
-- Drag the remote wherever you like, in full screen too. Left alone, it
-  turns see-through; in full screen it hides until the mouse moves.
-- Double-click a stream to pop it out into its own small window. You can
-  pop out several and watch up to 4 at once; OFF on the remote closes them
-  all. The volume keys work on the stream you clicked last.
-- INFO shows the connection numbers and a preview of your own stream.
-- Shared videos and music open over the window like pictures, with play,
-  pause and a time bar.
+- It works entirely P2P. Nobody has to run or pay for a server.
+- It is light, but the security is strong.
+- Voice sounds as good as possible with as little data as possible.
+- Streams go up to 1080p and stay smooth.
+- Any file can be shared, but it can't hurt your PC by accident.
 
-Files
-- Share files of up to 8 GB. They download in pieces from every member who
-  has them, and a broken download continues where it stopped.
-- Received files are stored encrypted and can't be run by accident. Saving
-  one out marks it as "from the internet", so Windows checks it.
+It sounded simple. Then I did the first real test with a friend: the voice
+was worse than I expected, each of us had a different delay, and every screen
+share ran below 10 frames per second with no sound. Most of this app is me
+fixing problems like these one by one.
 
-Other
-- A shared radio: paste a song link and everyone in the call hears it.
-- A stats panel (the INFO key on the remote) that shows connection quality,
-  voice loss and stream numbers. "Copy stats" helps with bug reports.
-- The app starts with Windows in the tray, and comes back by itself if it
-  crashes.
-- The app updates itself without asking, also in the tray, but never during
-  a call.
+
+## Problems and how the app solves them
+
+### "I don't want strangers or companies in my chat"
+
+- Your account is a key on your PC, not an e-mail in a database.
+- Only people your group let in can connect. Everybody else is refused
+  before anything happens.
+- Groups are end-to-end encrypted with MLS, an open standard for secure group
+  chats. When someone leaves, the keys change, so they can't read what comes
+  after.
+- Admins make the invites and manage the channels. Only the person who
+  created the group can delete it.
+
+### "There is no server, so what if I was offline?"
+
+- When you come back, any friend who is online sends you what you missed.
+- You see who is online (green), who only has the app in the background
+  (yellow) and who is gone.
+- You get a Windows notification and a soft sound for new messages.
+- The app starts with Windows in the tray and comes back by itself after a
+  crash. One setting turns that off.
+
+### "Chat should just work"
+
+- Text channels, and you can edit and delete your own messages.
+- Photos and GIFs show right in the chat. Videos and music open over the
+  window with play, pause and a time bar.
+- Paste a screenshot or files with Ctrl+V. Links are clickable.
+- You can change the size of the chat text.
+
+### "Voice has to be clear, also on bad internet"
+
+- Echo removal, noise removal, automatic volume and voice focus. You can turn
+  each one off.
+- Lost packets are rebuilt instead of leaving holes in the sound.
+- The mixer sets the volume of each person just for you, or mutes them.
+- People are placed slightly to the left and right, so it feels like they are
+  in the room with you.
+
+### "I want to show more than one thing"
+
+- Share up to three things at once, for example a game, your browser and your
+  camera. All of them start from one Share button.
+- Only people in the call can watch. Friends see the name of the app you
+  share, never the title of the window.
+- Streams play on a small retro TV with a remote, and every stream is a
+  channel. The remote works in full screen too.
+- Double-click a stream to pop it out. You can watch up to four at once.
+- INFO shows how good the connection is, and a preview of your own stream.
+
+### "The file is too big to send"
+
+- Files can be up to 8 GB.
+- They download in pieces from everyone who has them, and continue where they
+  stopped.
+- Received files are stored encrypted and can't be run by accident. When you
+  save one, Windows checks it like any download from the internet.
+
+### "We want to play on LAN, but we are not at the same place"
+
+- Join voice, and everyone in the call is on one small network. Games that
+  look for others on the LAN can find each other.
+- Windows asks for permission once. After that it starts with the call.
+- If friends can't join, the one who hosts should allow the game in Windows
+  Firewall. Some games host with a separate program, which has to be allowed
+  too. In Terraria it is TerrariaServer.exe.
+- This part is new and I haven't tried it with many games yet.
+
+### "Let's listen to something together"
+
+- Type /radio and a link to a song in the chat, and everyone in the call
+  hears it. The next links wait in a queue, and /skip goes to the next song.
+- Direct links to audio files work right away. For sites like YouTube or
+  SoundCloud you need yt-dlp installed.
+
+### "I don't want to think about updates"
+
+- New versions install by themselves, but never during a call or a stream.
 
 
 ## Try it
@@ -93,119 +117,91 @@ Other
 Download the installer or the portable version from the releases page:
 https://github.com/timafeibielawski/ZeroCukru/releases
 
-Make an account, create a group and send a friend an invite. The app isn't
-signed yet, so Windows SmartScreen may warn you: click "More info", then
-"Run anyway".
+Then make an account, create a group and send a friend an invite. The app
+isn't signed yet, so Windows may warn you: click "More info", then "Run
+anyway".
 
-Playing shared videos needs ffmpeg installed.
+To play shared videos you need ffmpeg installed.
 
 To build it yourself you need Rust, NASM and CMake:
 
     cargo run --release -p zerocukru --bin zerocukru
 
-I only build and test on Windows. The Linux code is still in the project for
-anyone who wants to try it, but I don't support it.
+I only build and test on Windows. The Linux code is still in the project, so
+you can try to build it, but I don't support it.
 
 
-## How it works
+## How it works, in short
 
-### Finding each other
+Finding each other. Your address is your public key, not your IP. The app
+looks a friend up in several places at once: a small lookup service of our
+own, the one from n0 (they make the networking library I use) and the
+BitTorrent DHT, which nobody owns. If one is down, the others still work. The
+app also remembers where your friends were last time.
 
-Every PC's address is its public key, not an IP address. To call a friend,
-the app first has to find out where that key is right now, because it
-changes when they move between home, school or a phone hotspot.
+Connecting. Two PCs first try to reach each other directly. For about 10 to
+20 percent of pairs the routers don't allow it, so the traffic goes through a
+relay. A relay only passes encrypted data along and can't read it.
 
-The app looks in three places at once: our own small lookup service, the
-lookup service of n0 (the company behind the networking library I use) as a
-backup, and the BitTorrent DHT, a huge shared directory that torrent apps
-use. Our service only accepts notes signed by the key they belong to. Nobody owns the DHT, so it can't be turned
-off. Each PC puts a small signed note there saying which relay it can be
-reached through. The note never contains its IP address.
+Talking. Your microphone goes through the clean-up, then the Opus 1.6 codec
+at about 40 kbit/s, and out in small packets that are never sent twice. Every
+listener reports how much gets lost, and your app adjusts to the worst
+connection in the call.
 
-The app also remembers where friends were last time, and uses the same
-network port every time it starts, so friends usually find each other again
-without any lookup.
+Streaming. The picture is compressed by your graphics card, or by the
+processor if the card can't. When the connection gets slow, the picture gets
+smaller instead of choppy.
 
-### Connecting
+Files. They go in 1 MB pieces, each one is checked, and they always let voice
+go first.
 
-Two PCs first try to connect directly, through their home routers. This
-works for most people. The connection uses QUIC, which is encrypted with
-TLS 1.3, and each side checks the other's key.
-
-For about 10 to 20 percent of people, the router doesn't allow a direct
-connection. Their traffic goes through a relay instead. A relay only passes
-encrypted data along and can't read it. Right now the relays are n0's free
-public ones, but anyone can run their own.
-
-An idle connection only sends a small "still here" message every 30
-seconds, so the app uses almost no data when nobody is talking.
-
-### Staying compatible
-
-All versions from 1.1.0 onwards can talk to each other. When I add a new
-kind of message, it always goes at the end of the list, and an older
-version just skips messages it doesn't understand. Versions up to 1.0.11
-can only talk to themselves.
-
-### What happens to each kind of data
-
-Chat messages, invites and admin changes go over reliable connections and
-are encrypted with the group's keys. Whoever is online sends missed messages
-to people who come back.
-
-Voice goes from the microphone through the clean-up steps, then into the
-Opus 1.6 codec at about 40 kbit/s, and out as small packets that are never
-re-sent. If a packet is lost, the receiver rebuilds the missing sound
-instead of waiting for it. Each listener reports how much they lose, and
-the speaker's app adjusts to the worst listener in the call.
-
-Screen sharing captures the screen, compresses it to H.264 on the graphics
-card (or the processor if the card can't), and sends it to each viewer in
-the call. If the connection gets slow, the picture gets smaller, but the
-frame rate stays smooth.
-
-Files travel in 1 MB pieces with a checksum each, at a lower priority than
-voice, so downloads never make a call stutter.
+All versions from 1.1.0 onwards can talk to each other. To see more than a
+friend's first stream, you both need 1.2.6 or newer, and LAN games need
+1.2.9.
 
 
-## Things I learned while building it
+## Practical discoveries
 
-The graphics card won't go slower. NVIDIA's Windows encoder ignores every
-bitrate setting and never sends less than about 4.5 Mbit/s. So on a slow
-connection the app shrinks the picture (1080p, then 900p, 720p, 540p)
-instead, and switches to the processor if needed. On a 4 Mbit/s link this
-took streams from about 15 frames per second to 26–30.
+These are the problems that taught me the most.
 
-Late is worse than missing. For live video, a frame that arrives late is
-useless. When frames start piling up, the sender briefly drops to 60% speed
-to clear the queue.
+Streams were choppy on slow internet. I tried to lower the bitrate, but
+NVIDIA's Windows encoder ignored every setting and never went below about
+4.5 Mbit/s. So the app makes the picture smaller instead: 1080p, 900p, 720p,
+540p. On a 4 Mbit/s connection that took streams from about 15 frames per
+second to 26–30.
 
-Clicks in voice come from sudden edges. Every click I chased came from
-sound starting or stopping too sharply. The fix was always a short fade.
-The voice gate also listens 80 ms ahead, so the start of a word is never
-cut off.
+Frames were piling up. In live video, late is worse than missing. When a
+queue starts to grow, the app sends at 60% speed for a moment until it is
+gone.
 
-Silence isn't packet loss. The loss meter used to count the pauses between
-words as lost packets, because nothing arrived. Now it ignores gaps where
-the speaker simply wasn't talking.
+There was a click every time somebody started or stopped talking. It came
+from sound starting too sharply, and the fix was a short fade. The app also
+listens 80 ms ahead, so the first part of a word isn't cut off.
 
-The newer congestion control wasn't better at home. BBR looked much better
-than the standard Cubic in my simulated tests, but on real home internet it
-lost more packets. So I went back to Cubic.
+The stats showed packet loss when nobody was talking. The app counted the
+pauses between words as lost packets. Now it knows the difference between
+silence and loss.
 
-Two kinds of repair don't stack. Opus has normal error correction and a
-newer "deep redundancy" that rebuilds up to a second of lost speech. With
-both on, the codec gave deep redundancy almost no room. Deep redundancy
-alone worked much better: at 8% packet loss, the patched-over sound went
-from 8.7% of the audio to 3.4%.
+A newer way of controlling the traffic (BBR) looked much better in my
+simulations, but it lost more packets on real home internet. I went back to
+the standard one (Cubic). A simulation is not a field test.
 
-How other apps find each other. Discord and Teams send everything through
-their own servers. Hamachi and Radmin VPN use a central server to introduce
-PCs. Steam uses Valve's own network for finding and relaying. BitTorrent
-uses a DHT that nobody owns. ZeroCukru follows BitTorrent for finding
-people, and only uses a relay when a direct connection is impossible.
+Two repair methods were worse than one. Opus has an older error correction
+and a newer one called deep redundancy, and together they fought for the same
+space. With only the newer one, at 8% packet loss, the patched-over part of
+the sound went from 8.7% to 3.4%.
 
-More details are in [docs/DESIGN.md](docs/DESIGN.md).
+
+## What isn't solved yet
+
+- You can't remove a member from a group yet.
+- Everyone who watches your stream gets their own copy from you, so many
+  viewers need a fast upload.
+- The relays belong to n0 for now. I want our own later.
+- Direct connections mean that the friends in your group can see your IP
+  address.
+
+The whole story, part by part, is in [docs/DESIGN.md](docs/DESIGN.md).
 
 
 ## License
@@ -216,8 +212,8 @@ into Apache 2.0 later (FSL-1.1-ALv2).
 - You can read, use, change and share the code for anything except a
   competing commercial product.
 - Two years after each version comes out, that version is also available
-  under the Apache License 2.0, with no limits.
+  under the Apache License 2.0.
 - Versions up to 1.0.11 stay under AGPL-3.0-or-later.
 
-LAN play uses the Wintun driver by WireGuard LLC, which has
+LAN games use the Wintun driver by WireGuard LLC, which has
 [its own license](crates/zc-lan/wintun/LICENSE.txt).

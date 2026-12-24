@@ -1,32 +1,39 @@
 # ZeroCukru design
 
-This document explains how ZeroCukru is built: what each part does, why it
-works that way, and what is still missing. It describes version 1.2.
+This is how I built ZeroCukru: which problem each part solves, how it solves
+it, and what is still missing. It describes version 1.2. For a short tour,
+read the [README](../README.md) first.
 
-ZeroCukru is a peer-to-peer chat, voice, streaming and file-sharing app for
-small groups of friends, written in Rust. There is no central server. Every
-PC in a group talks to the others directly.
+ZeroCukru is a P2P Discord-like communication app for small groups of
+friends, written in Rust. There is no central server. Every PC in a group
+talks to the others directly.
 
 
-## 1. Goals
+## 1. What I wanted
 
-- Light: one native program, low CPU and memory when idle, no web browser
+I wanted one light app where my friends and I can talk, stream, share files
+and play, without a company in the middle. That gave me these goals:
+
+- Light: one native program that needs little when idle, with no web browser
   inside.
 - Private: groups are end-to-end encrypted, and only members can connect.
-- Good voice: the clearest sound for the least data, even on bad internet.
-- Smooth streaming: screen and game sharing up to 1080p for friends in a
-  call.
+- Good voice: the clearest sound for the least data, also on bad internet.
+- Smooth streams: screens and games up to 1080p.
 - Safe files: shared files are checked, stored encrypted and can't run by
   accident.
-- Windows first. I only build and test on Windows. The Linux code stays in
-  the project for people who want to build it themselves.
+- Windows first. I only build and test on Windows. The Linux code stays for
+  people who want to build it themselves.
 - Groups of up to about 25 people.
 
-Not goals: big public communities with hundreds of members, or one account
-on several devices.
+I left out big public communities and using one account on several devices.
+Both would make everything else harder, and my friends and I don't need them.
 
 
 ## 2. How the code is organised
+
+The problem: voice, video, files and the network all change at a different
+speed, and I don't want a fix in one to break another. So each has its own
+crate.
 
 The project is a Rust workspace. The app itself lives in `app/`, and the
 reusable parts live in `crates/`:
@@ -40,6 +47,7 @@ reusable parts live in `crates/`:
 - `zc-video` – screen capture, H.264 encoding and decoding.
 - `zc-radio` – the shared radio and audio file playback.
 - `zc-files` – the encrypted file vault.
+- `zc-lan` – the virtual network card and service for LAN games.
 - `zc-platform` – Windows-specific pieces: clipboard, tray icon, local time,
   shortcuts.
 - `zc-core` – shared identity and group types.
@@ -51,6 +59,9 @@ Three crates are empty placeholders for planned features: `zc-tree`
 
 ## 3. Networking
 
+The problem: without a server, nobody tells your PC where your friends are.
+Home addresses change, and most routers block connections from outside.
+
 Every PC is an iroh endpoint. Its address is its Ed25519 public key. All
 connections use QUIC with TLS 1.3, and both sides check each other's key.
 
@@ -60,10 +71,10 @@ one short request from someone who holds a valid invite.
 
 Finding friends works in four ways at the same time:
 
-1. Our own lookup service (since 1.2), a small free web service in the
-   same signed format iroh uses. It only accepts a record signed by that
-   key, only if it is newer than the stored one, and records hold a relay
-   address, never an IP. Old records are deleted after 30 days.
+1. Our own small lookup service (since 1.2), in the same signed format iroh
+   uses. It only accepts a record signed by that key, only if it is newer
+   than the stored one, and records hold a relay address, never an IP. Old
+   records are deleted after 30 days.
 2. n0's address lookup service (n0 makes the iroh library), kept as a
    backup.
 3. The BitTorrent mainline DHT. Each PC publishes a small signed note under
@@ -91,22 +102,27 @@ only ever added at the end of their list, so older versions skip what they
 don't know. Versions up to 1.0.11 used their own version number as the
 protocol name and can only talk to themselves.
 
-Updates: the app checks GitHub releases at start and every 30 minutes. When
-nobody is in a call or a stream, it downloads the new version, swaps it in and
-restarts, without asking. From the tray it comes back in the tray. An open
-window restarts after 10 seconds without a click or a key, and waits while
-there is unsent text, but at most 10 minutes. There is no button and no
-question.
+Updates: friends on different versions are a problem of their own, so nobody
+should have to think about updating. The app checks GitHub releases at start
+and every 30 minutes. When nobody is in a call or a stream, it downloads the
+new version, swaps it in and restarts, without asking. From the tray it comes
+back in the tray. An open window restarts after 10 seconds without a click or
+a key, and waits while there is unsent text, but at most 10 minutes. There is
+no button and no question.
 
-Running in the background: the installed app starts with Windows, hidden in
-the tray, through the user's own Run key. A second windowless copy of the exe
-waits for the app to end and starts it again in the tray if it crashed, with
-growing pauses and at most five times in a row. Quitting and "End task" stay
-closed. Starting the app while it is in the tray opens its window. One folded
-away setting turns all of this off. Portable copies only get the crash part.
+Running in the background: without a server, you only get messages while your
+app is running. So the installed app starts with Windows, hidden in the tray,
+through the user's own Run key. A second windowless copy of the exe waits for
+the app to end and starts it again in the tray if it crashed, with growing
+pauses and at most five times in a row. Quitting and "End task" stay closed.
+Starting the app while it is in the tray opens its window. One folded away
+setting turns all of this off. Portable copies only get the crash part.
 
 
 ## 4. Accounts
+
+The problem: a normal account lives in a company's database. Here there is no
+database, so you have to be able to prove who you are by yourself.
 
 One account is one Ed25519 key pair on one PC. It is saved in a file sealed
 with your passphrase, and Windows remembers it for you with DPAPI, so you
@@ -118,6 +134,9 @@ so the app asks you to make a backup.
 
 
 ## 5. Groups and security
+
+The problem: everybody in the group has to agree on who is in it and who may
+change what, with no server to decide.
 
 Each group is an MLS group (using `openmls`). MLS gives forward secrecy:
 when someone leaves, the keys change, and they can't read
@@ -142,6 +161,9 @@ remembers it for 180 days, so members who come back later are told.
 
 ## 6. Chat
 
+The problem: friends are not online at the same time, but everyone should end
+up with the same chat.
+
 Each channel is a signed log that only grows. When you come back online,
 any member who is online sends you what you missed, in order.
 
@@ -164,6 +186,10 @@ at most once every 3 seconds.
 
 
 ## 7. Voice
+
+The problem: in my first test with a friend the voice crackled, it clicked
+when somebody started talking, and each of us had a different delay. I wanted
+it as clear as possible while sending as little as possible.
 
 Microphone to speaker, the sound goes through these steps:
 
@@ -219,6 +245,10 @@ crackling. Deafen silences voices and also mutes your mic.
 
 ### LAN play
 
+The problem: many games can only be played together on the same LAN, and my
+friends are not at my place. Usually that means one more program to install
+and set up. Here, joining voice is enough.
+
 Everyone in a call who has LAN play on (the default) is also on a small
 network together, so games that look for others "on the LAN" find them.
 
@@ -239,9 +269,17 @@ network together, so games that look for others "on the LAN" find them.
   databases are blocked in both directions. Other programs on your PC that
   listen for connections can be reached by the people in your call, as on a
   LAN at home, if your firewall lets them.
+- The app doesn't open Windows' firewall for you. Whoever hosts allows the
+  game there once. Some games host with a separate program, which has to be
+  allowed too (TerrariaServer.exe, for example).
 - Only IPv4, and only packets up to 1100 bytes; Windows splits bigger ones.
 
+
 ## 8. Screen sharing
+
+The problem: my first screen shares ran below 10 frames per second and had no
+sound. A game on a slow upload is hard: there is a lot of picture, it changes
+all the time, and it can't arrive late.
 
 Only people in the voice call can share or watch. The streamer's PC refuses
 anyone who isn't in the call, and stops sending to someone the moment they
@@ -285,6 +323,9 @@ a few viewers on a decent upload. Forwarding through viewers is planned
 
 ## 9. The TV, player and radio
 
+The problem: when several friends stream at once, a list of buttons gets
+messy. A TV doesn't: you turn it on and change the channel.
+
 Streams play on a retro TV with a remote control. The TV screen is always
 16:9 and never changes size, whatever is on it. Other shapes get black bars.
 
@@ -313,12 +354,17 @@ Shared videos and music open over the window, like pictures. You can click
 or drag the time bar to jump, Space plays and pauses, and the arrow keys
 jump 5 seconds. Videos are decoded by ffmpeg, which has to be installed.
 
-The radio: paste a song link, and the first person to add one becomes the
-DJ. Their PC fetches the audio and streams it to everyone in the call at
-96 kbit/s.
+The radio: type /radio and a song link in the chat. The first person to add
+one becomes the DJ, and later links wait in the DJ's queue. It has no buttons
+in the window yet, only the commands /radio, /skip and /radiostop. Links that
+aren't audio files need yt-dlp installed. The DJ's PC fetches the audio and
+streams it to everyone in the call at 96 kbit/s.
 
 
 ## 10. Files
+
+The problem: big files take long, somebody always goes offline in the middle,
+and a file from a friend can still be a bad file.
 
 Files are split into 1 MB pieces. A download asks every member who has the
 file and takes pieces from all of them, a few at a time. Each piece is
@@ -338,6 +384,9 @@ try to escape the folder).
 
 
 ## 11. The window
+
+The problem: most chat apps look the same. I wanted mine to feel like the
+golden age of websites and still be easy to use.
 
 The look is an old-web "zero sugar" soda page: worn black, a faded rose
 print, square boxes with gold trim, red title strips and gold coins. All
@@ -361,6 +410,8 @@ shortcuts are pointed at the new icon.
 
 ## 12. Security summary
 
+What could go wrong, and what stops it:
+
 - Eavesdropping: QUIC with TLS on every connection, plus MLS end-to-end
   encryption for groups.
 - Strangers and spam: only group keys can connect; messages have size and
@@ -368,12 +419,15 @@ shortcuts are pointed at the new icon.
 - Dangerous files: the encrypted vault, no extensions, and Windows' checks
   when saving.
 - Leaking your IP: no link previews, and the DHT note holds only your relay,
-  not your IP.
+  not your IP. Friends in your group can see your IP, because your PCs
+  connect directly.
 - A bad member: anyone can mute a person for themselves at once. Removing a
   member from a group isn't built yet.
 
 
-## 13. Known gaps and plans
+## 13. What isn't solved yet
+
+These are the problems still on my list, and how I plan to solve them.
 
 - Streams: each viewer gets a copy straight from the streamer, which limits
   how many people can watch on a slow upload. The plan is a forwarding tree,
@@ -387,8 +441,7 @@ shortcuts are pointed at the new icon.
   built-in H.264 for everything and to download Cisco's official file only
   where Windows doesn't have one.
 - Relays still depend on n0. Lookup no longer does (our own service and
-  the DHT both work without it), but the free plan it runs on can't host a
-  relay. The plan is our own relay later, plus finding friends on the same
+  the DHT both work without it). The plan is our own relay later, plus finding friends on the same
   local network.
 - ffmpeg has to be installed separately for videos.
 - Not built yet: removing a member from a group, stripping location data
