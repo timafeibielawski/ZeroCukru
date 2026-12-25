@@ -229,8 +229,11 @@ pub struct Gui {
     groups_open: bool,
     /// Where the idle player's logo is, and where it is going.
     bounce: (egui::Pos2, Vec2),
-    /// When the player last changed channel, and the channel's label.
-    tuned: Option<(std::time::Instant, String)>,
+    /// What the remote did last (channel, volume, power), shown on the TV.
+    osd: Option<(std::time::Instant, String)>,
+    /// When the picture last changed channel. Apart from `osd`, as the
+    /// volume keys show their number without disturbing the picture.
+    flipped: Option<std::time::Instant>,
     /// The stream the player showed last frame, to notice a change.
     last_watch: Option<String>,
     /// The channel picked for the TV: any stream on air, ours and popped-out
@@ -527,7 +530,8 @@ impl Gui {
             tab: Tab::Chat,
             groups_open: false,
             bounce: (egui::Pos2::ZERO, Vec2::ZERO),
-            tuned: None,
+            osd: None,
+            flipped: None,
             last_watch: None,
             tv: None,
             remote_rect: Rect::NOTHING,
@@ -2580,10 +2584,7 @@ impl Gui {
                 self.command("/unwatch");
             }
         }
-        self.tuned = Some((
-            std::time::Instant::now(),
-            if off { "OFF" } else { "ON" }.into(),
-        ));
+        self.show_flip(if off { "OFF" } else { "ON" }.into());
     }
 
     /// An audio file from the chat is playing (or about to).
@@ -2783,7 +2784,7 @@ impl Gui {
             Some(i) => self.channel_of(&ids[i]).unwrap_or_default(),
             None => "NO STREAMS".into(),
         };
-        self.tuned = Some((std::time::Instant::now(), osd));
+        self.show_flip(osd);
     }
 
     /// The stream the remote's volume works on: the last one clicked if it
@@ -2896,19 +2897,35 @@ impl Gui {
                 Some(id) => self.channel_of(id).unwrap_or_else(|| "CH --".into()),
                 None => "OFF".into(),
             };
-            self.tuned = Some((std::time::Instant::now(), label));
+            self.show_flip(label);
             self.last_watch = watch_id;
         }
+    }
+
+    /// Text on the TV for a moment.
+    fn show_osd(&mut self, label: String) {
+        self.osd = Some((std::time::Instant::now(), label));
+    }
+
+    /// The same, with the picture flipping over as the channel changes.
+    fn show_flip(&mut self, label: String) {
+        self.show_osd(label);
+        self.flipped = Some(std::time::Instant::now());
     }
 
     /// What the remote just did, over the picture for a moment.
     fn tv_osd(&self, ui: &egui::Ui, video: Rect) {
         let time = ui.input(|i| i.time);
-        if let Some((at, label)) = &self.tuned {
+        let p = ui.painter_at(video);
+        if let Some(age) = self.flipped.map(|at| at.elapsed().as_secs_f32())
+            && age < CHANNEL_OSD
+        {
+            theme::channel_flip(&p, video, time, age);
+            ui.ctx().request_repaint();
+        }
+        if let Some((at, label)) = &self.osd {
             let age = at.elapsed().as_secs_f32();
             if age < CHANNEL_OSD {
-                let p = ui.painter_at(video);
-                theme::channel_flip(&p, video, time, age);
                 theme::osd(
                     &p,
                     egui::pos2(video.right() - 24.0, video.top() + 30.0),
@@ -3468,10 +3485,7 @@ impl Gui {
                 m.set_screen_volume(v);
                 v
             };
-            self.tuned = Some((
-                std::time::Instant::now(),
-                format!("VOL {:.0}%", now * 100.0),
-            ));
+            self.show_osd(format!("VOL {:.0}%", now * 100.0));
         }
         if channel != 0 {
             self.change_channel(channel);
@@ -7225,6 +7239,15 @@ mod tests {
                     }
                     Err(_) => 40,
                 };
+                // ZC_SHOT_OSD: just after a volume key, or "flip" for a channel.
+                if self.frames + 2 == last
+                    && let Ok(osd) = std::env::var("ZC_SHOT_OSD")
+                {
+                    match osd.as_str() {
+                        "flip" => self.gui.show_flip("CH 2/4".into()),
+                        _ => self.gui.show_osd("VOL 85%".into()),
+                    }
+                }
                 self.gui.logic(&ui.ctx().clone(), frame);
                 self.gui.ui(ui, frame);
                 self.frames += 1;
@@ -8014,6 +8037,14 @@ mod tests {
         click(&mut gui, egui::pos2(r.center().x - 28.0, top));
         assert!(!gui.tv_off, "ON did nothing");
         assert_eq!(gui.last_command.as_deref(), Some("/watch alice-id"));
+        // Switching on flips the picture; the volume's number must not.
+        assert!(gui.flipped.is_some());
+        // The channel it tuned flips it once more.
+        run(&mut gui, hover(r.center()));
+        gui.flipped = None;
+        gui.show_osd("VOL 90%".into());
+        run(&mut gui, hover(r.center()));
+        assert!(gui.flipped.is_none(), "volume plays the channel effect");
         // The group's name opens the group list.
         assert!(!gui.groups_open);
         let mut opened = false;
