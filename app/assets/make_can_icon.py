@@ -18,35 +18,28 @@ import struct
 import zlib
 
 # Icon size -> height of the can in it: 3x, 3/2, 3/4, 1/2, 1/3, 1/4. The
-# smallest is drawn by hand: scaled down that far the 0 is lost.
-SIZES = {256: 252, 128: 126, 64: 63, 48: 42, 32: 28, 24: 21, 16: None}
-TINY = """
-.....PPPPPPPP...
-....P#pp##pp#P..
-....PPPPPPPPPP..
-....PWrr#####r..
-....PWr##rrr#r..
-...PWr##rr#rr#r.
-...Prr##r###r#r.
-...Pr##rr###r#r.
-...Pr##r###rr#r.
-...Pr##r###r##r.
-..Prr##rr#rr#r..
-..Prr###rrr##r..
-..PWr#######cr..
-..PWrrccccccrr..
-..PPPPPPPPPPP...
-...PPPPPPPPP....
+# smallest, for the tray, fills its square and gets help: see `tiny`.
+SIZES = {256: 252, 128: 126, 64: 63, 48: 42, 32: 28, 24: 21, 16: 16}
+DARK = (24, 1, 8, 255)
+RED = (250, 36, 90, 255)
+ZERO = """
+................
+................
+................
+................
+......####......
+......#rrr#.....
+.....#r##r#.....
+.....#r##r#.....
+.....#r##r#.....
+....#r##r#......
+....#r##r#......
+....#rrr#.......
+....####........
+................
+................
+................
 """
-COLOURS = {
-    ".": (0, 0, 0, 0),
-    "#": (24, 1, 8, 255),
-    "c": (219, 11, 71, 255),
-    "r": (250, 36, 90, 255),
-    "p": (169, 63, 94, 255),
-    "P": (248, 184, 194, 255),
-    "W": (253, 232, 232, 255),
-}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -133,6 +126,19 @@ def square(px, size):
             + [row] * (size - h - top))
 
 
+def tiny(px):
+    """The same can at 16 px: a little brighter, since its thin light outline
+    averages away, and with the 0 redrawn, which averages away too."""
+    out = []
+    for line, marks in zip(px, ZERO.split()):
+        out.append([
+            {"#": DARK, "r": RED}.get(m)
+            or (*(min(255, round(v * 1.25)) for v in p[:3]), min(255, round(p[3] * 1.35)))
+            for p, m in zip(line, marks)
+        ])
+    return out
+
+
 def png(pixels):
     h = len(pixels)
     w = len(pixels[0])
@@ -190,11 +196,9 @@ def main():
     w, h, rows = read_png(os.path.join(HERE, "can.png"))
     imgs = []
     for s, height in SIZES.items():
-        if height:
-            px = square(scale(w, h, rows, height), s)
-        else:
-            px = [[COLOURS[c] for c in line] for line in TINY.split()]
-            assert [len(line) for line in px] == [s] * s
+        px = square(scale(w, h, rows, height), s)
+        if s == 16:
+            px = tiny(px)
         # Vista and later read PNG for the big size; small sizes stay bitmaps
         # for older readers.
         imgs.append((s, px, png(px) if s >= 256 else dib(px)))
