@@ -1670,7 +1670,7 @@ impl Gui {
                             }
                         };
                         ui.add_space(self.side_pad);
-                        theme::logo(ui, 34.0);
+                        theme::logo(ui, 42.0);
                         if show_title {
                             theme::masthead_title(ui, 20.0, true);
                         }
@@ -7328,129 +7328,6 @@ mod tests {
                     tv,
                     live,
                     faces: Vec::new(),
-                    done: Default::default(),
-                }))
-            }),
-        )
-        .unwrap();
-    }
-
-    /// Renders the icon's can (`theme::paint_icon_can`) at each icon size, on
-    /// black and on white, and writes the transparent result as raw RGBA to
-    /// `icon-<size>.rgba` in ZC_ICON_DIR. `app/assets/make_can_icon.py` packs
-    /// those into the icon files.
-    /// `cargo test --release -p zerocukru --bin zerocukru icon_shot -- --ignored`
-    #[test]
-    #[ignore]
-    fn icon_shot() {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        const SIZES: [u32; 7] = [256, 128, 64, 48, 32, 24, 16];
-        const PAD: u32 = 8;
-        const ROW2: u32 = 256 + 2 * PAD;
-        let out = std::path::PathBuf::from(std::env::var("ZC_ICON_DIR").unwrap());
-        struct Shot {
-            frames: u32,
-            out: std::path::PathBuf,
-            done: Arc<std::sync::atomic::AtomicBool>,
-        }
-        // Where each size sits, in pixels: (x, y of the black copy, size).
-        fn cells() -> Vec<(u32, u32, u32)> {
-            let mut x = PAD;
-            SIZES
-                .iter()
-                .map(|&s| {
-                    let c = (x, PAD, s);
-                    x += s + PAD;
-                    c
-                })
-                .collect()
-        }
-        impl eframe::App for Shot {
-            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-                let ppp = ui.ctx().pixels_per_point();
-                let px = |v: u32| v as f32 / ppp;
-                let all = ui.ctx().content_rect();
-                for (y, bg) in [(0, Color32::BLACK), (ROW2, Color32::WHITE)] {
-                    let band = egui::Rect::from_min_size(
-                        egui::pos2(0.0, px(y)),
-                        Vec2::new(all.width(), px(256 + 2 * PAD)),
-                    );
-                    ui.painter().rect_filled(band, 0.0, bg);
-                    for (x, _, s) in cells() {
-                        let r = egui::Rect::from_min_size(
-                            egui::pos2(px(x), px(y + PAD)),
-                            Vec2::splat(px(s)),
-                        );
-                        theme::paint_icon_can(ui.painter(), r);
-                    }
-                }
-                self.frames += 1;
-                if self.frames == 20 {
-                    let out = self.out.clone();
-                    let done = self.done.clone();
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                            egui::ScreenshotCallback::new(move |img| {
-                                let [w, _] = img.resolution();
-                                let at = |x: u32, y: u32| img.pixels()[y as usize * w + x as usize];
-                                for (x, _, s) in cells() {
-                                    let mut rgba = Vec::new();
-                                    for j in 0..s {
-                                        for i in 0..s {
-                                            let b = at(x + i, PAD + j);
-                                            let wh = at(x + i, ROW2 + PAD + j);
-                                            // Over black a pixel is a*C, over white
-                                            // a*C + (1-a)*255: that gives a and C.
-                                            let d = (0..3)
-                                                .map(|k| {
-                                                    wh.to_array()[k] as f32 - b.to_array()[k] as f32
-                                                })
-                                                .sum::<f32>()
-                                                / 3.0;
-                                            let a = (1.0 - d / 255.0).clamp(0.0, 1.0);
-                                            let un = |k: usize| {
-                                                if a > 0.0 {
-                                                    (b.to_array()[k] as f32 / a).min(255.0) as u8
-                                                } else {
-                                                    0
-                                                }
-                                            };
-                                            rgba.extend([
-                                                un(0),
-                                                un(1),
-                                                un(2),
-                                                (a * 255.0).round() as u8,
-                                            ]);
-                                        }
-                                    }
-                                    std::fs::write(out.join(format!("icon-{s}.rgba")), rgba)
-                                        .unwrap();
-                                }
-                                done.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }),
-                        ));
-                }
-                if self.done.load(std::sync::atomic::Ordering::Relaxed) {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                ui.ctx().request_repaint();
-            }
-        }
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default().with_inner_size([700.0, 600.0]),
-            event_loop_builder: Some(Box::new(|b| {
-                b.with_any_thread(true);
-            })),
-            ..Default::default()
-        };
-        eframe::run_native(
-            "ZeroCukru icon",
-            options,
-            Box::new(move |cc| {
-                theme::apply(&cc.egui_ctx);
-                Ok(Box::new(Shot {
-                    frames: 0,
-                    out,
                     done: Default::default(),
                 }))
             }),

@@ -730,7 +730,14 @@ impl Gui {
         let roomy = r.width() >= 640.0;
         let p = ui.painter_at(r);
         if roomy {
-            can_doodle(&p, pos2(r.right() - 70.0, r.top() + 62.0), 1.15, 3);
+            super::theme::paint_can(
+                &p,
+                Rect::from_center_size(
+                    pos2(r.right() - 70.0, r.top() + 62.0),
+                    egui::Vec2::splat(84.0),
+                ),
+                None,
+            );
             star(&p, pos2(r.right() - 130.0, r.top() + 34.0), 9.0, 5, RED_PEN);
             star(&p, pos2(r.right() - 28.0, r.top() + 112.0), 6.0, 6, INK);
         }

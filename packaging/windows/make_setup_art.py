@@ -1,4 +1,4 @@
-"""Draws the installer's side panel and banner from app/assets/icon.png.
+"""Draws the installer's side panel and banner from app/assets/can.png.
 
 Plain Python (no image libraries): `python packaging/windows/make_setup_art.py`.
 WiX wants 24-bit BMPs: 493x312 for the welcome/finish panel (art on the
@@ -7,11 +7,12 @@ text on the left, so art goes on the right).
 """
 import struct
 import sys
-import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT / "app" / "assets"))
+import make_can_icon  # noqa: E402
 
 INK = (11, 10, 12)
 PLUM = (48, 16, 38)
@@ -20,62 +21,10 @@ GOLD = (210, 172, 96)
 PAPER = (243, 237, 228)
 
 
-def read_png(path):
-    data = path.read_bytes()
-    pos, idat, w, h = 8, b"", 0, 0
-    while pos < len(data):
-        n, kind = struct.unpack(">I4s", data[pos : pos + 8])
-        body = data[pos + 8 : pos + 8 + n]
-        if kind == b"IHDR":
-            w, h, depth, color = struct.unpack(">IIBB", body[:10])
-            assert (depth, color) == (8, 6), "expects 8-bit RGBA"
-        elif kind == b"IDAT":
-            idat += body
-        pos += 12 + n
-    raw, stride, rows, prev = zlib.decompress(idat), w * 4, [], bytearray(w * 4)
-    for y in range(h):
-        f = raw[y * (stride + 1)]
-        line = bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
-        for i in range(stride):
-            a = line[i - 4] if i >= 4 else 0
-            b = prev[i]
-            c = prev[i - 4] if i >= 4 else 0
-            if f == 1:
-                line[i] = (line[i] + a) & 255
-            elif f == 2:
-                line[i] = (line[i] + b) & 255
-            elif f == 3:
-                line[i] = (line[i] + (a + b) // 2) & 255
-            elif f == 4:
-                p = a + b - c
-                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-        rows.append(line)
-        prev = line
-    return w, h, rows
-
-
-def icon_sampler(size):
-    w, h, rows = read_png(ROOT / "app" / "assets" / "icon.png")
-
-    def at(x, y):
-        # Box filter down to `size`.
-        x0, x1 = x * w // size, (x + 1) * w // size
-        y0, y1 = y * h // size, (y + 1) * h // size
-        acc, n = [0, 0, 0, 0], 0
-        for yy in range(y0, max(y1, y0 + 1)):
-            for xx in range(x0, max(x1, x0 + 1)):
-                px = rows[yy][xx * 4 : xx * 4 + 4]
-                a = px[3]
-                for k in range(3):
-                    acc[k] += px[k] * a
-                acc[3] += a
-                n += 1
-        if acc[3] == 0:
-            return (0, 0, 0), 0.0
-        return tuple(acc[k] // acc[3] for k in range(3)), acc[3] / (255 * n)
-
-    return at
+def can(height):
+    """The can at `height`: how big it is, and a function for its pixels."""
+    px = make_can_icon.scale(*make_can_icon.read_png(ROOT / "app" / "assets" / "can.png"), height)
+    return len(px[0]), height, lambda x, y: (px[y][x][:3], px[y][x][3] / 255)
 
 
 def mix(a, b, t):
@@ -95,10 +44,12 @@ def write_bmp(path, w, h, pixel):
     path.write_bytes(header + info + body)
 
 
-def place(sampler, size, left, top, background):
+def place(picture, left, top):
+    w, h, sampler = picture
+
     def paint(x, y, base):
         ix, iy = x - left, y - top
-        if 0 <= ix < size and 0 <= iy < size:
+        if 0 <= ix < w and 0 <= iy < h:
             c, a = sampler(ix, iy)
             return mix(base, c, a)
         return base
@@ -108,8 +59,10 @@ def place(sampler, size, left, top, background):
 
 def main():
     # Side panel: dark plum fading to ink, gold rule, red stripe, the can.
-    size = 112
-    icon = place(icon_sampler(size), size, (164 - size) // 2, 70, None)
+    # Twice the sprite's size here and half in the banner: whole steps keep
+    # its pixels square.
+    big = can(168)
+    icon = place(big, (160 - big[0]) // 2, 26)
 
     def dialog(x, y):
         if x >= 164:
@@ -123,8 +76,8 @@ def main():
 
     write_bmp(HERE / "setup-dialog.bmp", 493, 312, dialog)
 
-    small = 48
-    banner_icon = place(icon_sampler(small), small, 493 - small - 8, 5, None)
+    small = can(42)
+    banner_icon = place(small, 493 - small[0] - 12, 7)
 
     def banner(x, y):
         if y >= 55:

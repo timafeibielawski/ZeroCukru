@@ -373,6 +373,34 @@ pub fn icon_or(icon: char, fallback: &str) -> String {
 pub struct Textures {
     /// The eye and rose of the art column.
     pub eye: TextureHandle,
+    /// The soda can and its bare shape in white, for tinting, at each of
+    /// [`CAN_STEPS`].
+    can: [[TextureHandle; 2]; CAN_STEPS.len()],
+}
+
+/// The can is a pixel sprite, 60 x 84. Smaller than that it is drawn from
+/// copies with this many of its pixels averaged into one.
+const CAN_STEPS: [u32; 5] = [1, 2, 3, 4, 6];
+
+/// `k` x `k` pixels averaged into one, colours weighed by their alpha.
+fn shrink(i: &image::RgbaImage, k: u32) -> image::RgbaImage {
+    image::RgbaImage::from_fn(i.width() / k, i.height() / k, |x, y| {
+        let mut sum = [0u32; 4];
+        for (dx, dy) in (0..k * k).map(|n| (n % k, n / k)) {
+            let px = i.get_pixel(x * k + dx, y * k + dy).0.map(u32::from);
+            for c in 0..3 {
+                sum[c] += px[c] * px[3];
+            }
+            sum[3] += px[3];
+        }
+        let a = sum[3].max(1);
+        image::Rgba([
+            (sum[0] / a) as u8,
+            (sum[1] / a) as u8,
+            (sum[2] / a) as u8,
+            (sum[3] / (k * k)) as u8,
+        ])
+    })
 }
 
 /// Old-web boxes cast a hard shadow, down and to the right.
@@ -402,7 +430,29 @@ pub fn textures(ctx: &egui::Context) -> Textures {
         })
         .unwrap_or_else(|_| ColorImage::filled([1, 1], PIN));
     let eye = ctx.load_texture("eye", eye, TextureOptions::LINEAR);
-    let t = Textures { eye };
+    let can = image::load_from_memory(include_bytes!("../../assets/can.png"))
+        .map(|i| i.to_rgba8())
+        .unwrap_or_else(|_| image::RgbaImage::new(60, 84));
+    let load = |name: String, i: &image::RgbaImage| {
+        let size = [i.width() as usize, i.height() as usize];
+        ctx.load_texture(
+            name,
+            ColorImage::from_rgba_unmultiplied(size, i),
+            TextureOptions::NEAREST,
+        )
+    };
+    let can = CAN_STEPS.map(|k| {
+        let small = shrink(&can, k);
+        let mut shape = small.clone();
+        for px in shape.pixels_mut() {
+            px.0 = [255, 255, 255, px.0[3]];
+        }
+        [
+            load(format!("can-{k}"), &small),
+            load(format!("can-shape-{k}"), &shape),
+        ]
+    });
+    let t = Textures { eye, can };
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
 }
@@ -715,218 +765,40 @@ pub fn section(ui: &mut Ui, title: &str) {
     );
 }
 
-/// The ZeroCukru mark: a tilted comic-style soda can with a 0 on its label.
+/// The ZeroCukru mark: the soda can with a 0 on its label.
 pub fn logo(ui: &mut Ui, size: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    // As wide as the sprite, 60 x 84.
+    let (rect, resp) = ui.allocate_exact_size(vec2(size * 60.0 / 84.0, size), Sense::hover());
     paint_can(ui.painter(), rect, None);
     resp
 }
 
-/// Draws the can in `rect`. With `tint`, every part is that one colour, for
-/// the smeared copies of a bad tape.
+/// Draws the can in the middle of `rect`. With `tint`, only its shape in
+/// that colour, for the smeared copies of a bad tape. Its pixels stay
+/// square and sharp: it only takes sizes that are whole steps of the
+/// sprite, and sits on the screen's own pixels.
 pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
-    can(p, rect, tint, false);
+    let ppp = p.ctx().pixels_per_point();
+    let (step, zoom) = can_fit(rect.height().min(rect.width() * 84.0 / 60.0) * ppp);
+    let t = &textures(p.ctx()).can[step][usize::from(tint.is_some())];
+    let size = t.resolution_vec2() * zoom;
+    let min = ((rect.center().to_vec2() * ppp - size / 2.0).round() / ppp).to_pos2();
+    p.image(
+        t.id(),
+        Rect::from_min_size(min, size / ppp),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        tint.unwrap_or(Color32::WHITE),
+    );
 }
 
-/// The same can for the app icon: less tilt and padding, so it fills the
-/// square. `make_can_icon.py` turns renders of this into the icon files.
-// Only the icon-rendering test draws it; the icon files are made from that.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn paint_icon_can(p: &egui::Painter, rect: Rect) {
-    can(p, rect, None, true);
-}
-
-/// Points of an arc, from `a0` to `a1` radians.
-fn arc(n: usize, a0: f32, a1: f32, f: impl Fn(f32) -> egui::Pos2) -> Vec<egui::Pos2> {
-    (0..=n)
-        .map(|i| f(a0 + (a1 - a0) * i as f32 / n as f32))
-        .collect()
-}
-
-/// Fills the band between two equally long lines of points; unlike a
-/// polygon it may curve either way.
-fn strip(p: &egui::Painter, a: &[egui::Pos2], b: &[egui::Pos2], color: Color32) {
-    let mut m = Mesh::default();
-    for (&x, &y) in a.iter().zip(b) {
-        m.colored_vertex(x, color);
-        m.colored_vertex(y, color);
+/// For a can about `room` pixels high: which of [`CAN_STEPS`] to draw, and
+/// how many times enlarged.
+fn can_fit(room: f32) -> (usize, f32) {
+    if room >= 84.0 {
+        return (0, (room / 84.0 + 0.25).floor());
     }
-    for i in 0..(a.len().min(b.len()).saturating_sub(1)) as u32 {
-        let k = i * 2;
-        m.add_triangle(k, k + 1, k + 2);
-        m.add_triangle(k + 1, k + 3, k + 2);
-    }
-    p.add(Shape::mesh(m));
-}
-
-fn can(p: &egui::Painter, rect: Rect, tint: Option<Color32>, icon: bool) {
-    use std::f32::consts::{PI, TAU};
-    let size = rect.width().min(rect.height());
-    // Small: no halftone or speckles, a thicker outline, to stay crisp.
-    let small = size <= 32.0;
-    let (w, h, angle): (f32, f32, f32) = match (icon, small) {
-        (false, _) => (size * 0.60, size * 0.86, 0.13),
-        (true, true) => (size * 0.60, size * 0.92, 0.05),
-        (true, false) => (size * 0.58, size * 0.90, 0.11),
-    };
-    let c = rect.center();
-    let (sin, cos) = angle.sin_cos();
-    // From can coordinates (-0.5..0.5 of its width and height) to the screen.
-    let at = |x: f32, y: f32| {
-        let (x, y) = (x * w, y * h);
-        c + vec2(x * cos - y * sin, x * sin + y * cos)
-    };
-    let col = |c: Color32| tint.unwrap_or(c);
-    let outline = col(Color32::from_rgb(10, 6, 8));
-    let body = col(ACCENT_HOT);
-    let shade = col(ACCENT_DEEP);
-    let label = col(Color32::from_rgb(30, 8, 16));
-    let pink = col(ROSE);
-    let line = if small {
-        (size * 0.09).max(1.5)
-    } else {
-        (size * 0.045).max(1.2)
-    };
-    let thin = Stroke::new((line * 0.6).max(1.0), outline);
-
-    // The silhouette: a cylinder with an elliptical lid and foot, grown by
-    // `g` pixels for the outline. Convex, so one polygon.
-    let rim = 0.10;
-    let sil = |g: f32| -> Vec<egui::Pos2> {
-        let (gx, gy) = (g / w, g / h);
-        let mut v = arc(16, 0.0, PI, |t| {
-            at(-(0.5 + gx) * t.cos(), -0.40 - (rim + gy) * t.sin())
-        });
-        v.extend(arc(16, 0.0, PI, |t| {
-            at((0.5 + gx) * t.cos(), 0.40 + (rim + gy) * t.sin())
-        }));
-        v
-    };
-    p.add(Shape::convex_polygon(sil(line), outline, Stroke::NONE));
-    p.add(Shape::convex_polygon(sil(0.0), body, Stroke::NONE));
-
-    // The lid: a light rim ring round a sunken top.
-    let lid = |rx: f32, ry: f32, y: f32| arc(24, 0.0, TAU, |t| at(rx * t.cos(), y + ry * t.sin()));
-    p.add(Shape::convex_polygon(
-        lid(0.5, rim, -0.40),
-        pink,
-        Stroke::NONE,
-    ));
-    p.add(Shape::convex_polygon(
-        lid(0.36, 0.06, -0.41),
-        shade,
-        Stroke::NONE,
-    ));
-    if !small {
-        p.add(Shape::closed_line(lid(0.36, 0.06, -0.41), thin));
-        // The ridge under the lid.
-        let ridge = arc(20, 0.0, PI, |t| at(0.5 * t.cos(), -0.33 + rim * t.sin()));
-        p.add(Shape::line(ridge, thin));
-    }
-    // The lid's front edge.
-    let edge = arc(20, 0.0, PI, |t| at(0.5 * t.cos(), -0.40 + rim * t.sin()));
-    p.add(Shape::line(edge, thin));
-
-    // Shadow down the left and along the foot, as a comic shades a cylinder.
-    let wall: Vec<_> = (0..=8)
-        .map(|i| at(-0.5, -0.38 + 0.78 * i as f32 / 8.0))
-        .collect();
-    let inner: Vec<_> = (0..=8)
-        .map(|i| {
-            let t = i as f32 / 8.0;
-            at(-0.40 + 0.04 * (t * PI).sin(), -0.38 + 0.78 * t)
-        })
-        .collect();
-    strip(p, &wall, &inner, shade);
-    let foot = |y: f32| arc(20, 0.0, PI, move |t| at(0.5 * t.cos(), y + rim * t.sin()));
-    strip(p, &foot(0.40), &foot(0.33), shade);
-
-    if !small {
-        // Halftone dots: the left side and above the foot, fading inwards.
-        for row in 0..14 {
-            let y = -0.30 + 0.047 * row as f32;
-            for k in 0..4 {
-                let x = -0.38 + 0.065 * k as f32 + if row % 2 == 0 { 0.0 } else { 0.03 };
-                let r = (0.024 - 0.005 * k as f32) * w;
-                if r > 0.3 {
-                    p.circle_filled(at(x, y), r, shade);
-                }
-            }
-        }
-        for row in 0..3 {
-            let y = 0.31 - 0.04 * row as f32;
-            for k in 0..14 {
-                let x = -0.36 + 0.055 * k as f32 + if row % 2 == 0 { 0.0 } else { 0.027 };
-                let r = (0.02 - 0.006 * row as f32) * w;
-                p.circle_filled(at(x, y), r, shade);
-            }
-        }
-    }
-
-    // The shine down the right, and a dash under it.
-    p.add(Shape::convex_polygon(
-        vec![
-            at(0.38, -0.28),
-            at(0.42, -0.24),
-            at(0.42, 0.22),
-            at(0.38, 0.26),
-            at(0.34, 0.22),
-            at(0.34, -0.24),
-        ],
-        pink,
-        Stroke::NONE,
-    ));
-    p.add(Shape::convex_polygon(
-        vec![
-            at(0.38, 0.30),
-            at(0.41, 0.33),
-            at(0.38, 0.36),
-            at(0.35, 0.33),
-        ],
-        pink,
-        Stroke::NONE,
-    ));
-
-    // The dark label, curved round the can, and the 0 on it.
-    let sag = |x: f32, y: f32| y + 0.035 * (1.0 - (x / 0.32) * (x / 0.32));
-    let xs: Vec<f32> = (0..=10).map(|i| -0.32 + 0.064 * i as f32).collect();
-    let top: Vec<_> = xs.iter().map(|&x| at(x, sag(x, -0.26))).collect();
-    let bottom: Vec<_> = xs.iter().map(|&x| at(x, sag(x, 0.30))).collect();
-    strip(p, &top, &bottom, label);
-    p.add(Shape::line(top.clone(), thin));
-    p.add(Shape::line(bottom.clone(), thin));
-    p.line_segment([top[0], bottom[0]], thin);
-    p.line_segment([top[10], bottom[10]], thin);
-
-    // A big italic 0: a leaning ring, with a thin dark outline.
-    let (cx, cy) = (0.0, 0.045);
-    let ring = |rx: f32, ry: f32| -> Vec<egui::Pos2> {
-        arc(28, 0.0, TAU, |t| {
-            let y = ry * t.sin();
-            at(cx + rx * t.cos() - 0.12 * y, cy + y)
-        })
-    };
-    let (out_r, in_r) = (ring(0.205, 0.215), ring(0.105, 0.150));
-    strip(p, &out_r, &in_r, pink);
-    let edge = Stroke::new((line * 0.5).max(1.0), outline);
-    if !small {
-        p.add(Shape::line(out_r.clone(), edge));
-        p.add(Shape::line(in_r.clone(), edge));
-    }
-    if !small {
-        // Sparkle in the fill.
-        for i in 0..22 {
-            let k = 0.28 + 0.44 * (i as f32 * 0.618).fract();
-            let (po, pi) = (out_r[(i * 5) % 28], in_r[(i * 5) % 28]);
-            let pos = pi + (po - pi) * k;
-            let (r, tone) = if i % 3 == 0 {
-                (size * 0.011, col(Color32::from_rgb(255, 238, 244)))
-            } else {
-                (size * 0.008, body)
-            };
-            p.circle_filled(pos, r.max(0.5), tone);
-        }
-    }
+    let step = CAN_STEPS.iter().position(|k| 84.0 / *k as f32 <= room);
+    (step.unwrap_or(CAN_STEPS.len() - 1), 1.0)
 }
 
 /// "ZEROCUKRU" in the masthead face, with the katakana under it.
@@ -1795,6 +1667,16 @@ pub fn channel_flip(p: &egui::Painter, rect: Rect, time: f64, age: f32) {
 #[cfg(test)]
 mod seek_tests {
     use super::*;
+
+    #[test]
+    fn the_can_only_takes_whole_steps() {
+        let height = |room| {
+            let (step, zoom) = can_fit(room);
+            84.0 / CAN_STEPS[step] as f32 * zoom
+        };
+        let got = [10.0, 22.0, 34.0, 44.0, 56.0, 84.0, 165.0, 260.0].map(height);
+        assert_eq!(got, [14.0, 21.0, 28.0, 42.0, 42.0, 84.0, 168.0, 252.0]);
+    }
 
     #[test]
     fn the_pointer_maps_to_a_time_inside_the_file() {
