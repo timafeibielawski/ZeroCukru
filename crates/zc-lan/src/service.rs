@@ -229,7 +229,11 @@ fn set_up() -> Result<(), String> {
         ("DisplayName", TITLE),
         ("DisplayIcon", &exe.to_string_lossy()),
         ("UninstallString", &remove),
-        ("Publisher", "ZeroCukru contributors"),
+        ("Publisher", "timafeibielawski"),
+        (
+            "URLInfoAbout",
+            "https://github.com/timafeibielawski/ZeroCukru",
+        ),
     ] {
         let v = wide(value);
         set_value(name, REG_SZ, v.as_ptr().cast(), (v.len() * 2) as u32)?;

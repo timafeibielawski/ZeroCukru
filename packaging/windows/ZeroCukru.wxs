@@ -30,7 +30,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="$(var.AppName)"
-           Manufacturer="ZeroCukru contributors"
+           Manufacturer="timafeibielawski"
            Version="$(var.Version)"
            UpgradeCode="$(var.UpgradeCode)"
            Scope="perUser"
@@ -51,6 +51,8 @@
     <MediaTemplate EmbedCab="yes" />
 
     <Property Id="ARPCOMMENTS" Value="Peer-to-peer encrypted chat for friends." />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/timafeibielawski/ZeroCukru" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/timafeibielawski/ZeroCukru/issues" />
 
     <!-- Skip the System Restore point Windows makes before an install: on
          some PCs it holds the setup at "Installing" with an empty bar for
