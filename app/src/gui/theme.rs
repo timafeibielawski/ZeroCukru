@@ -923,6 +923,39 @@ fn can_fit(room: f32) -> (usize, f32) {
     (step.unwrap_or(CAN_HEIGHTS.len() - 1), 1.0)
 }
 
+/// Text as polished metal: a bright sky, a dark horizon and the light
+/// thrown back below it. Each row of pixels is drawn in its own colour.
+fn chrome_text(p: &Painter, at: Pos2, galley: &Arc<Galley>) {
+    // How far down the letters, and the colour there.
+    const STOPS: [(f32, Color32); 6] = [
+        (0.0, Color32::from_rgb(255, 255, 255)),
+        (0.40, Color32::from_rgb(196, 192, 204)),
+        (0.52, Color32::from_rgb(128, 118, 134)),
+        (0.60, Color32::from_rgb(255, 250, 250)),
+        (0.80, Color32::from_rgb(232, 218, 224)),
+        (1.0, Color32::from_rgb(178, 150, 164)),
+    ];
+    let letters = galley.mesh_bounds.translate(at.to_vec2());
+    let px = 1.0 / p.pixels_per_point();
+    let rows = (letters.height() / px).ceil().max(1.0) as usize;
+    let top = (letters.top() / px).floor() * px;
+    for row in 0..=rows {
+        let t = (row as f32 / rows as f32).min(1.0);
+        let i = STOPS.iter().rposition(|s| s.0 <= t).unwrap_or(0);
+        let color = match STOPS.get(i + 1) {
+            Some(next) => {
+                let (from, a) = STOPS[i];
+                lerp_color(a, next.1, (t - from) / (next.0 - from))
+            }
+            None => STOPS[i].1,
+        };
+        let y = top + row as f32 * px;
+        let band = Rect::from_x_y_ranges(letters.x_range(), y..=y + px).expand2(vec2(2.0, 0.0));
+        p.with_clip_rect(band.intersect(p.clip_rect()))
+            .galley_with_override_text_color(at, galley.clone(), color);
+    }
+}
+
 /// "ZEROCUKRU" in the masthead face, with the katakana under it.
 pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
     let galley = tracked(
@@ -952,7 +985,7 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
             lerp_color(SELECTED, PLUM, t),
         );
     }
-    p.galley(rect.min, galley.clone(), HEADING);
+    chrome_text(p, rect.min, &galley);
     if kana {
         let k = tracked(
             p,
