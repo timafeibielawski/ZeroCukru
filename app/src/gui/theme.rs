@@ -161,7 +161,7 @@ pub fn have_kana() -> bool {
 }
 
 /// The name in katakana, as it reads: "ze-ro-ku-ku-ru".
-pub const KANA: &str = "ゼロククル";
+pub const KANA: &str = "ゼロツクル";
 
 pub fn apply(ctx: &egui::Context) {
     load_fonts(ctx);
