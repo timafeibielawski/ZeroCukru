@@ -374,31 +374,42 @@ pub struct Textures {
     /// The eye and rose of the art column.
     pub eye: TextureHandle,
     /// The soda can and its bare shape in white, for tinting, at each of
-    /// [`CAN_STEPS`].
-    can: [[TextureHandle; 2]; CAN_STEPS.len()],
+    /// [`CAN_HEIGHTS`].
+    can: [[TextureHandle; 2]; CAN_HEIGHTS.len()],
 }
 
 /// The can is a pixel sprite, 60 x 84. Smaller than that it is drawn from
-/// copies with this many of its pixels averaged into one.
-const CAN_STEPS: [u32; 5] = [1, 2, 3, 4, 6];
+/// copies this many pixels high. All divide by 7, so the width is whole too.
+const CAN_HEIGHTS: [u32; 6] = [84, 42, 35, 28, 21, 14];
 
-/// `k` x `k` pixels averaged into one, colours weighed by their alpha.
-fn shrink(i: &image::RgbaImage, k: u32) -> image::RgbaImage {
-    image::RgbaImage::from_fn(i.width() / k, i.height() / k, |x, y| {
+/// A copy `h` pixels high. Each of its pixels is the average of the part of
+/// the picture it covers, colours weighed by their alpha.
+fn shrink(i: &image::RgbaImage, h: u32) -> image::RgbaImage {
+    let (from_w, from_h) = i.dimensions();
+    let w = from_w * h / from_h;
+    // The source pixels under pixel `n` of `to`, and how much of each.
+    let under = |n: u32, from: u32, to: u32| {
+        let (start, end) = (n * from, (n + 1) * from);
+        (start / to..end.div_ceil(to)).map(move |s| (s, end.min((s + 1) * to) - start.max(s * to)))
+    };
+    image::RgbaImage::from_fn(w, h, |x, y| {
         let mut sum = [0u32; 4];
-        for (dx, dy) in (0..k * k).map(|n| (n % k, n / k)) {
-            let px = i.get_pixel(x * k + dx, y * k + dy).0.map(u32::from);
-            for c in 0..3 {
-                sum[c] += px[c] * px[3];
+        for (sy, part_y) in under(y, from_h, h) {
+            for (sx, part_x) in under(x, from_w, w) {
+                let px = i.get_pixel(sx, sy).0.map(u32::from);
+                let alpha = px[3] * part_x * part_y;
+                for c in 0..3 {
+                    sum[c] += px[c] * alpha;
+                }
+                sum[3] += alpha;
             }
-            sum[3] += px[3];
         }
         let a = sum[3].max(1);
         image::Rgba([
             (sum[0] / a) as u8,
             (sum[1] / a) as u8,
             (sum[2] / a) as u8,
-            (sum[3] / (k * k)) as u8,
+            (sum[3] / (from_w * from_h)) as u8,
         ])
     })
 }
@@ -441,15 +452,15 @@ pub fn textures(ctx: &egui::Context) -> Textures {
             TextureOptions::NEAREST,
         )
     };
-    let can = CAN_STEPS.map(|k| {
-        let small = shrink(&can, k);
+    let can = CAN_HEIGHTS.map(|h| {
+        let small = shrink(&can, h);
         let mut shape = small.clone();
         for px in shape.pixels_mut() {
             px.0 = [255, 255, 255, px.0[3]];
         }
         [
-            load(format!("can-{k}"), &small),
-            load(format!("can-shape-{k}"), &shape),
+            load(format!("can-{h}"), &small),
+            load(format!("can-shape-{h}"), &shape),
         ]
     });
     let t = Textures { eye, can };
@@ -769,8 +780,8 @@ pub fn logo(ui: &mut Ui, size: f32) -> Response {
 
 /// Draws the can in the middle of `rect`. With `tint`, only its shape in
 /// that colour, for the smeared copies of a bad tape. Its pixels stay
-/// square and sharp: it only takes sizes that are whole steps of the
-/// sprite, and sits on the screen's own pixels.
+/// square and sharp: it only takes the sizes in [`CAN_HEIGHTS`] or whole
+/// multiples of the sprite, and sits on the screen's own pixels.
 pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
     let ppp = p.ctx().pixels_per_point();
     let (step, zoom) = can_fit(rect.height().min(rect.width() * 84.0 / 60.0) * ppp);
@@ -785,14 +796,14 @@ pub fn paint_can(p: &egui::Painter, rect: Rect, tint: Option<Color32>) {
     );
 }
 
-/// For a can about `room` pixels high: which of [`CAN_STEPS`] to draw, and
+/// For a can about `room` pixels high: which of [`CAN_HEIGHTS`] to draw, and
 /// how many times enlarged.
 fn can_fit(room: f32) -> (usize, f32) {
     if room >= 84.0 {
         return (0, (room / 84.0 + 0.25).floor());
     }
-    let step = CAN_STEPS.iter().position(|k| 84.0 / *k as f32 <= room);
-    (step.unwrap_or(CAN_STEPS.len() - 1), 1.0)
+    let step = CAN_HEIGHTS.iter().position(|h| *h as f32 <= room);
+    (step.unwrap_or(CAN_HEIGHTS.len() - 1), 1.0)
 }
 
 /// "ZEROCUKRU" in the masthead face, with the katakana under it.
@@ -1738,10 +1749,13 @@ mod seek_tests {
     fn the_can_only_takes_whole_steps() {
         let height = |room| {
             let (step, zoom) = can_fit(room);
-            84.0 / CAN_STEPS[step] as f32 * zoom
+            CAN_HEIGHTS[step] as f32 * zoom
         };
-        let got = [10.0, 22.0, 34.0, 44.0, 56.0, 84.0, 165.0, 260.0].map(height);
-        assert_eq!(got, [14.0, 21.0, 28.0, 42.0, 42.0, 84.0, 168.0, 252.0]);
+        let got = [10.0, 22.0, 34.0, 35.0, 44.0, 56.0, 84.0, 165.0, 260.0].map(height);
+        assert_eq!(
+            got,
+            [14.0, 21.0, 28.0, 35.0, 42.0, 42.0, 84.0, 168.0, 252.0]
+        );
     }
 
     #[test]

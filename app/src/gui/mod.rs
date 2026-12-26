@@ -1667,7 +1667,7 @@ impl Gui {
                             }
                         };
                         ui.add_space(self.side_pad);
-                        theme::logo(ui, 42.0);
+                        theme::logo(ui, 35.0);
                         if show_title {
                             theme::masthead_title(ui, 20.0, true);
                         }
