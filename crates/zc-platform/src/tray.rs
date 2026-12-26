@@ -20,7 +20,7 @@ mod imp {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox,
+        ClientToScreen, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, SetWindowRgn,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -168,7 +168,8 @@ mod imp {
         }
     }
 
-    /// Cuts the window to a pill: fully round at its narrow ends. True if
+    /// Cuts the window to a pill, fully round at its narrow ends, without
+    /// the white line Windows keeps above a window with no frame. True if
     /// it already was.
     pub fn round(app: WindowId) -> bool {
         let hwnd = app.0 as HWND;
@@ -179,12 +180,15 @@ mod imp {
             GetWindowRect(hwnd, &mut r);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             GetWindowRgnBox(hwnd, &mut now);
-            if (now.right - now.left, now.bottom - now.top) == (w, h) {
+            let mut inside = POINT { x: 0, y: 0 };
+            ClientToScreen(hwnd, &mut inside);
+            let top = (inside.y - r.top).max(0);
+            if (now.left, now.top, now.right, now.bottom) == (0, top, w, h) {
                 return true;
             }
-            let d = w.min(h);
+            let d = w.min(h - top);
             // Its right and bottom edges aren't part of a region.
-            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            let region = CreateRoundRectRgn(0, top, w + 1, h + 1, d, d);
             if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
                 DeleteObject(region);
             }

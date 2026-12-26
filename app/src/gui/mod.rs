@@ -2947,6 +2947,28 @@ impl Gui {
         }
     }
 
+    /// Full screen, on the picture's bottom right corner: 60% see-through
+    /// until the mouse is on it.
+    fn full_screen_key(&mut self, ui: &mut egui::Ui, video: Rect) {
+        let size = Vec2::new(36.0, 28.0);
+        let at = Rect::from_min_size(video.right_bottom() - size - Vec2::splat(12.0), size);
+        let mut on = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+        );
+        if !ui.rect_contains_pointer(at) {
+            on.set_opacity(0.4);
+        }
+        let r = theme::key(&mut on, theme::icon_or(icon::FULL_SCREEN, "Full screen"))
+            .on_hover_text("Full screen (Esc leaves)");
+        #[cfg(test)]
+        self.player_keys.insert("Full screen", r.rect);
+        if r.clicked() {
+            self.set_fullscreen(ui.ctx(), true);
+        }
+    }
+
     /// The player: the stream on the TV, else our own, else static (or a
     /// note when every stream is popped out). Files from the chat open
     /// over the window instead.
@@ -3023,16 +3045,10 @@ impl Gui {
                 .truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.player_keys_top(ui, &mut press);
-                if (on_tv.is_some() || own.is_some())
-                    && !tv_off
-                    && theme::key(ui, theme::icon_or(icon::FULL_SCREEN, "Full screen"))
-                        .on_hover_text("Full screen (Esc leaves)")
-                        .clicked()
-                {
-                    self.set_fullscreen(ui.ctx(), true);
-                }
+                let key = self.player_keys_top(ui, &mut press);
                 if let Some(v) = viewers {
+                    // The place of a key stays free, as beside power.
+                    ui.allocate_space(Vec2::new(key, 1.0));
                     ui.label(
                         RichText::new(v.to_string())
                             .size(16.0)
@@ -3113,6 +3129,9 @@ impl Gui {
                 self.tv = None;
             }
             hit.on_hover_text("Double-click for picture-in-picture");
+        }
+        if shown {
+            self.full_screen_key(ui, video);
         }
         // Dimmed by 80%, so they frame the picture without competing with it.
         theme::brackets(ui.painter(), video, 28.0, theme::PAPER.gamma_multiply(0.2));
@@ -3242,6 +3261,7 @@ impl Gui {
             ui.label(RichText::new(self.snapshot.members.len().to_string()).color(theme::MUTED));
         });
         let mut cmd = None;
+        let mut kick = None;
         // Online first, then offline; each keeps the group's order.
         let mut members: Vec<&zerocukru::app::MemberView> = self.snapshot.members.iter().collect();
         members.sort_by_key(|m| !m.online);
@@ -3311,7 +3331,8 @@ impl Gui {
             tip.push('\n');
             tip.push_str(&m.id);
             menu_on.push(row_resp.on_hover_text(tip));
-            if !self.snapshot.admin || m.me {
+            // Nobody takes the group from whoever started it.
+            if !self.snapshot.admin || m.me || m.creator {
                 continue;
             }
             for r in menu_on {
@@ -3325,11 +3346,21 @@ impl Gui {
                         cmd = Some(format!("/admin {} {on}", m.id));
                         ui.close();
                     }
+                    if ui
+                        .button(theme::with_icon(icon::HANG_UP, "Remove from group\u{2026}"))
+                        .clicked()
+                    {
+                        kick = Some(kick_dialog(&m.name, &m.id));
+                        ui.close();
+                    }
                 });
             }
         }
         if let Some(c) = cmd {
             self.command(c);
+        }
+        if kick.is_some() {
+            self.dialog = kick;
         }
     }
 
@@ -5387,6 +5418,19 @@ fn group_row(ui: &mut egui::Ui, name: &str, members: usize, selected: bool) -> e
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Asks before an admin removes someone.
+fn kick_dialog(name: &str, id: &str) -> Dialog {
+    Dialog::Confirm {
+        title: "remove from group",
+        text: format!(
+            "Remove {name} from this group? They leave the call, and the group \
+             disappears from their PC. To come back they need a new invite."
+        ),
+        command: format!("/kick {id}"),
+        button: "Remove",
+    }
+}
+
 fn rename_group_dialog(name: String) -> Dialog {
     Dialog::Text {
         title: "rename group",
@@ -6692,6 +6736,7 @@ mod tests {
                 vec![stream(name, 0, "Chrome")]
             },
             admin: false,
+            creator: false,
         }
     }
 
@@ -7730,8 +7775,19 @@ mod tests {
         let up = key(&gui, "CH+");
         click(&mut gui, up);
         assert_eq!(gui.last_command, None);
-        // OFF powers off and stops watching.
         gui.tv_off = false;
+        gui.diagnostics = false;
+        run(&mut gui, hover(up));
+        // Full screen, on the picture: above the keys under it, and it
+        // doesn't count as a click on the stream.
+        let full = gui.player_keys["Full screen"];
+        assert!(full.bottom() < gui.player_keys["Mute"].top());
+        assert!(full.top() > gui.player_keys["Power"].bottom() + 100.0);
+        click(&mut gui, full.center());
+        assert!(gui.fullscreen, "full screen did nothing");
+        assert!(gui.pips.is_empty());
+        gui.fullscreen = false;
+        // OFF powers off and stops watching.
         gui.last_command = None;
         let power = key(&gui, "Power");
         click(&mut gui, power);

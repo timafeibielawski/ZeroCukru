@@ -59,6 +59,9 @@ const FORMAT_V4: [u8; 4] = *b"ZC04";
 /// How long a group we deleted or left is remembered, to tell members who
 /// were away (offline, or on another version) that it is gone.
 const GONE_TTL_SECS: u64 = 180 * 24 * 3600;
+/// How long someone removed while they were away can still connect, to be
+/// told so.
+const KICKED_TTL_SECS: u64 = 30 * 24 * 3600;
 
 /// Messages between peers on the main protocol.
 #[derive(Serialize, Deserialize)]
@@ -555,6 +558,8 @@ pub struct MemberView {
     /// What they stream now, by number.
     pub streams: Vec<StreamView>,
     pub admin: bool,
+    /// Started the group: can't be removed from it.
+    pub creator: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -991,6 +996,7 @@ impl App {
         let voice = self.voice.get(&g);
         let screens = self.screens.get(&g);
         let admins = &self.groups[&g].admins;
+        let creator = self.creator(g);
         snap.admin = admins.contains(&me);
         snap.creator = self.creator(g) == Some(me);
         snap.members = self
@@ -1030,6 +1036,7 @@ impl App {
                         .collect()
                 },
                 admin: admins.contains(p),
+                creator: creator == Some(*p),
             })
             .collect();
         snap.radio = match &self.radio_host {
@@ -1465,6 +1472,18 @@ impl App {
             .unwrap();
     }
 
+    /// For tests: `from` brings us a ticket, whoever it names.
+    #[cfg(test)]
+    pub(crate) fn test_ticket(&mut self, from: PeerId, ticket: &str) -> AppResult<()> {
+        let req = JoinRequest {
+            ticket: ticket.into(),
+            key_package: vec![],
+            addr: vec![],
+        };
+        self.accept_join(from, &postcard::to_allocvec(&req)?)
+            .map(|_| ())
+    }
+
     /// For tests: who we think is in the current group's call.
     #[cfg(test)]
     pub(crate) fn test_voice(&mut self) -> &mut BTreeSet<PeerId> {
@@ -1533,6 +1552,10 @@ impl App {
                 everyone.extend(members.into_iter().filter(|p| *p != me));
             }
         }
+        for g in self.groups.keys() {
+            everyone.extend(self.kicked(*g));
+        }
+        everyone.remove(&me);
         for p in &everyone {
             self.node.allow(*p);
         }
@@ -1543,6 +1566,26 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Who an admin removed from `g` lately. They may still ask what became
+    /// of the group, and get nothing but the change that removed them.
+    fn kicked(&self, g: GroupId) -> BTreeSet<PeerId> {
+        let Some(st) = self.groups.get(&g) else {
+            return BTreeSet::new();
+        };
+        let members = self.mls.members(g).unwrap_or_default();
+        let creator = self.creator(g);
+        st.proposals
+            .iter()
+            .filter(|p| now().saturating_sub(p.body.created_unix) < KICKED_TTL_SECS)
+            .filter_map(|p| match p.body.action {
+                Action::Kick { peer } if !members.contains(&peer) => Some((p, peer)),
+                _ => None,
+            })
+            .filter(|(p, _)| decide(p, &st.admins, creator) == Outcome::Passed)
+            .map(|(_, peer)| peer)
+            .collect()
     }
 
     fn others(&self, g: GroupId) -> Vec<PeerId> {
@@ -1795,6 +1838,7 @@ impl App {
             "invite" => self.propose_invite()?,
             "channel" => self.channel_cmd(rest)?,
             "admin" => self.admin_cmd(rest)?,
+            "kick" => self.kick_cmd(rest)?,
             "renamegroup" => {
                 let g = self.current()?;
                 let name = group_name(rest)?;
@@ -2079,13 +2123,7 @@ impl App {
             "off" => false,
             _ => return Err(usage.into()),
         };
-        let who = who.trim();
-        let peer = self
-            .mls
-            .members(g)?
-            .into_iter()
-            .find(|p| p.to_string() == who || p.short() == who)
-            .ok_or("no such member")?;
+        let peer = self.member_by_id(g, who)?;
         if self.groups[&g].admins.contains(&peer) == admin {
             return Ok(vec![if admin {
                 "They're already an admin.".into()
@@ -2094,6 +2132,74 @@ impl App {
             }]);
         }
         self.propose(g, Action::SetAdmin { peer, admin })
+    }
+
+    fn member_by_id(&self, g: GroupId, id: &str) -> AppResult<PeerId> {
+        let id = id.trim();
+        self.roster(g)
+            .into_iter()
+            .find(|p| p.to_string() == id || p.short() == id)
+            .ok_or_else(|| "no such member".into())
+    }
+
+    /// `/kick <member id>`: removes someone from the current group (admins).
+    fn kick_cmd(&mut self, arg: &str) -> AppResult<Vec<String>> {
+        let g = self.current()?;
+        if arg.is_empty() {
+            return Err("usage: /kick <member id>".into());
+        }
+        let peer = self.member_by_id(g, arg)?;
+        if peer == self.peer_id() {
+            return Err("To go yourself, leave the group instead.".into());
+        }
+        self.propose(g, Action::Kick { peer })
+    }
+
+    /// An admin removed `who`; `by` had the right to. Everyone hides them at
+    /// once; the admin changes the group's keys, so they can't read on.
+    fn member_kicked(&mut self, g: GroupId, who: PeerId, by: PeerId) -> AppResult<Vec<String>> {
+        let me = self.peer_id();
+        if who == me {
+            let name = self.drop_group(g, None);
+            return Ok(vec![format!("You were removed from \"{name}\".")]);
+        }
+        if !self.mls.members(g)?.contains(&who) {
+            // The key change came first, and was announced.
+            return Ok(vec![]);
+        }
+        let line = format!(
+            "{} removed {} from the group.",
+            self.name_of(&by),
+            self.name_of(&who)
+        );
+        if by == me {
+            let epoch = self.mls.epoch(g)?;
+            let commit = self.mls.remove_member(g, who)?;
+            if let Some(st) = self.groups.get_mut(&g) {
+                st.commits.push((epoch, commit.clone()));
+                st.joined.remove(&who);
+                st.admins.remove(&who);
+            }
+            // Before anything else is sent: it goes out with the new keys.
+            let wire = Wire::Mls(commit);
+            self.broadcast_wire(g, &wire, None);
+            self.send_wire(g, who, &wire);
+        } else {
+            self.leaving.insert((g, who));
+        }
+        self.cut_off(g, who);
+        self.refresh_allowlist();
+        Ok(vec![line])
+    }
+
+    /// Ends what someone no longer in the group was doing there.
+    fn cut_off(&mut self, g: GroupId, who: PeerId) {
+        let in_call = self.media.call_group() == Some(g)
+            && self.voice.get(&g).is_some_and(|v| v.contains(&who));
+        self.forget_activity(g, who);
+        if in_call {
+            self.media.shared.chime(false);
+        }
     }
 
     /// Tells `to` what we are doing: name, call, screen share, radio.
@@ -2251,6 +2357,7 @@ impl App {
         let addr = self.node.addr_bytes();
         let mut out = vec![];
         let mut delete_group = None;
+        let mut kicks = vec![];
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         let open: Vec<Proposal> = st
             .proposals
@@ -2330,10 +2437,16 @@ impl App {
                         .collect();
                     delete_group = Some((p.clone(), votes));
                 }
+                Action::Kick { peer } => kicks.push((peer, p.author)),
                 ref other => out.push(format!(
                     "Not done yet: {} (comes in a later version)",
                     describe(other)
                 )),
+            }
+        }
+        for (who, by) in kicks {
+            if self.groups.contains_key(&g) {
+                out.extend(self.member_kicked(g, who, by)?);
             }
         }
         if let Some(evidence) = delete_group {
@@ -2371,6 +2484,10 @@ impl App {
                     return Err(format!("join refused: {why}").into());
                 }
             };
+        // Only now: until an invite is accepted, the old keys tell members
+        // who were away that we left.
+        self.mls.forget(inv.body.group)?;
+        self.gone.remove(&inv.body.group);
         let g = self.mls.join(&welcome)?;
         channels
             .entry(general(g))
@@ -2493,6 +2610,10 @@ impl App {
         if st.used_tokens.contains(&token) {
             return Err("invite was already used".into());
         }
+        // A removed admin doesn't come back on an invite of their own.
+        if !st.admins.contains(&inv.author) {
+            return Err("whoever made this invite is no longer an admin".into());
+        }
         let epoch = self.mls.epoch(g)?;
         let (commit, welcome) = self.mls.add_member(g, from, &req.key_package)?;
         let me = self.peer_id();
@@ -2581,7 +2702,9 @@ impl App {
         let Some(st) = self.groups.get(&g) else {
             return;
         };
-        if !self.mls.members(g).unwrap_or_default().contains(&from) {
+        if !self.mls.members(g).unwrap_or_default().contains(&from)
+            && !self.kicked(g).contains(&from)
+        {
             return;
         }
         let missed: Vec<Vec<u8>> = st
@@ -2653,6 +2776,7 @@ impl App {
         };
         st.commits.push((epoch - 1, commit));
         let mut out = vec![];
+        let mut left = vec![];
         for p in &members {
             if !st.joined.contains_key(p) {
                 st.joined.insert(*p, now());
@@ -2668,11 +2792,20 @@ impl App {
         for p in gone {
             self.leaving.remove(&(g, p));
             st.admins.remove(&p);
-            st.joined.remove(&p);
-            out.push(format!("+ {} left \"{}\".", short(&p), st.name));
+            let since = st.joined.remove(&p).unwrap_or(0);
+            let kicked = st.proposals.iter().any(|x| {
+                matches!(x.body.action, Action::Kick { peer } if peer == p)
+                    && x.body.created_unix >= since
+            });
+            let how = if kicked { "was removed from" } else { "left" };
+            out.push(format!("+ {} {how} \"{}\".", short(&p), st.name));
+            left.push(p);
         }
         if out.is_empty() {
             out.push(format!("+ keys rotated in \"{}\".", st.name));
+        }
+        for p in left {
+            self.cut_off(g, p);
         }
         self.refresh_allowlist();
         out
@@ -2769,6 +2902,10 @@ impl App {
             // From the vote system before 1.1: nothing counts votes now.
             GroupPayload::Vote(_) => {}
             GroupPayload::Signal(bytes) => {
+                // One sent just before they were removed can come after it.
+                if !self.roster(g).contains(&sender) {
+                    return Ok(out);
+                }
                 if let Ok(sig) = postcard::from_bytes::<Signal>(&bytes) {
                     out.extend(self.on_signal(g, sender, sig)?);
                 }
@@ -3741,6 +3878,7 @@ Commands:
   /invite             make an invite ticket (admins)
   /join <ticket>      join a group with an invite ticket
   /refresh            ask everyone for the latest messages and state now
+  /kick <id>          remove a member from the current group (admins)
   /leavegroup         leave the current group (just you)
   /deletegroup        delete the current group for everyone (its creator only)
   /members            list members of the current group

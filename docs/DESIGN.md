@@ -111,8 +111,9 @@ Each group uses Messaging Layer Security (MLS,
 [OpenMLS](https://openmls.tech/). Keys change with the membership: former
 members cannot read later messages, and new members cannot read earlier ones.
 
-Administrators issue invites, manage channels and appoint other
-administrators. Only the creator can delete the group. Each change is signed
+Administrators issue invites, manage channels, remove members and appoint
+other administrators. Only the creator can delete the group, and the creator
+cannot be removed. Each change is signed
 and verified independently by every member.
 
 In the absence of a server, the order of changes is determined by two
@@ -302,7 +303,6 @@ benchmarks.
 - H.264 licensing: Cisco's patent licence covers only its own OpenH264
   binaries, not the copy built into this program. The plan is to rely on the
   codec included in Windows.
-- Group management: members cannot yet be removed, and earlier messages cannot
-  be shared with new members.
+- Group management: earlier messages cannot be shared with new members.
 - Privacy of images: location data is not yet removed from shared photos.
 - One-to-one mail and custom profile styles are not implemented.

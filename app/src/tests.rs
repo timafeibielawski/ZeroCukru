@@ -349,6 +349,142 @@ async fn leaving_a_group_takes_only_you_out() {
     bob.expect("still here").await;
 }
 
+/// Alice's group with Bob and Carol in it, everyone knowing everyone.
+async fn club_of_three() -> (Peer, Peer, Peer) {
+    let (mut alice, bob, carol) = (peer().await, peer().await, peer().await);
+    alice.cmd("/create club").await;
+    for p in [&bob, &carol] {
+        let t = ticket(&alice.cmd("/invite").await);
+        p.cmd(&format!("/join {t}")).await;
+        alice.expect("joined \"club\"").await;
+    }
+    bob.until("bob sees three", |s| s.members.len() == 3).await;
+    (alice, bob, carol)
+}
+
+async fn id_of(p: &Peer) -> String {
+    p.app.lock().await.peer_id().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_remove_members() {
+    let (mut alice, mut bob, mut carol) = club_of_three().await;
+    let (a, b, c) = (id_of(&alice).await, id_of(&bob).await, id_of(&carol).await);
+
+    // Only admins, never the creator, and not yourself.
+    let err = bob.cmd_err(&format!("/kick {c}")).await;
+    assert!(err.contains("Only admins"), "{err}");
+    alice.cmd(&format!("/admin {b} on")).await;
+    bob.expect("is now an admin").await;
+    let err = bob.cmd_err(&format!("/kick {a}")).await;
+    assert!(err.contains("creator"), "{err}");
+    let err = alice.cmd_err(&format!("/kick {a}")).await;
+    assert!(err.contains("leave the group"), "{err}");
+    // An invite Bob made while he was an admin.
+    let from_bob = ticket(&bob.cmd("/invite").await);
+    alice.expect("made an invite").await;
+
+    let bob_key = bob.app.lock().await.peer_id();
+    let out = alice.cmd(&format!("/kick {b}")).await;
+    assert!(out[0].contains("removed"), "{out:?}");
+    bob.expect("You were removed from \"club\"").await;
+    bob.until("bob's group is gone", |s| s.groups.is_empty())
+        .await;
+    for p in [&alice, &carol] {
+        p.until("two left", |s| s.members.len() == 2).await;
+    }
+
+    // The rest talk on, with keys Bob doesn't have.
+    alice.cmd("just us now").await;
+    carol.expect("just us now").await;
+    carol.cmd("indeed").await;
+    alice.expect("indeed").await;
+
+    // His own invite doesn't bring him back, wherever he takes it.
+    {
+        let mut app = alice.app.lock().await;
+        let why = app.test_ticket(bob_key, &from_bob).unwrap_err().to_string();
+        assert!(why.contains("no longer an admin"), "{why}");
+    }
+    // A new one does, as a plain member.
+    let t = ticket(&alice.cmd("/invite").await);
+    let out = bob.cmd(&format!("/join {t}")).await;
+    assert!(out[0].contains("with 3 members"), "{out:?}");
+    carol
+        .until("bob is back", |s| {
+            s.members.len() == 3 && s.members.iter().any(|m| m.id == b && !m.admin)
+        })
+        .await;
+    bob.cmd("hello again").await;
+    carol.expect("hello again").await;
+    alice.expect("hello again").await;
+}
+
+/// Removed while away: they hear it when they come back, even after the
+/// admin's PC restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_removed_while_away_hears_it() {
+    let (alice, bob, carol) = club_of_three().await;
+    let b = id_of(&bob).await;
+    bob.app.lock().await.shutdown().await;
+    carol.app.lock().await.shutdown().await;
+    alice.cmd(&format!("/kick {b}")).await;
+    alice.cmd("while you were out").await;
+    alice.app.lock().await.shutdown().await;
+    let alice = reopen(alice).await;
+
+    let mut bob = reopen(bob).await;
+    bob.expect("You were removed from \"club\"").await;
+    bob.until("bob's group is gone", |s| s.groups.is_empty())
+        .await;
+    // Carol was away too: she loses Bob and nothing else.
+    let carol = reopen(carol).await;
+    carol
+        .until("carol caught up", |s| {
+            s.members.len() == 2 && s.messages.iter().any(|m| m.text == "while you were out")
+        })
+        .await;
+    alice.until("two left", |s| s.members.len() == 2).await;
+}
+
+/// What the dialog promises: a new invite brings back someone who left.
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_left_comes_back_with_a_new_invite() {
+    let (mut alice, bob, carol) = club_of_three().await;
+    bob.cmd("/leavegroup").await;
+    for p in [&alice, &carol] {
+        p.until("two left", |s| s.members.len() == 2).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let bob = reopen(bob).await;
+    let t = ticket(&alice.cmd("/invite").await);
+    let out = bob.cmd(&format!("/join {t}")).await;
+    assert!(out[0].contains("with 3 members"), "{out:?}");
+    bob.cmd("missed me?").await;
+    alice.expect("missed me?").await;
+}
+
+/// Removed in the middle of a call: out of it at once, for everyone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_member_is_out_of_the_call() {
+    let (alice, bob, carol) = club_of_three().await;
+    let b = bob.app.lock().await.peer_id();
+    // What everyone says about themselves after joining is out of the way.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bob.app.lock().await.test_say_voice(true);
+    for p in [&alice, &carol] {
+        p.until("bob in voice", |s| {
+            s.members.iter().any(|m| m.in_voice && m.key == b.0)
+        })
+        .await;
+    }
+    alice.cmd(&format!("/kick {b}")).await;
+    for p in [&alice, &carol] {
+        p.until("two left", |s| s.members.len() == 2).await;
+        assert!(!p.app.lock().await.test_voice().contains(&b));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn invite_chat_and_catch_up() {
     let mut alice = peer().await;

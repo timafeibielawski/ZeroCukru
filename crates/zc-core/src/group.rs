@@ -248,6 +248,21 @@ impl MlsClient {
         commit.to_bytes().map_err(mls_err)
     }
 
+    /// Deletes our keys of a group we are no longer in. Without this a new
+    /// invite to it couldn't be used.
+    pub fn forget(&mut self, id: GroupId) -> Result<()> {
+        let storage = self.provider.storage();
+        let group = match self.groups.remove(&id) {
+            Some(g) => Some(g),
+            // Kept by versions before 1.3.1.
+            None => MlsGroup::load(storage, &id.to_mls()).map_err(mls_err)?,
+        };
+        if let Some(mut g) = group {
+            g.delete(storage).map_err(mls_err)?;
+        }
+        Ok(())
+    }
+
     pub fn encrypt(&mut self, id: GroupId, plaintext: &[u8]) -> Result<Vec<u8>> {
         let (provider, signer) = (&self.provider, &self.signer);
         let group = self.groups.get_mut(&id).ok_or(Error::UnknownGroup)?;
@@ -268,15 +283,18 @@ impl MlsClient {
         let provider = &self.provider;
         let group = self.groups.get_mut(&id).ok_or(Error::UnknownGroup)?;
         let processed = group.process_message(provider, protocol).map_err(mls_err)?;
+        // By the credential that signed it, not by the place in the group:
+        // a removed member can still write with the last few keys, and their
+        // place may be someone else's by now.
         let sender = match processed.sender() {
-            Sender::Member(index) => match group.member(*index) {
-                Some(c) => Some(PeerId(
-                    c.serialized_content()
-                        .try_into()
-                        .map_err(|_| Error::Format)?,
-                )),
-                None => None,
-            },
+            Sender::Member(_) => {
+                let id = processed.credential().serialized_content();
+                group
+                    .members()
+                    .any(|m| m.credential.serialized_content() == id)
+                    .then(|| id.try_into().map(PeerId).map_err(|_| Error::Format))
+                    .transpose()?
+            }
             _ => None,
         };
         let incoming = match processed.into_content() {
@@ -290,7 +308,7 @@ impl MlsClient {
                     .merge_staged_commit(provider, *commit)
                     .map_err(mls_err)?;
                 if removed {
-                    self.groups.remove(&id);
+                    self.forget(id)?;
                     Incoming::Removed
                 } else {
                     Incoming::MembershipChanged

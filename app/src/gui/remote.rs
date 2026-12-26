@@ -590,9 +590,10 @@ impl Gui {
     }
 
     /// Right to left: power, then, a key's width apart, channel up and down.
-    pub(super) fn player_keys_top(&mut self, ui: &mut egui::Ui, press: &mut Press) {
+    /// Returns that width.
+    pub(super) fn player_keys_top(&mut self, ui: &mut egui::Ui, press: &mut Press) -> f32 {
         if self.snapshot.current.is_none() {
-            return;
+            return 0.0;
         }
         let tip = if self.tv_off {
             "Turn the player on"
@@ -610,6 +611,7 @@ impl Gui {
         if self.player_key(ui, "CH-", icon::CHEVRON_DOWN, false, "Previous channel") {
             press.channel = -1;
         }
+        key
     }
 
     /// INFO, in the bottom left corner.
@@ -807,11 +809,18 @@ impl Gui {
     }
 
     /// Picture-in-picture: each popped-out stream in its own small window
-    /// that stays on top. Double-click one to put it back on the TV; touch
-    /// one and the remote works on it.
+    /// that stays on top. Double-click one to put it back on the TV, which
+    /// brings the main window back too if it is away; touch one and the
+    /// remote works on it.
     pub(super) fn pip_windows(&mut self, ctx: &egui::Context) {
         let happened = std::mem::take(&mut *self.outside.lock().unwrap());
         for e in happened {
+            if matches!(e, Event::Back(_)) && self.out_of_sight(ctx) {
+                match self.app_window {
+                    Some(w) => tray::show(w),
+                    None => ctx.send_viewport_cmd(ViewportCommand::Minimized(false)),
+                }
+            }
             self.on_outside(e);
         }
         let watches = self.watches();
@@ -1307,6 +1316,7 @@ mod tests {
             passes: u32,
             out: std::path::PathBuf,
             done: Arc<AtomicBool>,
+            window: tray::WindowId,
         }
         impl eframe::App for App {
             fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
@@ -1328,6 +1338,7 @@ mod tests {
                         self.passes as f32 / t
                     );
                     assert!(tray::own_window(TITLE).is_none(), "the window is there");
+                    self.window = tray::own_window("ZeroCukru remote test").unwrap();
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 } else if self.step == 1 && t > 3.0 {
                     self.step = 2;
@@ -1362,10 +1373,23 @@ mod tests {
                     ctx.request_repaint_of(remote_viewport());
                 } else if self.step == 3 && self.done.load(Ordering::Relaxed) {
                     self.step = 4;
-                    // Back again: the remote goes.
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    // From minimised to the tray: the remote stays.
+                    self.gui.app_window = Some(self.window);
+                    tray::hide(self.window);
                 } else if self.step == 4 && t > 9.0 {
                     self.step = 5;
+                    assert!(self.gui.out_of_sight(&ctx) && !tray::shown(self.window));
+                    assert!(tray::own_window(TITLE).is_some(), "no remote in the tray");
+                    // A double-click on Bob's: the window is back and the
+                    // remote goes, though Alice's is still out.
+                    let bob = self.gui.pips[1].key;
+                    self.gui.outside.lock().unwrap().push(Event::Back(bob));
+                } else if self.step == 5 && t > 11.0 {
+                    self.step = 6;
+                    assert!(tray::shown(self.window), "still in the tray");
+                    assert!(!self.gui.out_of_sight(&ctx), "still minimised");
+                    assert_eq!(self.gui.pips.len(), 1);
+                    assert_eq!(self.gui.tv.as_deref(), Some("bob-id"));
                     assert!(tray::own_window(TITLE).is_none(), "the remote stayed");
                     println!("all checked");
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1404,6 +1428,7 @@ mod tests {
                     passes: 0,
                     out: std::env::var("ZC_SHOT_DIR").unwrap().into(),
                     done: Default::default(),
+                    window: tray::WindowId(0),
                 }))
             }),
         )
