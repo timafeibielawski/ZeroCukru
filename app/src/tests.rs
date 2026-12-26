@@ -176,6 +176,58 @@ async fn both_restart_and_still_meet() {
     alice.expect("and back").await;
 }
 
+/// The app opens on the group and channel that were open last, in every
+/// group, and copes with ones that are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_opens_where_it_was_left() {
+    let open = |s: &crate::app::Snapshot| {
+        let channel = s.channels.iter().find(|c| c.current).unwrap();
+        (
+            s.groups[s.current.unwrap()].name.clone(),
+            channel.name.clone(),
+        )
+    };
+    let is = |g: &str, c: &str| (g.to_string(), c.to_string());
+    let alice = peer().await;
+    for g in ["one", "two"] {
+        alice.cmd(&format!("/create {g}")).await;
+        alice.cmd("/channel new games").await;
+        alice.cmd("/channel new music").await;
+    }
+    let number = |s: &crate::app::Snapshot, name: &str| {
+        s.groups.iter().position(|g| g.name == name).unwrap() + 1
+    };
+    let snap = alice.app.lock().await.snapshot();
+    let (one, two) = (number(&snap, "one"), number(&snap, "two"));
+
+    // Whichever group comes first in the list, both are tried.
+    let mut alice = alice;
+    for (last, other, name) in [(one, two, "one"), (two, one, "two")] {
+        alice.cmd(&format!("/use {other}")).await;
+        alice.cmd("/channel 2").await;
+        alice.cmd(&format!("/use {last}")).await;
+        alice.cmd("/channel 3").await;
+        // As in a crash: nothing is said or done on the way out.
+        alice = reopen(alice).await;
+        let snap = alice.app.lock().await.snapshot();
+        assert_eq!(open(&snap), is(name, "music"));
+        alice.cmd(&format!("/use {other}")).await;
+        let snap = alice.app.lock().await.snapshot();
+        assert_eq!(open(&snap).1, "games", "the other group's own channel");
+    }
+
+    // The open channel is deleted: back to general, also after a restart.
+    alice.cmd("/channel delete").await;
+    let alice = reopen(alice).await;
+    let snap = alice.app.lock().await.snapshot();
+    assert_eq!(open(&snap), is("one", "general"));
+    // The open group is left: the other one, on its channel.
+    alice.cmd("/leavegroup").await;
+    let alice = reopen(alice).await;
+    let snap = alice.app.lock().await.snapshot();
+    assert_eq!(open(&snap), is("two", "music"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn channels_admins_and_deleting_a_group() {
     let mut alice = peer().await;

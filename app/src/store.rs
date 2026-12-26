@@ -6,6 +6,7 @@
 //!   ("Remember me on this PC"), so the profile opens without the passphrase.
 //! - `state.zc`    — MLS state, groups and chat history, sealed with the
 //!   storage key.
+//! - `opened.zc`   — the group and channels last open, sealed likewise.
 //! - `vault/`      — encrypted received files (see zc-files).
 //!
 //! An exported account file bundles `identity.zc` and `state.zc` as they are:
@@ -27,6 +28,8 @@ const DEVICE_FILE: &str = "device.zc";
 pub const STATE_FILE: &str = "state.zc";
 /// Edits, deletions and profile pictures, sealed with the storage key.
 pub const EXTRAS_FILE: &str = "extras.zc";
+/// The group and channels last open, sealed with the storage key.
+pub const OPENED_FILE: &str = "opened.zc";
 /// The name shown on the sign-in screen: the one thing kept unencrypted,
 /// like the user name on a PC's own sign-in screen.
 const NAME_FILE: &str = "name.txt";
@@ -157,6 +160,7 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
         DEVICE_FILE,
         STATE_FILE,
         EXTRAS_FILE,
+        OPENED_FILE,
         NAME_FILE,
         HINT_FILE,
         "audio.prefs",
@@ -330,8 +334,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Writes the account state on its own thread. Waiting for the disk
 /// used to hold up everything else, voice packets included, on every chat
-/// message. Only the newest state is written; older ones queued behind it
-/// are skipped.
+/// message. Only the newest version of each file is written; older ones
+/// queued behind it are skipped.
 pub struct Saver {
     state: std::sync::Arc<(std::sync::Mutex<SaverState>, std::sync::Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -339,7 +343,8 @@ pub struct Saver {
 
 #[derive(Default)]
 struct SaverState {
-    next: Option<(PathBuf, Vec<u8>)>,
+    /// Files waiting to be written, each at its newest.
+    next: Vec<(PathBuf, Vec<u8>)>,
     busy: bool,
     stop: bool,
     error: Option<String>,
@@ -356,12 +361,13 @@ impl Saver {
                 let (lock, cv) = &*s;
                 loop {
                     let mut st = lock.lock().unwrap();
-                    while st.next.is_none() && !st.stop {
+                    while st.next.is_empty() && !st.stop {
                         st = cv.wait(st).unwrap();
                     }
-                    let Some((path, bytes)) = st.next.take() else {
+                    if st.next.is_empty() {
                         return;
-                    };
+                    }
+                    let (path, bytes) = st.next.remove(0);
                     st.busy = true;
                     drop(st);
                     let r = write_atomic(&path, &bytes);
@@ -386,7 +392,11 @@ impl Saver {
         }
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap();
-        st.next = Some((path, bytes));
+        // Only an older version of the same file makes way.
+        match st.next.iter_mut().find(|(p, _)| *p == path) {
+            Some(waiting) => waiting.1 = bytes,
+            None => st.next.push((path, bytes)),
+        }
         cv.notify_all();
         match st.error.take() {
             Some(e) => Err(std::io::Error::other(e)),
@@ -398,7 +408,7 @@ impl Saver {
     pub fn flush(&self) {
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap();
-        while st.next.is_some() || st.busy {
+        while !st.next.is_empty() || st.busy {
             st = cv.wait(st).unwrap();
         }
     }
@@ -438,6 +448,23 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), vec![49u8; 1000]);
         drop(saver);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Files saved right after one another all get written.
+    #[test]
+    fn saver_keeps_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let saver = Saver::new();
+        let names = ["state", "extras", "opened"];
+        for i in 0..50u8 {
+            for n in names {
+                saver.put(dir.path().join(n), vec![i; 1000]).unwrap();
+            }
+        }
+        saver.flush();
+        for n in names {
+            assert_eq!(fs::read(dir.path().join(n)).unwrap(), vec![49u8; 1000]);
+        }
     }
 
     #[test]

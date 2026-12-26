@@ -357,6 +357,14 @@ struct Extras {
     pictures: Vec<(PeerId, Vec<u8>)>,
 }
 
+/// The group and channels open when the app was last used (`opened.zc`,
+/// sealed like the state): it opens there again.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+struct Opened {
+    group: Option<GroupId>,
+    channels: BTreeMap<GroupId, ChannelId>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Note {
     group: GroupId,
@@ -437,8 +445,10 @@ pub struct App {
     groups: BTreeMap<GroupId, GroupState>,
     logs: HashMap<(GroupId, ChannelId), ChannelLog>,
     current: Option<GroupId>,
-    /// The channel open in each group (not saved; "general" by default).
-    channel: HashMap<GroupId, ChannelId>,
+    /// The channel open in each group ("general" by default).
+    channel: BTreeMap<GroupId, ChannelId>,
+    /// What `opened.zc` says.
+    opened: Opened,
     /// Show the archived (older than three months) messages too.
     show_archive: bool,
     /// Members who said they left, until the commit removing them lands.
@@ -806,7 +816,8 @@ impl App {
             current: groups.keys().next().copied(),
             groups,
             logs,
-            channel: HashMap::new(),
+            channel: BTreeMap::new(),
+            opened: Opened::default(),
             show_archive: false,
             leaving: BTreeSet::new(),
             gone,
@@ -837,6 +848,7 @@ impl App {
             extras_dirty: false,
         };
         app.load_extras();
+        app.load_opened();
         app.refresh_allowlist();
         // Housekeeping on every start; trouble here mustn't stop the app.
         // (It is retried on the next start.)
@@ -1252,6 +1264,42 @@ impl App {
             self.saver.put(self.dir.join(store::EXTRAS_FILE), sealed)?;
         }
         Ok(())
+    }
+
+    /// Remembers which group and channels are open, if that changed.
+    fn save_opened(&mut self) -> AppResult<()> {
+        let now = Opened {
+            group: self.current,
+            channels: self.channel.clone(),
+        };
+        if now != self.opened {
+            let plain = postcard::to_allocvec(&now)?;
+            let sealed = crypto::seal(&self.key, b"zc-app-opened", &plain)?;
+            self.saver.put(self.dir.join(store::OPENED_FILE), sealed)?;
+            self.opened = now;
+        }
+        Ok(())
+    }
+
+    /// Opens the group and channels of last time. Without them (a first
+    /// start, or a group since left) it stays the first group; a deleted
+    /// channel is passed over by `chan`.
+    fn load_opened(&mut self) {
+        let Ok(sealed) = std::fs::read(self.dir.join(store::OPENED_FILE)) else {
+            return;
+        };
+        let Ok(plain) = crypto::open(&self.key, b"zc-app-opened", &sealed) else {
+            return;
+        };
+        let Ok(opened) = postcard::from_bytes::<Opened>(&plain) else {
+            return;
+        };
+        if let Some(g) = opened.group.filter(|g| self.groups.contains_key(g)) {
+            self.current = Some(g);
+        }
+        self.channel = opened.channels.clone();
+        self.channel.retain(|g, _| self.groups.contains_key(g));
+        self.opened = opened;
     }
 
     /// Puts back edits, deletions and pictures kept from earlier runs.
@@ -1804,6 +1852,7 @@ impl App {
             other => vec![format!("unknown command /{other} — try /help")],
         };
         self.save()?;
+        self.save_opened()?;
         Ok(out)
     }
 
