@@ -116,6 +116,10 @@ pub mod icon {
     pub const FOLDER: char = '\u{E838}';
     pub const DELETE: char = '\u{E74D}';
     pub const SETTINGS: char = '\u{E713}';
+    pub const POWER: char = '\u{E7E8}';
+    pub const INFO: char = '\u{E946}';
+    pub const CHEVRON_UP: char = '\u{E70E}';
+    pub const LESS: char = '\u{E738}';
 }
 
 const SERIF: &str = "serif";
@@ -846,7 +850,7 @@ pub fn bar<R>(
 // ---- widgets ----------------------------------------------------------------
 
 /// A section heading on a title strip, as on an old portal page: gold
-/// small capitals between two flourishes on a crimson-to-plum band. The band
+/// small capitals after a pile of sugar on a crimson-to-plum band. The band
 /// runs the width of the row, so buttons on the right sit on it.
 pub fn section(ui: &mut Ui, title: &str) {
     let slot = ui.painter().add(Shape::Noop);
@@ -857,16 +861,13 @@ pub fn section(ui: &mut Ui, title: &str) {
         GOLD,
         2.0,
     );
-    // Room for a little pile of sugar cubes either side of the title.
-    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(50.0, 8.0), Sense::hover());
+    // Room for a little pile of sugar cubes before the title.
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(31.0, 8.0), Sense::hover());
     let text_left = rect.left() + 25.0;
-    let text_right = text_left + galley.size().x;
     ui.painter()
         .galley(pos2(text_left, rect.top() + 4.0), galley, GOLD);
-    for x in [rect.left() + 11.0, text_right + 13.0] {
-        let c = pos2(x, rect.center().y);
-        ui.painter().extend(sugar(c));
-    }
+    let c = pos2(rect.left() + 11.0, rect.center().y);
+    ui.painter().extend(sugar(c));
     let band =
         Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(vec2(0.0, 2.0));
     let mut mesh = Mesh::default();
@@ -1224,6 +1225,29 @@ pub fn bevel(p: &Painter, rect: Rect, pressed: bool) {
 /// A plain button as a raised key.
 pub fn key(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     let resp = ui.button(text);
+    bevel(ui.painter(), resp.rect, resp.is_pointer_button_down_on());
+    resp
+}
+
+/// The same, red while what it stands for is on.
+pub fn lit_key(ui: &mut Ui, lit: bool, text: impl Into<WidgetText>) -> Response {
+    if !lit {
+        return key(ui, text);
+    }
+    let resp = ui
+        .scope(|ui| {
+            let w = &mut ui.visuals_mut().widgets;
+            for (state, fill) in [
+                (&mut w.inactive, ACCENT_DEEP),
+                (&mut w.hovered, ACCENT),
+                (&mut w.active, ACCENT_DEEP),
+            ] {
+                state.weak_bg_fill = fill;
+                state.fg_stroke = Stroke::new(1.5, ON_ACCENT);
+            }
+            ui.button(text)
+        })
+        .inner;
     bevel(ui.painter(), resp.rect, resp.is_pointer_button_down_on());
     resp
 }

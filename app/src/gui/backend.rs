@@ -300,7 +300,7 @@ async fn run_session(
     let shared = app.media_shared();
     {
         let ctx = ui.ctx.clone();
-        shared.set_repaint(move || ctx.request_repaint());
+        shared.set_repaint(move || super::remote::repaint_all(&ctx));
     }
     ui.send(ToUi::Opened(shared));
     // A new account takes the username it was created with.

@@ -19,6 +19,10 @@ mod imp {
     use std::thread::JoinHandle;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, SetWindowRgn,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Shell::{
@@ -157,6 +161,85 @@ mod imp {
                 std::ptr::null_mut(),
                 x.max(area.left),
                 y.max(area.top),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Cuts the window to a pill: fully round at its narrow ends. True if
+    /// it already was.
+    pub fn round(app: WindowId) -> bool {
+        let hwnd = app.0 as HWND;
+        // SAFETY: Win32 calls on our own window with valid out pointers. The
+        // window owns the region once it took it.
+        unsafe {
+            let (mut r, mut now) = (RECT::default(), RECT::default());
+            GetWindowRect(hwnd, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            GetWindowRgnBox(hwnd, &mut now);
+            if (now.right - now.left, now.bottom - now.top) == (w, h) {
+                return true;
+            }
+            let d = w.min(h);
+            // Its right and bottom edges aren't part of a region.
+            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            }
+            false
+        }
+    }
+
+    /// The window's top left corner on the desktop.
+    pub fn position(app: WindowId) -> (i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: a valid out pointer.
+        unsafe { GetWindowRect(app.0 as HWND, &mut r) };
+        (r.left, r.top)
+    }
+
+    /// Puts a small window at `at`, or else beside the window `by` (to its
+    /// right, or its left without room there). Always whole on a screen.
+    pub fn place(app: WindowId, by: Option<WindowId>, at: Option<(i32, i32)>) {
+        const GAP: i32 = 12;
+        let hwnd = app.0 as HWND;
+        // SAFETY: Win32 calls on our own windows with valid out pointers.
+        unsafe {
+            let (mut me, mut near) = (RECT::default(), RECT::default());
+            GetWindowRect(hwnd, &mut me);
+            let (w, h) = (me.right - me.left, me.bottom - me.top);
+            if let Some(by) = by {
+                GetWindowRect(by.0 as HWND, &mut near);
+            }
+            if let Some((x, y)) = at {
+                near = RECT {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+            }
+            let mut screen = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(
+                MonitorFromRect(&near, MONITOR_DEFAULTTONEAREST),
+                &mut screen,
+            );
+            let area = screen.rcWork;
+            let (x, y) = match at {
+                Some(at) => at,
+                None if near.right + GAP + w <= area.right => (near.right + GAP, near.bottom - h),
+                None => (near.left - GAP - w, near.bottom - h),
+            };
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x.min(area.right - w).max(area.left),
+                y.min(area.bottom - h).max(area.top),
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -493,6 +576,13 @@ mod imp {
         None
     }
     pub fn set_window_icons(_: WindowId) {}
+    pub fn round(_: WindowId) -> bool {
+        false
+    }
+    pub fn position(_: WindowId) -> (i32, i32) {
+        (0, 0)
+    }
+    pub fn place(_: WindowId, _: Option<WindowId>, _: Option<(i32, i32)>) {}
 
     pub struct Tray;
 
@@ -511,4 +601,7 @@ mod imp {
     }
 }
 
-pub use imp::{Tray, centre, hide, own_window, set_window_icons, show, show_running, shown};
+pub use imp::{
+    Tray, centre, hide, own_window, place, position, round, set_window_icons, show, show_running,
+    shown,
+};

@@ -207,6 +207,13 @@ control. Up to four can be watched at once, each decoded separately, on the
 television or in pop-out windows. Shared videos are decoded by
 [FFmpeg](https://ffmpeg.org/).
 
+The keys of the remote are part of the frame of the television. In full
+screen the remote is drawn over the picture. While the main window is
+minimised or in the tray and a stream plays in a pop-out window, the remote is
+a separate window on the desktop and acts on the pop-out window used last. The
+pop-out windows then draw independently of the main window, which the system
+updates only about ten times per second while it is hidden.
+
 
 ## 7. Files, radio and LAN games
 
