@@ -1143,6 +1143,82 @@ async fn streams_are_only_for_people_in_the_call() {
     assert!(bob.app.lock().await.snapshot().watching.is_none());
 }
 
+/// Who is in the call stays right when messages about it get lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_list_heals_itself() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create talk").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"talk\"").await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let bob_id = bob.app.lock().await.peer_id();
+    let sees = |s: &crate::app::Snapshot, id: zc_core::PeerId| {
+        s.members.iter().any(|m| m.key == id.0 && m.in_voice)
+    };
+
+    // A machine with no sound card can't join a call at all.
+    if let Err(e) = alice.app.lock().await.command("/voice").await {
+        assert!(e.to_string().contains("audio device"), "{e}");
+        return;
+    }
+    bob.until("bob sees alice", |s| sees(s, alice_id)).await;
+
+    // Bob missed it: her next reminder puts her back.
+    bob.app.lock().await.test_voice().clear();
+    alice.app.lock().await.test_voice_beat_due();
+    alice.app.lock().await.voice_tick();
+    bob.until("bob sees alice again", |s| sees(s, alice_id))
+        .await;
+
+    // Bob missed that she left: she says it again.
+    bob.app.lock().await.deaf = true;
+    alice.cmd("/voice off").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bob.app.lock().await.deaf = false;
+    assert!(sees(&bob.app.lock().await.snapshot(), alice_id));
+    alice.app.lock().await.voice_tick();
+    bob.until("bob sees that alice left", |s| !sees(s, alice_id))
+        .await;
+
+    // Bob's connection is gone, so he can't be in the call.
+    alice.app.lock().await.test_voice().insert(bob_id);
+    assert!(alice.app.lock().await.voice_tick().is_empty());
+    assert!(sees(&alice.app.lock().await.snapshot(), bob_id));
+    bob.app.lock().await.shutdown().await;
+    for _ in 0..100 {
+        alice.app.lock().await.voice_tick();
+        if !sees(&alice.app.lock().await.snapshot(), bob_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("bob is still in the call");
+}
+
+/// Missing the moment someone is added no longer cuts a member off until
+/// they restart: they ask for the keys when they can't read a message.
+#[tokio::test(flavor = "multi_thread")]
+async fn missed_keys_are_asked_for() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create keys").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"keys\"").await;
+    bob.app.lock().await.deaf = true;
+    let t = ticket(&alice.cmd("/invite").await);
+    carol.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"keys\"").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bob.app.lock().await.deaf = false;
+    assert_eq!(bob.app.lock().await.snapshot().members.len(), 2);
+    alice.app.lock().await.send_text("anyone here?").unwrap();
+    bob.until("bob knows carol", |s| s.members.len() == 3).await;
+}
+
 /// LAN play between three PCs, with pipes in place of the network cards.
 #[tokio::test(flavor = "multi_thread")]
 async fn lan_packets_reach_the_call_and_nobody_else() {

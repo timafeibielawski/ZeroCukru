@@ -509,7 +509,10 @@ pub fn pin() -> Frame {
         .stroke(Stroke::new(1.0, TRIM))
         .corner_radius(PIN_RADIUS)
         .inner_margin(Margin::same(12))
-        .shadow(HARD_SHADOW)
+        .shadow(Shadow {
+            color: Color32::from_rgb(74, 12, 36),
+            ..HARD_SHADOW
+        })
 }
 
 /// Fills a polygon that every point of can be seen from its first point,
@@ -726,7 +729,7 @@ pub fn section(ui: &mut Ui, title: &str) {
         GOLD,
         2.0,
     );
-    // Room for a little diamond either side of the title.
+    // Room for a little pixel heart either side of the title.
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(34.0, 8.0), Sense::hover());
     let text_left = rect.left() + 17.0;
     let text_right = text_left + galley.size().x;
@@ -734,16 +737,7 @@ pub fn section(ui: &mut Ui, title: &str) {
         .galley(pos2(text_left, rect.top() + 4.0), galley, GOLD);
     for x in [rect.left() + 8.0, text_right + 9.0] {
         let c = pos2(x, rect.center().y);
-        ui.painter().add(Shape::convex_polygon(
-            vec![
-                c + vec2(0.0, -4.0),
-                c + vec2(4.0, 0.0),
-                c + vec2(0.0, 4.0),
-                c + vec2(-4.0, 0.0),
-            ],
-            ACCENT_HOT,
-            Stroke::new(1.0, GOLD),
-        ));
+        ui.painter().extend(heart(c, ROSE));
     }
     let band =
         Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(vec2(0.0, 2.0));
@@ -1009,7 +1003,7 @@ pub fn primary(
     text: impl Into<WidgetText>,
     min_width: f32,
 ) -> Response {
-    ui.scope(|ui| {
+    let resp = ui.scope(|ui| {
         let w = &mut ui.visuals_mut().widgets;
         for (state, fill) in [
             (&mut w.inactive, ACCENT),
@@ -1024,8 +1018,80 @@ pub fn primary(
             enabled,
             egui::Button::new(text).min_size(vec2(min_width, 0.0)),
         )
-    })
-    .inner
+    });
+    let resp = resp.inner;
+    if enabled {
+        // Glossy: the top half catches the light.
+        let mut top = resp.rect.shrink(1.0);
+        top.set_bottom(resp.rect.center().y.round());
+        ui.painter()
+            .rect_filled(top, 0.0, Color32::from_white_alpha(20));
+        bevel(ui.painter(), resp.rect, resp.is_pointer_button_down_on());
+    }
+    resp
+}
+
+/// The edges of a raised key inside `rect`: light on the top left, dark on
+/// the bottom right, the other way round while pressed.
+pub fn bevel(p: &Painter, rect: Rect, pressed: bool) {
+    let light = Color32::from_white_alpha(if pressed { 10 } else { 46 });
+    let dark = Color32::from_black_alpha(if pressed { 60 } else { 130 });
+    let (tl, br) = if pressed {
+        (dark, light)
+    } else {
+        (light, dark)
+    };
+    let r = rect.shrink(1.0);
+    let edge = |a: Pos2, b: Pos2, c| {
+        p.rect_filled(Rect::from_min_max(a, b), 0.0, c);
+    };
+    edge(r.min, pos2(r.right(), r.top() + 1.0), tl);
+    edge(
+        pos2(r.left(), r.top() + 1.0),
+        pos2(r.left() + 1.0, r.bottom()),
+        tl,
+    );
+    edge(pos2(r.left() + 1.0, r.bottom() - 2.0), r.max, br);
+    edge(
+        pos2(r.right() - 2.0, r.top() + 1.0),
+        pos2(r.right(), r.bottom() - 2.0),
+        br,
+    );
+}
+
+/// A plain button as a raised key.
+pub fn key(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
+    let resp = ui.button(text);
+    bevel(ui.painter(), resp.rect, resp.is_pointer_button_down_on());
+    resp
+}
+
+/// A pixel heart, 9 x 8, about `center`.
+fn heart(center: Pos2, color: Color32) -> Vec<Shape> {
+    // Per row: where its runs start and end.
+    const ROWS: [&[(f32, f32)]; 8] = [
+        &[(1.0, 3.0), (6.0, 8.0)],
+        &[(0.0, 4.0), (5.0, 9.0)],
+        &[(0.0, 9.0)],
+        &[(0.0, 9.0)],
+        &[(1.0, 8.0)],
+        &[(2.0, 7.0)],
+        &[(3.0, 6.0)],
+        &[(4.0, 5.0)],
+    ];
+    let o = (center - vec2(4.5, 4.0)).round();
+    let mut out = vec![];
+    for (y, runs) in ROWS.iter().enumerate() {
+        for (a, b) in *runs {
+            let y = o.y + y as f32;
+            let r = Rect::from_min_max(pos2(o.x + a, y), pos2(o.x + b, y + 1.0));
+            out.push(Shape::rect_filled(r, 0.0, color));
+        }
+    }
+    // A glint.
+    let glint = Rect::from_min_size(o + vec2(1.0, 1.0), Vec2::splat(1.0));
+    out.push(Shape::rect_filled(glint, 0.0, HEADING));
+    out
 }
 
 /// For stopping things: a pill outlined in red that fills in under the

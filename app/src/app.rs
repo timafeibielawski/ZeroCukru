@@ -34,6 +34,19 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const SYNC_CHUNK: usize = 100;
 const MAX_PENDING: usize = 256;
 const MAX_RETRIES: u8 = 5;
+/// While in a call, we say so this often: anyone who missed it, or us
+/// them, is right again after one round.
+const VOICE_BEAT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many more times we say that we left.
+const VOICE_BYES: u8 = 3;
+/// Someone in a call whose connection is gone for this long isn't in it.
+const VOICE_LOST: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(300)
+} else {
+    std::time::Duration::from_secs(20)
+};
+/// At most one request for missing keys per member in this time.
+const KEYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_NAME: usize = 32;
 const MAX_RADIO_QUEUE: usize = 50;
 /// Shared files expire after this: their copies are deleted and they can no
@@ -439,6 +452,17 @@ pub struct App {
     media: Media,
     /// Who is in voice, per group (us included). Not saved.
     voice: HashMap<GroupId, BTreeSet<PeerId>>,
+    /// When we last said that we are in the call.
+    voice_beat: std::time::Instant,
+    /// The call we left, and how many more times to say so.
+    voice_bye: Option<(GroupId, u8)>,
+    /// For tests: messages that arrive now are lost.
+    #[cfg(test)]
+    pub(crate) deaf: bool,
+    /// Members in a call without a connection, and since when.
+    voice_lost: HashMap<PeerId, std::time::Instant>,
+    /// When we last asked a member for keys we miss.
+    keys_asked: HashMap<PeerId, std::time::Instant>,
     /// Who shares a screen, per group: quality, and whether only people in
     /// Who streams what, per group: each member's streams by number.
     screens: HashMap<GroupId, BTreeMap<PeerId, BTreeMap<u8, Live>>>,
@@ -791,6 +815,12 @@ impl App {
             my_name,
             media,
             voice: HashMap::new(),
+            voice_beat: std::time::Instant::now(),
+            voice_bye: None,
+            #[cfg(test)]
+            deaf: false,
+            voice_lost: HashMap::new(),
+            keys_asked: HashMap::new(),
             screens: HashMap::new(),
             listening: Default::default(),
             departed: Default::default(),
@@ -1079,6 +1109,69 @@ impl App {
         }
     }
 
+    /// Keeps the list of who is in voice right; call it every few seconds.
+    /// A message can get lost, so being in a call is said again and again,
+    /// and members whose connection is gone are taken out of it.
+    pub fn voice_tick(&mut self) -> Vec<String> {
+        let call = self.media.call_group();
+        if let Some(g) = call
+            && self.voice_beat.elapsed() >= VOICE_BEAT
+        {
+            self.voice_beat = std::time::Instant::now();
+            let _ = self.send_signal(g, &Signal::Voice { on: true }, None);
+        }
+        if let Some((g, left)) = self.voice_bye.take()
+            && call != Some(g)
+        {
+            let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
+            self.voice_bye = (left > 1).then_some((g, left - 1));
+        }
+        let me = self.peer_id();
+        let listed: Vec<(GroupId, PeerId)> = self
+            .voice
+            .iter()
+            .flat_map(|(g, v)| v.iter().map(|p| (*g, *p)))
+            .filter(|(_, p)| *p != me)
+            .collect();
+        let mut out = vec![];
+        let mut lost = HashMap::new();
+        for (g, p) in listed {
+            if self.node.link(&p).is_some() && !self.departed.contains(&p) {
+                continue;
+            }
+            let since = self.voice_lost.get(&p).copied();
+            let since = since.unwrap_or_else(std::time::Instant::now);
+            if since.elapsed() < VOICE_LOST {
+                lost.insert(p, since);
+                continue;
+            }
+            self.forget_activity(g, p);
+            if call == Some(g) {
+                self.media.shared.chime(false);
+            }
+            out.push(format!("{} left voice.", self.name_of(&p)));
+        }
+        self.voice_lost = lost;
+        out
+    }
+
+    /// `from` wrote something we can't read, so we may have missed a change
+    /// of the group's keys: ask them for it.
+    fn ask_keys(&mut self, from: PeerId) {
+        let asked = self.keys_asked.get(&from);
+        if asked.is_some_and(|t| t.elapsed() < KEYS_EVERY) {
+            return;
+        }
+        self.keys_asked.insert(from, std::time::Instant::now());
+        for g in self.groups.keys().copied() {
+            if self.mls.members(g).unwrap_or_default().contains(&from)
+                && let Ok(epoch) = self.mls.epoch(g)
+            {
+                self.send_wire(g, from, &Wire::CatchUp { group: g, epoch });
+            }
+        }
+    }
+
     /// Tells every group we are closing.
     pub(crate) fn say_offline(&mut self) {
         let groups: Vec<_> = self.groups.keys().copied().collect();
@@ -1322,6 +1415,19 @@ impl App {
             .collect();
         self.send_signal(g, &Signal::Streams { live }, None)
             .unwrap();
+    }
+
+    /// For tests: who we think is in the current group's call.
+    #[cfg(test)]
+    pub(crate) fn test_voice(&mut self) -> &mut BTreeSet<PeerId> {
+        let g = self.current.unwrap();
+        self.voice.entry(g).or_default()
+    }
+
+    /// For tests: the next `voice_tick` says again that we are in the call.
+    #[cfg(test)]
+    pub(crate) fn test_voice_beat_due(&mut self) {
+        self.voice_beat -= VOICE_BEAT;
     }
 
     /// For tests: tells the group our stream ended, without one running.
@@ -1658,7 +1764,13 @@ impl App {
             }
             "name" => self.set_name(rest)?,
             "voice" => match rest {
-                "off" => self.voice_off(),
+                "off" => {
+                    let out = self.voice_off();
+                    if !out.is_empty() {
+                        self.media.shared.leave_chime();
+                    }
+                    out
+                }
                 "restart" => {
                     if self.media.reopen_devices()? {
                         vec!["Switched to the new microphone and speakers.".into()]
@@ -1931,9 +2043,9 @@ impl App {
         if self.presence_sent {
             self.send_signal(g, &Signal::Presence { listening: true }, Some(to))?;
         }
-        if self.media.call_group() == Some(g) {
-            self.send_signal(g, &Signal::Voice { on: true }, Some(to))?;
-        }
+        // Also when we aren't: they may think we still are.
+        let on = self.media.call_group() == Some(g);
+        self.send_signal(g, &Signal::Voice { on }, Some(to))?;
         if self.media.sharing() == Some(g) {
             self.announce_streams(g, Some(to))?;
         }
@@ -2282,6 +2394,10 @@ impl App {
     }
 
     fn on_wire(&mut self, from: PeerId, data: Vec<u8>) -> Vec<String> {
+        #[cfg(test)]
+        if self.deaf {
+            return vec![];
+        }
         match postcard::from_bytes(&data) {
             Ok(Wire::Mls(bytes)) => self.process_mls(from, bytes, 0),
             Ok(Wire::MlsBatch(list)) => list
@@ -2421,7 +2537,11 @@ impl App {
         let (g, incoming) = match self.mls.process(&bytes) {
             Ok(r) => r,
             Err(_) => {
-                // Probably arrived before the commit it depends on; retry later.
+                // Probably arrived before the commit it depends on; retry
+                // later, and ask in case that commit never comes.
+                if tries == 0 {
+                    self.ask_keys(from);
+                }
                 if tries < MAX_RETRIES && self.pending.len() < MAX_PENDING {
                     self.pending.push((from, bytes, tries + 1));
                 }
@@ -2766,6 +2886,8 @@ impl App {
         }
         self.sync_voice_targets(g);
         self.media.shared.chime(true);
+        self.voice_bye = self.voice_bye.filter(|(left, _)| *left != g);
+        self.voice_beat = std::time::Instant::now();
         self.send_signal(g, &Signal::Voice { on: true }, None)?;
         Ok(vec![format!(
             "Joined voice in \"{}\".",
@@ -2787,6 +2909,7 @@ impl App {
             v.remove(&me);
         }
         let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
+        self.voice_bye = Some((g, VOICE_BYES));
         vec!["Left voice.".into()]
     }
 

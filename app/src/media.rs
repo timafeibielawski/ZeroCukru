@@ -1120,6 +1120,13 @@ impl MediaShared {
         }
     }
 
+    /// The leave cue for ourselves, after the call's speaker is closed.
+    pub fn leave_chime(&self) {
+        if let Some(cue) = self.cue(1) {
+            self.play_cue(cue);
+        }
+    }
+
     /// The cue for a message from someone else. Out of a call there is no
     /// open speaker, so one is opened just for the cue.
     pub fn message_chime(&self) {
@@ -1131,7 +1138,8 @@ impl MediaShared {
     /// Plays a cue unless deafened or one is still playing.
     fn play_cue(&self, cue: Arc<Vec<f32>>) {
         static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if self.deafened() {
+        // Tests make no sound.
+        if self.deafened() || cfg!(test) {
             return;
         }
         if self.mixer.lock().unwrap().is_some() {

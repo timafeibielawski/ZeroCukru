@@ -326,7 +326,7 @@ async fn run_session(
 
     loop {
         tokio::select! {
-            _ = presence_tick.tick() => {},
+            _ = presence_tick.tick() => ui.deliver(Ok(app.voice_tick())),
             msg = rx.recv() => match msg {
                 None => break,
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),

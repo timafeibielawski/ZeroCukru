@@ -259,8 +259,6 @@ pub struct Gui {
     toast: Option<(String, f64)>,
     /// The picture being cropped for the profile.
     crop: Option<crop::Crop>,
-    /// The middle of the gap between the channels column and the art.
-    column_gap_x: f32,
     /// Voices we silenced in the mixer, with the volume to give back.
     peer_muted: std::collections::HashMap<[u8; 32], f32>,
     /// Whose controls the mixer shows: a member's id; none means you.
@@ -544,7 +542,6 @@ impl Gui {
             away_sent: None,
             toast: None,
             crop: None,
-            column_gap_x: 0.0,
             peer_muted: Default::default(),
             mixer_pick: None,
             // The TV starts in standby; the remote's ON key tunes the first stream.
@@ -1675,8 +1672,7 @@ impl Gui {
                             theme::masthead_title(ui, 20.0, true);
                         }
                         ui.add_space(if compact { 8.0 } else { 18.0 });
-                        if ui
-                            .button(label(icon::ADD, "New group"))
+                        if theme::key(ui, label(icon::ADD, "New group"))
                             .on_hover_text("Start a group for your friends")
                             .clicked()
                         {
@@ -1684,8 +1680,7 @@ impl Gui {
                                 name: String::new(),
                             });
                         }
-                        if ui
-                            .button(label(icon::LINK, "Join"))
+                        if theme::key(ui, label(icon::LINK, "Join"))
                             .on_hover_text("Join a group with a ticket a friend sent you")
                             .clicked()
                         {
@@ -1725,12 +1720,16 @@ impl Gui {
                             ui.add_space(6.0);
                             self.update_status(ui);
                             let on = self.tab == Tab::Settings;
-                            let square = ui.spacing().interact_size.y;
+                            let square = 24.0;
                             if ui
                                 .add(
                                     egui::Button::selectable(
                                         on,
-                                        theme::icon_or(icon::SETTINGS, "Settings"),
+                                        egui::RichText::new(theme::icon_or(
+                                            icon::SETTINGS,
+                                            "Settings",
+                                        ))
+                                        .size(12.0),
                                     )
                                     .min_size(Vec2::new(square, square)),
                                 )
@@ -1739,8 +1738,7 @@ impl Gui {
                             {
                                 self.tab = if on { Tab::Chat } else { Tab::Settings };
                             }
-                            if ui
-                                .button(label(icon::REFRESH, "Refresh"))
+                            if theme::key(ui, label(icon::REFRESH, "Refresh"))
                                 .on_hover_text("Restart ZeroCukru")
                                 .clicked()
                             {
@@ -1765,7 +1763,7 @@ impl Gui {
                             } else {
                                 theme::icon_or(icon::CONTACT, &self.snapshot.me)
                             };
-                            ui.menu_button(me, |ui| {
+                            let mine = ui.menu_button(me, |ui| {
                                 if ui
                                     .button(theme::with_icon(icon::EDIT, "Change name"))
                                     .clicked()
@@ -1836,6 +1834,7 @@ impl Gui {
                             })
                             .response
                             .on_hover_text("Your name and account");
+                            theme::bevel(ui.painter(), mine.rect, false);
                         });
                     });
                 });
@@ -2367,7 +2366,6 @@ impl Gui {
             egui::pos2(rect.right() - art_w - gap, rect.bottom()),
         );
         let art = Rect::from_min_max(egui::pos2(chans.right() + gap, rect.top()), rect.max);
-        self.column_gap_x = chans.right() + gap / 2.0;
         self.art_column(ui, art);
         if self.snapshot.current.is_none() {
             return;
@@ -3128,21 +3126,15 @@ impl Gui {
         });
     }
 
-    /// Where the remote's bottom right corner starts: centred on the gap
-    /// between the channels column and the art, hanging down 50 px past
-    /// the player's top border.
+    /// Where the remote's bottom right corner starts: over the gap between
+    /// the art and the chat, hanging a little past the player's top border.
     fn remote_home(&self, stage: Rect) -> egui::Pos2 {
-        let top = if self.player_rect.is_positive() {
-            self.player_rect.top()
+        let corner = if self.player_rect.is_positive() {
+            self.player_rect.right_top()
         } else {
-            stage.center().y
+            stage.right_center()
         };
-        let x = if self.column_gap_x > 0.0 {
-            self.column_gap_x
-        } else {
-            stage.right() - 80.0
-        };
-        egui::pos2(x + 66.0, top + 50.0)
+        corner + Vec2::new(33.0, 21.0)
     }
 
     /// A stream's place among the channels, as the TV shows it.
@@ -6632,16 +6624,27 @@ fn window_buttons(ui: &mut egui::Ui) {
     let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     let ctx = ui.ctx().clone();
     for kind in 0..3 {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(38.0, 28.0), Sense::click());
-        let close = kind == 0;
-        if resp.hovered() {
-            let fill = if close { theme::DANGER } else { theme::RAISED };
-            ui.painter().rect_filled(rect, theme::PIN_RADIUS, fill);
-        }
-        let ink = if resp.hovered() {
+        // The whole 28 px row clicks; the key drawn in it is smaller.
+        let (row, resp) = ui.allocate_exact_size(egui::vec2(26.0, 28.0), Sense::click());
+        let rect = egui::Rect::from_center_size(row.center(), egui::vec2(26.0, 22.0));
+        let fill = match (kind == 0, resp.hovered()) {
+            (true, false) => theme::ACCENT_DEEP,
+            (true, true) => theme::ACCENT_HOT,
+            (false, false) => theme::PIN,
+            (false, true) => theme::RAISED,
+        };
+        ui.painter().rect(
+            rect,
+            0.0,
+            fill,
+            Stroke::new(1.0, theme::TRIM),
+            egui::StrokeKind::Inside,
+        );
+        theme::bevel(ui.painter(), rect, resp.is_pointer_button_down_on());
+        let ink = if kind == 0 || resp.hovered() {
             theme::HEADING
         } else {
-            theme::MUTED
+            theme::TEXT
         };
         let stroke = Stroke::new(1.4, ink);
         let c = rect.center();
@@ -6649,28 +6652,28 @@ fn window_buttons(ui: &mut egui::Ui) {
         match kind {
             0 => {
                 p.line_segment(
-                    [c + egui::vec2(-5.0, -5.0), c + egui::vec2(5.0, 5.0)],
+                    [c + egui::vec2(-4.0, -4.0), c + egui::vec2(4.0, 4.0)],
                     stroke,
                 );
                 p.line_segment(
-                    [c + egui::vec2(-5.0, 5.0), c + egui::vec2(5.0, -5.0)],
+                    [c + egui::vec2(-4.0, 4.0), c + egui::vec2(4.0, -4.0)],
                     stroke,
                 );
             }
             1 if maxed => {
-                let back = egui::Rect::from_min_size(c + egui::vec2(-3.0, -6.0), Vec2::splat(9.0));
-                let front = egui::Rect::from_min_size(c + egui::vec2(-6.0, -3.0), Vec2::splat(9.0));
+                let back = egui::Rect::from_min_size(c + egui::vec2(-3.0, -6.0), Vec2::splat(8.0));
+                let front = egui::Rect::from_min_size(c + egui::vec2(-5.0, -3.0), Vec2::splat(8.0));
                 p.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
                 p.rect_filled(front, 0.0, theme::INK);
                 p.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
             }
             1 => {
-                let sq = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                let sq = egui::Rect::from_center_size(c, Vec2::splat(9.0));
                 p.rect_stroke(sq, 0.0, stroke, egui::StrokeKind::Inside);
             }
             _ => {
                 p.line_segment(
-                    [c + egui::vec2(-5.0, 3.0), c + egui::vec2(5.0, 3.0)],
+                    [c + egui::vec2(-4.0, 3.0), c + egui::vec2(4.0, 3.0)],
                     stroke,
                 );
             }
