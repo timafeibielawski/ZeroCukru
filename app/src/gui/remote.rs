@@ -589,7 +589,7 @@ impl Gui {
         r.clicked()
     }
 
-    /// Right to left: power, INFO, channel up and down.
+    /// Right to left: power, then, a key's width apart, channel up and down.
     pub(super) fn player_keys_top(&mut self, ui: &mut egui::Ui, press: &mut Press) {
         if self.snapshot.current.is_none() {
             return;
@@ -599,15 +599,26 @@ impl Gui {
         } else {
             "Turn the player off: stops every stream and closes every pop-out"
         };
+        let before = ui.available_width();
         press.power |= self.player_key(ui, "Power", icon::POWER, !self.tv_off, tip);
-        let info = "The call and stream numbers";
-        press.info |= self.player_key(ui, "Info", icon::INFO, self.diagnostics, info);
+        // Power stands apart, so it isn't pressed instead of a channel key.
+        let key = before - ui.available_width() - ui.spacing().item_spacing.x;
+        ui.allocate_space(Vec2::new(key, 1.0));
         if self.player_key(ui, "CH+", icon::CHEVRON_UP, false, "Next channel") {
             press.channel = 1;
         }
         if self.player_key(ui, "CH-", icon::CHEVRON_DOWN, false, "Previous channel") {
             press.channel = -1;
         }
+    }
+
+    /// INFO, in the bottom left corner.
+    pub(super) fn player_key_info(&mut self, ui: &mut egui::Ui, press: &mut Press) {
+        if self.snapshot.current.is_none() {
+            return;
+        }
+        let tip = "The call and stream numbers";
+        press.info |= self.player_key(ui, "Info", icon::INFO, self.diagnostics, tip);
     }
 
     /// Right to left: mute, louder, quieter.

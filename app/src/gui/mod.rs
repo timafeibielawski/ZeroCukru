@@ -3124,6 +3124,7 @@ impl Gui {
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bar));
         b.set_clip_rect(bar.intersect(b.clip_rect()));
         b.horizontal(|ui| {
+            self.player_key_info(ui, &mut press);
             if on_tv.is_some() && !tv_off {
                 ui.label(
                     RichText::new("LIVE")
@@ -7636,8 +7637,8 @@ mod tests {
             // inside the window and as big as the toolbar's.
             let at = |k| gui.player_keys[k];
             for row in [
-                vec!["Power", "Info", "CH+", "CH-"],
-                vec!["Mute", "VOL+", "VOL-"],
+                vec!["Power", "CH+", "CH-"],
+                vec!["Mute", "VOL+", "VOL-", "Info"],
             ] {
                 for pair in row.windows(2) {
                     assert!(at(pair[1]).right() <= at(pair[0]).left(), "{pair:?} at {w}");
@@ -7648,6 +7649,10 @@ mod tests {
                 }
             }
             assert!(at("Mute").top() > at("Power").bottom() + 100.0);
+            assert_eq!(at("Info").top(), at("Mute").top());
+            // The place INFO had beside power stays free.
+            let gap = at("Power").left() - at("CH+").right();
+            assert!(gap >= at("Power").width(), "gap {gap}");
         }
     }
 
