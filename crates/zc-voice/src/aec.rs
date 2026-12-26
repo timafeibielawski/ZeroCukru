@@ -220,6 +220,8 @@ const NBANDS: usize = BANDS.len() - 1;
 /// The echo comes a little after what made it: the far end's loudness
 /// counts for this many blocks (80 ms), then fades as the room does.
 const FAR_HOLD: usize = 16;
+/// While the delay isn't known the echo may be any of this late.
+const FAR_HOLD_UNKNOWN: usize = MAX_LAG + FAR_HOLD;
 /// How fast that is, per block.
 const ROOM_DECAY: f32 = 0.87;
 /// The echo is taken to be this many times (6 dB) stronger than learned:
@@ -227,10 +229,11 @@ const ROOM_DECAY: f32 = 0.87;
 const OVER: f32 = 4.0;
 /// Quietest and loudest the echo is ever taken to be, next to the far end.
 const PATH_MIN: f32 = 1e-5;
-const PATH_MAX: f32 = 4.0;
-/// Before anything is known: as loud as the far end. It comes down within
-/// half a second of hearing otherwise.
-const PATH_START: f32 = 1.0;
+const PATH_MAX: f32 = 1000.0;
+/// Before anything is known: 20 dB louder than the far end, as loud speakers
+/// and a boosted mic make it. It comes down within a second or two of
+/// hearing otherwise.
+const PATH_START: f32 = 100.0;
 /// Far-end power in a band that counts as playing (16-bit units, windowed).
 const FAR_ON: f32 = 2e7;
 /// After we were heard, the fade-out waits this many blocks (200 ms).
@@ -256,12 +259,14 @@ struct EchoPath {
     steps: u32,
     near_hold: u32,
     duck: f32,
+    /// Blocks the far end has been playing for.
+    playing_for: usize,
 }
 
 impl EchoPath {
     fn new() -> Self {
         Self {
-            recent: VecDeque::with_capacity(FAR_HOLD + 1),
+            recent: VecDeque::with_capacity(FAR_HOLD_UNKNOWN + 1),
             far: [0.0; NBANDS],
             mic: [0.0; NBANDS],
             mic_held: [0.0; NBANDS],
@@ -270,17 +275,20 @@ impl EchoPath {
             steps: 0,
             near_hold: 0,
             duck: 1.0,
+            playing_for: 0,
         }
     }
 
     /// Takes the far-end and mic power per bin. Returns the echo expected
-    /// per band, and whether only the far end is heard.
-    fn step(&mut self, far: &[f32], mic: &[f32]) -> ([f32; NBANDS], bool) {
+    /// per band, and whether only the far end is heard. `located`: the
+    /// echo's delay is known, and `far` moved by it.
+    fn step(&mut self, far: &[f32], mic: &[f32], located: bool) -> ([f32; NBANDS], bool) {
         let bands = |x: &[f32]| -> [f32; NBANDS] {
             std::array::from_fn(|b| x[BANDS[b]..BANDS[b + 1]].iter().sum())
         };
         self.recent.push_back(bands(far));
-        if self.recent.len() > FAR_HOLD {
+        let hold = if located { FAR_HOLD } else { FAR_HOLD_UNKNOWN };
+        while self.recent.len() > hold {
             self.recent.pop_front();
         }
         let raw = bands(mic);
@@ -297,6 +305,9 @@ impl EchoPath {
             }
         }
         let playing = fl > FAR_ON;
+        self.playing_for = if playing { self.playing_for + 1 } else { 0 };
+        // A quiet mic says nothing while the echo may still be on its way.
+        let arrived = located || self.playing_for > MAX_LAG;
         // Do the two get louder and quieter together (over about 1 s)?
         let (x, y) = ((fl + 1e5).ln(), (ml + 1e3).ln());
         self.steps = self.steps.saturating_add(1);
@@ -320,14 +331,14 @@ impl EchoPath {
                 // ratio is believed soon. A higher one may be us talking:
                 // only when both sides move together is it the echo.
                 let k = if ratio < self.path[b] {
-                    0.975
+                    if arrived { 0.975 } else { 1.0 }
                 } else if together > 0.7 {
-                    1.04
+                    1.1
                 } else {
                     1.0006
                 };
                 let to = self.path[b] * k;
-                self.path[b] = if k < 1.0 {
+                self.path[b] = if ratio < self.path[b] {
                     to.max(ratio)
                 } else {
                     to.min(ratio)
@@ -394,8 +405,10 @@ pub struct EchoCanceller {
     spec: Vec<C>,
     /// Far-end samples kept to apply the delay.
     history: VecDeque<f32>,
-    /// The delay applied to the far end, in samples.
+    /// The delay applied to the far end, in samples, and whether it was
+    /// found (it starts at none).
     delay: usize,
+    located: bool,
     /// Loudness per block of each side, for finding the delay.
     far_env: VecDeque<f32>,
     mic_env: VecDeque<f32>,
@@ -458,6 +471,7 @@ impl EchoCanceller {
             spec: vec![C::default(); BINS],
             history: VecDeque::new(),
             delay: 0,
+            located: false,
             far_env: VecDeque::new(),
             mic_env: VecDeque::new(),
             blocks: 0,
@@ -533,14 +547,18 @@ impl EchoCanceller {
         };
         self.candidate = Some((lag, count));
         let want = lag.saturating_sub(DELAY_MARGIN) * BLOCK;
-        if count >= 3 && want.abs_diff(self.delay) > DELAY_MARGIN * BLOCK {
-            self.move_delay(want);
+        if count >= 3 {
+            if want.abs_diff(self.delay) > DELAY_MARGIN * BLOCK {
+                self.move_delay(want);
+            } else {
+                self.located = true;
+            }
         }
     }
 
     /// Moves the delay and the filter with it, the opposite way, so what
     /// it learned stays where it was. Refused when that would cut off
-    /// echo the filter has found: then the search was fooled (by us
+    /// echo the filter does remove: then the search was fooled (by us
     /// talking over the far end, say), not the filter.
     fn move_delay(&mut self, want: usize) {
         let k = (want as isize - self.delay as isize) / BLOCK as isize;
@@ -556,8 +574,16 @@ impl EchoCanceller {
         } else {
             energy[PARTS - n..].iter().sum()
         };
-        if total > 0.0 && dropped > 0.1 * total {
+        // A filter that takes nothing away found no echo: what it learned at
+        // the wrong delay is noise, and mustn't keep it there.
+        if self.erle_db > 3.0 && dropped > 0.1 * total {
             return;
+        }
+        self.located = true;
+        // The echo's loudness was measured against the wrong moments: back
+        // to expecting much, rather than letting it through meanwhile.
+        for p in &mut self.path.path {
+            *p = p.max(PATH_START);
         }
         tracing::debug!("echo delay {} ms", want / 48);
         for w in [&mut self.w, &mut self.fw] {
@@ -829,7 +855,7 @@ impl EchoCanceller {
         let ys = self.forward(&yf_frame);
         let power = |s: &[C]| s.iter().map(|c| c.norm_sqr()).collect::<Vec<f32>>();
         let xw = power(&self.forward(&xw));
-        let (echo, only) = self.path.step(&xw, &power(&es));
+        let (echo, only) = self.path.step(&xw, &power(&es), self.located);
         let mut left = [1.0f32; NBANDS];
         for b in 0..NBANDS {
             let m = self.path.mic[b] + 1.0;

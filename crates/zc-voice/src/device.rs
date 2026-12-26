@@ -1131,6 +1131,17 @@ mod tests {
     /// with `near` talking. The mic opens 60 ms before the speakers, as in
     /// the app. Returns what the friend gets, one value per input sample.
     fn on_speakers(far: &[f32], near: &[f32], loud: f32, fx: VoiceEffects) -> Vec<f32> {
+        in_a_room(far, near, loud, 70, fx)
+    }
+
+    /// The same with another delay. Like a real mic, it clips.
+    fn in_a_room(
+        far: &[f32],
+        near: &[f32],
+        loud: f32,
+        delay_ms: usize,
+        fx: VoiceEffects,
+    ) -> Vec<f32> {
         let settings = Arc::new(AudioSettings::default());
         settings.apply(fx);
         // Room for one block: the reference is fed in step with the mic.
@@ -1158,11 +1169,11 @@ mod tests {
                     let echo: f32 = [(0, 1.0), (310, 0.5), (1_130, -0.3), (2_410, 0.15)]
                         .iter()
                         .map(|(d, g)| {
-                            let at = (i * 480 + k).checked_sub(lead * 480 + 48 * 70 + d);
+                            let at = (i * 480 + k).checked_sub(lead * 480 + 48 * delay_ms + d);
                             at.map_or(0.0, |a| far[a] * g)
                         })
                         .sum();
-                    n[k] + loud * echo
+                    (n[k] + loud * echo).clamp(-1.0, 1.0)
                 })
                 .collect();
             let speaker = settings.reference.position(t);
@@ -1218,21 +1229,52 @@ mod tests {
         }
     }
 
-    /// The same without a recording, so it always runs.
-    #[test]
-    fn echo_is_gone_though_the_mic_opened_first() {
-        let len = 48_000 * 10;
+    /// Ten seconds of noise in words of uneven length.
+    fn a_friend_talking() -> Vec<f32> {
         let mut rng = 3u32;
         let mut lp = 0f32;
-        let far: Vec<f32> = (0..len)
+        (0..48_000 * 10)
             .map(|i| {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 lp = 0.85 * lp + 0.15 * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5);
-                // Words of uneven length.
                 let t = i as f32 / 48_000.0;
                 lp * (1.0 + (t * 11.0).sin() * (t * 4.7).sin() + (t * 2.3).sin()).max(0.0)
             })
-            .collect();
+            .collect()
+    }
+
+    /// Bluetooth speakers and screens play late, and some speakers are loud
+    /// next to the mic: the echo goes there too.
+    #[test]
+    fn echo_is_gone_with_slow_and_with_loud_speakers() {
+        let far = a_friend_talking();
+        let quiet = vec![0.0; far.len()];
+        let raw = VoiceEffects {
+            noise: false,
+            echo: false,
+            auto_volume: true,
+            focus: true,
+        };
+        let on = VoiceEffects { echo: true, ..raw };
+        std::thread::scope(|s| {
+            for (loud, delay) in [(0.5, 150), (0.5, 330), (4.0, 40), (4.0, 330)] {
+                let (far, quiet) = (&far, &quiet);
+                s.spawn(move || {
+                    let was = crate::rms(&in_a_room(far, quiet, loud, delay, raw));
+                    let now = crate::rms(&in_a_room(far, quiet, loud, delay, on));
+                    let cut = 20.0 * (was / now.max(1e-6)).log10();
+                    println!("x{loud}, {delay} ms: {cut:.0} dB quieter");
+                    assert!(cut > 25.0, "x{loud}, {delay} ms: only {cut:.0} dB quieter");
+                });
+            }
+        });
+    }
+
+    /// The same without a recording, so it always runs.
+    #[test]
+    fn echo_is_gone_though_the_mic_opened_first() {
+        let far = a_friend_talking();
+        let len = far.len();
         let quiet = vec![0.0; len];
         let raw = VoiceEffects {
             noise: false,
