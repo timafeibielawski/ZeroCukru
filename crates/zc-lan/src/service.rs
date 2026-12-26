@@ -686,19 +686,30 @@ mod tests {
 
     impl Nic for Echo {
         fn next(&self) -> Option<Vec<u8>> {
-            self.back.lock().unwrap().recv().ok()
+            self.back
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .ok()
         }
         fn deliver(&self, p: &[u8]) {
             let mut swapped = p.to_vec();
             swapped[12..16].copy_from_slice(&p[16..20]);
             swapped[16..20].copy_from_slice(&p[12..16]);
-            if let Some(o) = &*self.out.lock().unwrap() {
+            if let Some(o) = &*self
+                .out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
                 let _ = o.send(p.to_vec());
                 let _ = o.send(swapped);
             }
         }
         fn close(&self) {
-            self.out.lock().unwrap().take();
+            self.out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
         }
     }
 

@@ -472,7 +472,9 @@ mod imp {
                                     ready_tx.send(Err("Windows refused the tray icon".to_string()));
                                 return;
                             }
-                            *hwnd.lock().unwrap() = w as isize;
+                            *hwnd
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = w as isize;
                             let _ = ready_tx.send(Ok(()));
                             let mut msg = std::mem::zeroed::<MSG>();
                             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -507,18 +509,28 @@ mod imp {
         /// Takes the target of a note that was clicked since last asked.
         /// `Some(None)`: a note without a target was clicked.
         pub fn take_click(&self) -> Option<Option<String>> {
-            self.click
-                .clicked
-                .swap(false, Ordering::SeqCst)
-                .then(|| self.click.target.lock().unwrap().clone())
+            self.click.clicked.swap(false, Ordering::SeqCst).then(|| {
+                self.click
+                    .target
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            })
         }
 
         /// A native notification (Windows shows an icon note as a toast),
         /// with the app's can on it. `target` comes back from `take_click`.
         /// Focus Assist and Do Not Disturb are respected.
         pub fn notify_for(&self, title: &str, text: &str, target: Option<&str>) {
-            *self.click.target.lock().unwrap() = target.map(str::to_string);
-            let w = *self.hwnd.lock().unwrap() as HWND;
+            *self
+                .click
+                .target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = target.map(str::to_string);
+            let w = *self
+                .hwnd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) as HWND;
             let mut d = NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: w,
@@ -553,7 +565,10 @@ mod imp {
 
     impl Drop for Tray {
         fn drop(&mut self) {
-            let w = *self.hwnd.lock().unwrap() as HWND;
+            let w = *self
+                .hwnd
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) as HWND;
             // SAFETY: asks the tray thread to remove the icon and stop.
             unsafe { PostMessageW(w, STOP, 0, 0) };
             if let Some(t) = self.thread.take() {

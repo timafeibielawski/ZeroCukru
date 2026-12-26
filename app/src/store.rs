@@ -15,6 +15,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use serde::{Deserialize, Serialize};
 use zc_core::Identity;
@@ -360,9 +361,9 @@ impl Saver {
             .spawn(move || {
                 let (lock, cv) = &*s;
                 loop {
-                    let mut st = lock.lock().unwrap();
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     while st.next.is_empty() && !st.stop {
-                        st = cv.wait(st).unwrap();
+                        st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
                     }
                     if st.next.is_empty() {
                         return;
@@ -371,7 +372,7 @@ impl Saver {
                     st.busy = true;
                     drop(st);
                     let r = write_atomic(&path, &bytes);
-                    let mut st = lock.lock().unwrap();
+                    let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     st.busy = false;
                     if let Err(e) = r {
                         eprintln!("saving the account failed: {e}");
@@ -391,7 +392,7 @@ impl Saver {
             return write_atomic(&path, &bytes);
         }
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
         // Only an older version of the same file makes way.
         match st.next.iter_mut().find(|(p, _)| *p == path) {
             Some(waiting) => waiting.1 = bytes,
@@ -407,9 +408,9 @@ impl Saver {
     /// Waits until everything queued is on disk.
     pub fn flush(&self) {
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
         while !st.next.is_empty() || st.busy {
-            st = cv.wait(st).unwrap();
+            st = cv.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -423,7 +424,11 @@ impl Default for Saver {
 impl Drop for Saver {
     fn drop(&mut self) {
         self.flush();
-        self.state.0.lock().unwrap().stop = true;
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stop = true;
         self.state.1.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();

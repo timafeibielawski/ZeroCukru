@@ -118,7 +118,12 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
         &self,
         _op: Ref<IActivateAudioInterfaceAsyncOperation>,
     ) -> windows::core::Result<()> {
-        if let Some(tx) = self.0.lock().unwrap().take() {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             let _ = tx.send(());
         }
         Ok(())
@@ -321,13 +326,17 @@ mod tests {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let h = heard.clone();
         let a = SystemAudio::start(Target::App(std::process::id()), move |seq, p| {
-            h.lock().unwrap().push((seq, p.len()))
+            h.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((seq, p.len()))
         })
         .expect("start");
         std::thread::sleep(Duration::from_millis(1000));
         drop(a);
         drop(tone);
-        let heard = heard.lock().unwrap();
+        let heard = heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         println!(
             "{} packets, avg {} bytes",
             heard.len(),

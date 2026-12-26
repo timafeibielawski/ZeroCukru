@@ -90,7 +90,10 @@ pub fn now() -> f64 {
 impl Reference {
     /// Interleaved stereo at 48 kHz, as the mixer makes it.
     pub fn push_stereo(&self, pcm: &[f32]) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.buf.extend(
             pcm.chunks(2)
                 .map(|p| (p[0] + p.get(1).copied().unwrap_or(p[0])) * 0.5),
@@ -105,21 +108,31 @@ impl Reference {
     /// The speakers took all that was pushed but the last `waiting`
     /// samples, at time `t` (see [`now`]).
     pub fn played(&self, waiting: f64, t: f64) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pushed = (s.first + s.buf.len() as u64) as f64;
         s.at = Some((pushed - waiting, t));
     }
 
     /// Where the speakers are at time `t`; none if they never started.
     pub fn position(&self, t: f64) -> Option<f64> {
-        let (pos, at) = self.inner.lock().unwrap().at?;
+        let (pos, at) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .at?;
         Some(pos + 48_000.0 * (t - at).clamp(0.0, SPEAKER_STALL))
     }
 
     /// `n` samples from position `from` (which may fall between samples),
     /// silence where there is nothing.
     fn read(&self, from: f64, step: f64, n: usize) -> Vec<f32> {
-        let s = self.inner.lock().unwrap();
+        let s = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = |i: i64| -> f32 {
             let i = i - s.first as i64;
             if i < 0 {

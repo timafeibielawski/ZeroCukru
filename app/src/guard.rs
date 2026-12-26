@@ -7,6 +7,7 @@
 
 use std::process::{Child, Command};
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use crate::update::{WAIT_PID, own_args};
@@ -37,14 +38,18 @@ pub fn after_crash() -> bool {
 
 /// Starts guarding this process, if nothing does yet.
 pub fn start() {
-    let mut guard = GUARD.lock().unwrap();
+    let mut guard = GUARD.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.is_some() {
         return;
     }
     let Ok(me) = std::env::current_exe() else {
         return;
     };
-    *guard = Command::new(me)
+    let mut cmd = Command::new(me);
+    if let Some(f) = crate::crash::file() {
+        cmd.env(crate::crash::ENV, f);
+    }
+    *guard = cmd
         .arg(WATCH)
         .arg(std::process::id().to_string())
         .args(own_args(&["--replace", "--restore"]))
@@ -52,9 +57,17 @@ pub fn start() {
         .ok();
 }
 
+/// Whether something will bring us back.
+pub fn on() -> bool {
+    GUARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 /// Closing on purpose, or the setting went off: nothing brings us back.
 pub fn stop() {
-    if let Some(mut g) = GUARD.lock().unwrap().take() {
+    if let Some(mut g) = GUARD.lock().unwrap_or_else(PoisonError::into_inner).take() {
         let _ = g.kill();
         let _ = g.wait();
     }
@@ -89,6 +102,12 @@ pub fn watch(pid: u32) {
     if !crashed(code) {
         return;
     }
+    // Some ends (a full stack, broken memory) leave no time for the app to
+    // write anything itself.
+    crate::crash::record(&format!(
+        "closed with 0x{code:08X} after {} min",
+        since.elapsed().as_secs() / 60
+    ));
     let Some(n) = next_try(crashes_so_far(), since.elapsed()) else {
         return;
     };
@@ -100,6 +119,7 @@ pub fn watch(pid: u32) {
             .arg("--tray")
             .env(CRASHES, n.to_string())
             .env_remove(WAIT_PID)
+            .env_remove(crate::crash::ENV)
             .spawn();
     }
 }

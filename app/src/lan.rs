@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::PoisonError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,7 +82,7 @@ impl Lan {
     /// until told otherwise: tests and the terminal client never touch the
     /// network settings of the PC.
     pub fn allow(self: &Arc<Self>, asked: Option<PathBuf>) {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if i.asked == asked {
             return;
         }
@@ -108,7 +109,7 @@ impl Lan {
             .iter()
             .filter_map(|p| Some((*p, *all.get(&p.0)?)))
             .collect();
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match &mut i.call {
             Some(c) if c.group == group && c.me == mine => c.peers = peers,
             _ => {
@@ -125,13 +126,13 @@ impl Lan {
     }
 
     pub(crate) fn leave(&self) {
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         i.stop();
         i.call = None;
     }
 
     pub fn view(&self) -> View {
-        let i = self.inner.lock().unwrap();
+        let i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(c) = &i.call else {
             return View::default();
         };
@@ -157,7 +158,10 @@ impl Lan {
     }
 
     fn set(&self, state: State) {
-        self.inner.lock().unwrap().state = state;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .state = state;
     }
 
     #[cfg(not(windows))]
@@ -224,7 +228,7 @@ impl Lan {
         let (mut r, mut w) = tokio::io::split(card);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
         {
-            let mut i = self.inner.lock().unwrap();
+            let mut i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             i.to_card = Some(tx);
             i.state = State::On;
         }
@@ -257,12 +261,15 @@ impl Lan {
             _ = back => {}
             _ = here => {}
         }
-        self.inner.lock().unwrap().to_card = None;
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .to_card = None;
     }
 
     /// The group and those of its people in the call who are wanted.
     fn targets(&self, want: impl Fn(Ipv4Addr) -> bool) -> Option<(GroupId, Vec<PeerId>)> {
-        let i = self.inner.lock().unwrap();
+        let i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let c = i.call.as_ref()?;
         let to = c.peers.iter().filter(|(_, ip)| want(**ip));
         Some((c.group, to.map(|(p, _)| *p).collect()))
@@ -287,7 +294,13 @@ impl Lan {
         let Some((src, dst)) = zc_lan::check(packet, &self.own_port()) else {
             return;
         };
-        let me = self.inner.lock().unwrap().call.as_ref().map(|c| c.me);
+        let me = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .call
+            .as_ref()
+            .map(|c| c.me);
         if me == Some(src) {
             let all = zc_lan::for_everyone(dst);
             self.post(self.targets(|ip| all || ip == dst), packet);
@@ -298,7 +311,7 @@ impl Lan {
     /// the LAN.
     pub(crate) fn receive(&self, from: PeerId, packet: &[u8]) {
         let checked = zc_lan::check(packet, &self.own_port());
-        let mut i = self.inner.lock().unwrap();
+        let mut i = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(c) = &mut i.call else { return };
         let Some(theirs) = c.peers.get(&from).copied() else {
             return;

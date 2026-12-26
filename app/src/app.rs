@@ -675,7 +675,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn parse_file_id(s: &str) -> AppResult<FileId> {
     let s = s.trim();
-    if s.len() != 64 {
+    if s.len() != 64 || !s.is_ascii() {
         return Err("bad file id".into());
     }
     let mut id = [0u8; 32];
@@ -1339,7 +1339,7 @@ impl App {
     }
 
     fn parse_message_id(arg: &str) -> AppResult<MessageId> {
-        let bytes = (arg.len() == 64)
+        let bytes = (arg.len() == 64 && arg.is_ascii())
             .then(|| {
                 (0..32)
                     .map(|i| u8::from_str_radix(&arg[i * 2..i * 2 + 2], 16).ok())

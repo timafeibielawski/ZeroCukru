@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 /// A frame is late when it is still unacknowledged this long after the
@@ -50,7 +51,7 @@ pub struct Standing {
 impl Flight {
     /// A frame is being sent; the id goes to [`Flight::end`].
     pub fn begin(&self, now: Instant) -> u64 {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         g.next += 1;
         let id = g.next;
         g.open.insert(id, now);
@@ -60,7 +61,7 @@ impl Flight {
     /// The frame of `bytes` was acknowledged (`took`), or was cut off
     /// (`None`).
     pub fn end(&self, now: Instant, id: u64, bytes: usize, took: Option<Duration>) {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if g.open.remove(&id).is_none() {
             return;
         }
@@ -80,7 +81,7 @@ impl Flight {
     }
 
     pub fn standing(&self, now: Instant) -> Standing {
-        let g = self.0.lock().unwrap();
+        let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // Before anything came back, allow a generous round trip.
         let base = g.base.unwrap_or(Duration::from_millis(150));
         let overdue_after = base + LATE_AFTER;
@@ -103,7 +104,7 @@ impl Flight {
     /// Bits a second acknowledged over the last `span`: what the link
     /// carries while frames are queued on it.
     pub fn carried(&self, now: Instant, span: Duration) -> f64 {
-        let g = self.0.lock().unwrap();
+        let g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes: usize = g
             .done
             .iter()

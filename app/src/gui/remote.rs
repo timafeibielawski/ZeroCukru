@@ -8,6 +8,7 @@
 //! ten pictures a second. They take turns, see [`Rounds`].
 
 use std::collections::HashMap;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -156,7 +157,10 @@ impl Rounds {
 
 /// New pictures arrived.
 pub(super) fn repaint_all(ctx: &egui::Context) {
-    let next = Rounds::of(ctx).lock().unwrap().pictures();
+    let next = Rounds::of(ctx)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .pictures();
     for id in next {
         ctx.request_repaint_of(id);
     }
@@ -165,7 +169,10 @@ pub(super) fn repaint_all(ctx: &egui::Context) {
 
 /// A window that draws by itself just did.
 fn drawn(ctx: &egui::Context) {
-    let next = Rounds::of(ctx).lock().unwrap().drawn(ctx.viewport_id());
+    let next = Rounds::of(ctx)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .drawn(ctx.viewport_id());
     for id in next {
         ctx.request_repaint_of(id);
     }
@@ -183,7 +190,7 @@ pub(super) fn stream_texture(
     id: &str,
 ) -> Option<TextureHandle> {
     let (gen_id, img) = media?.video_of(id.parse().ok()?)?;
-    let mut videos = videos.lock().unwrap();
+    let mut videos = videos.lock().unwrap_or_else(PoisonError::into_inner);
     let mut slot = videos.remove(id);
     let tex = upload(ctx, &mut slot, "screen", gen_id, &img);
     if let Some(slot) = slot {
@@ -415,7 +422,10 @@ struct PipFace {
 
 impl PipFace {
     fn tell(&self, ctx: &egui::Context, e: Event) {
-        self.outside.lock().unwrap().push(e);
+        self.outside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(e);
         ctx.request_repaint_of(ViewportId::ROOT);
     }
 
@@ -813,7 +823,8 @@ impl Gui {
     /// brings the main window back too if it is away; touch one and the
     /// remote works on it.
     pub(super) fn pip_windows(&mut self, ctx: &egui::Context) {
-        let happened = std::mem::take(&mut *self.outside.lock().unwrap());
+        let happened =
+            std::mem::take(&mut *self.outside.lock().unwrap_or_else(PoisonError::into_inner));
         for e in happened {
             if matches!(e, Event::Back(_)) && self.out_of_sight(ctx) {
                 match self.app_window {
@@ -832,14 +843,20 @@ impl Gui {
             }
             p.tuning.is_some_and(|t| t.elapsed() < TUNING)
         });
-        self.videos.lock().unwrap().retain(|id, _| on(id));
+        self.videos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, _| on(id));
         let floating = self.floating(ctx);
         let mut own: Vec<ViewportId> = vec![];
         if floating {
             own.extend(self.pips.iter().map(|p| p.viewport()));
             own.push(remote_viewport());
         }
-        Rounds::of(ctx).lock().unwrap().windows = own;
+        Rounds::of(ctx)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .windows = own;
         if self.fullscreen {
             return;
         }
@@ -855,13 +872,16 @@ impl Gui {
         let ppp = ctx.pixels_per_point();
         for p in &self.pips {
             let name = self.pip_name(&p.id);
-            let full = self.videos.lock().unwrap().get(&p.id).map_or(
-                Vec2::new(1280.0, 720.0),
-                |(_, t)| {
+            let full = self
+                .videos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&p.id)
+                .map_or(Vec2::new(1280.0, 720.0), |(_, t)| {
                     let [w, h] = t.resolution();
                     Vec2::new(w.max(16) as f32, h.max(9) as f32)
-                },
-            ) / ppp;
+                })
+                / ppp;
             let ratio = full.x / full.y;
             let start_w = full.x.min(480.0);
             let min_w = full.x.min(200.0);
@@ -893,7 +913,7 @@ impl Gui {
             };
             if floating {
                 ctx.show_viewport_deferred(p.viewport(), builder, move |ui, _| {
-                    face.show(ui);
+                    super::survive(|| face.show(ui));
                     drawn(ui.ctx());
                 });
             } else {
@@ -981,21 +1001,26 @@ impl Gui {
             .with_active(false)
             .with_always_on_top();
         ctx.show_viewport_deferred(remote_viewport(), builder, move |ui, _| {
-            let ctx = ui.ctx().clone();
-            let shown = egui::CentralPanel::default_margins()
-                .frame(Frame::new().fill(Color32::from_rgb(38, 38, 41)))
-                .show(ui, |ui| face(ui, look));
-            let (press, grip) = shown.inner;
-            if grip.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if press != Press::default() {
-                outside.lock().unwrap().push(Event::Pressed(press));
-                ctx.request_repaint_of(ViewportId::ROOT);
-            }
-            #[cfg(test)]
-            REMOTE_DRAWN.fetch_add(1, Ordering::Relaxed);
-            drawn(&ctx);
+            super::survive(|| {
+                let ctx = ui.ctx().clone();
+                let shown = egui::CentralPanel::default_margins()
+                    .frame(Frame::new().fill(Color32::from_rgb(38, 38, 41)))
+                    .show(ui, |ui| face(ui, look));
+                let (press, grip) = shown.inner;
+                if grip.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+                if press != Press::default() {
+                    outside
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(Event::Pressed(press));
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                }
+                #[cfg(test)]
+                REMOTE_DRAWN.fetch_add(1, Ordering::Relaxed);
+                drawn(&ctx);
+            });
         });
         // Its place and its round shape, once the window is there.
         match self.remote_window {
@@ -1034,17 +1059,22 @@ impl Gui {
             .with_always_on_top();
         let id = ViewportId::from_hash_of("zc-stats");
         ctx.show_viewport_deferred(id, builder, move |ui, _| {
-            if ui.input(|i| i.viewport().close_requested()) {
-                outside.lock().unwrap().push(Event::StatsClosed);
-                ui.ctx().request_repaint_of(ViewportId::ROOT);
-            }
-            egui::CentralPanel::default_margins()
-                .frame(Frame::new().fill(theme::DIALOG).inner_margin(12.0))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| stats_body(ui, &stats));
-                });
+            super::survive(|| {
+                if ui.input(|i| i.viewport().close_requested()) {
+                    outside
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(Event::StatsClosed);
+                    ui.ctx().request_repaint_of(ViewportId::ROOT);
+                }
+                egui::CentralPanel::default_margins()
+                    .frame(Frame::new().fill(theme::DIALOG).inner_margin(12.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| stats_body(ui, &stats));
+                    });
+            });
         });
         ctx.request_repaint_of(id);
     }
@@ -1233,10 +1263,13 @@ mod tests {
         assert!(!pass(&ctx, &mut gui, false), "the window is there");
         assert!(pass(&ctx, &mut gui, true));
         // OFF closes the pop-out, and the remote goes with it.
-        gui.outside.lock().unwrap().push(Event::Pressed(Press {
-            power: true,
-            ..Default::default()
-        }));
+        gui.outside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Event::Pressed(Press {
+                power: true,
+                ..Default::default()
+            }));
         pass(&ctx, &mut gui, true);
         assert!(gui.pips.is_empty() && gui.tv_off);
         assert!(!pass(&ctx, &mut gui, true));
@@ -1251,7 +1284,10 @@ mod tests {
         gui.pips = vec!["alice-id".into(), "bob-id".into()];
         let (alice, bob) = (gui.pips[0].key, gui.pips[1].key);
         assert_eq!(gui.marked_pip(), Some(bob), "the newest to begin with");
-        gui.outside.lock().unwrap().push(Event::Touched(alice));
+        gui.outside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Event::Touched(alice));
         pass(&ctx, &mut gui, true);
         assert_eq!(gui.marked_pip(), Some(alice));
 
@@ -1261,7 +1297,10 @@ mod tests {
             channel: 1,
             ..Default::default()
         };
-        gui.outside.lock().unwrap().push(Event::Pressed(up));
+        gui.outside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Event::Pressed(up));
         pass(&ctx, &mut gui, true);
         assert_eq!(gui.last_command.as_deref(), Some("/watch cago-id"));
         let now: Vec<_> = gui.pips.iter().map(|p| (p.key, p.id.as_str())).collect();
@@ -1299,6 +1338,114 @@ mod tests {
         assert!(r.pictures().contains(&id(1)));
         // Nothing outside: nothing to do.
         assert!(Rounds::default().pictures().is_empty());
+    }
+
+    /// Looks for crashes in real windows: pop-outs open, close and change
+    /// size while the main window is minimised, hidden and brought back.
+    /// ZC_HUNT_SECS: how long.
+    #[test]
+    #[ignore]
+    fn windows_coming_and_going_bring_nothing_down() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        struct App {
+            gui: Gui,
+            began: Instant,
+            next: Instant,
+            steps: u32,
+            secs: f32,
+            window: Option<tray::WindowId>,
+        }
+        impl eframe::App for App {
+            fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+                ctx.request_repaint();
+                if self.window.is_none() {
+                    self.window = tray::own_window("ZeroCukru window hunt");
+                    self.gui.app_window = self.window;
+                }
+                let Some(window) = self.window else { return };
+                if Instant::now() < self.next {
+                    return;
+                }
+                let n = self.steps;
+                self.steps += 1;
+                // Uneven steps, so they fall anywhere in a frame.
+                let wait = 7 + u64::from(n.wrapping_mul(2_654_435_761) >> 24);
+                self.next = Instant::now() + Duration::from_millis(wait);
+                let size = [
+                    320 + (n as usize * 97) % 1600,
+                    180 + (n as usize * 53) % 900,
+                ];
+                let img = egui::ColorImage::filled(size, Color32::from_rgb(n as u8, 90, 160));
+                self.gui.test_video = Some(ctx.load_texture("t", img, Default::default()));
+                match n % 11 {
+                    0 | 5 => self.gui.pips = vec!["alice-id".into(), "bob-id".into()],
+                    1 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                    2 => self.gui.pips.push("cago-id".into()),
+                    3 => drop(self.gui.pips.pop()),
+                    4 => ctx.send_viewport_cmd(ViewportCommand::Minimized(false)),
+                    6 => tray::hide(window),
+                    7 => self.gui.pips.clear(),
+                    8 => tray::show(window),
+                    9 => ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                        300.0 + (n % 700) as f32,
+                        200.0 + (n % 500) as f32,
+                    ))),
+                    _ => {
+                        if let Some(p) = self.gui.pips.first() {
+                            let back = Event::Back(p.key);
+                            self.gui
+                                .outside
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push(back);
+                        }
+                    }
+                }
+                if self.began.elapsed().as_secs_f32() > self.secs {
+                    println!("{} steps, nothing fell over", self.steps);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                let ctx = ui.ctx().clone();
+                self.gui.pip_windows(&ctx);
+                self.gui.floating_remote(&ctx);
+            }
+        }
+        let secs = std::env::var("ZC_HUNT_SECS").map_or(20.0, |s| s.parse().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([600.0, 400.0]),
+            event_loop_builder: Some(Box::new(|b| {
+                b.with_any_thread(true);
+            })),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "ZeroCukru window hunt",
+            options,
+            Box::new(move |cc| {
+                let ctx = cc.egui_ctx.clone();
+                let mut gui = gui(&data, &ctx);
+                gui.snapshot.watches = watched(&["alice", "bob", "cago"]);
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(16));
+                        repaint_all(&ctx);
+                    }
+                });
+                Ok(Box::new(App {
+                    gui,
+                    began: Instant::now(),
+                    next: Instant::now(),
+                    steps: 0,
+                    secs,
+                    window: None,
+                }))
+            }),
+        )
+        .unwrap();
     }
 
     /// Real windows: pop-outs stay smooth with the main window minimised,
@@ -1383,7 +1530,11 @@ mod tests {
                     // A double-click on Bob's: the window is back and the
                     // remote goes, though Alice's is still out.
                     let bob = self.gui.pips[1].key;
-                    self.gui.outside.lock().unwrap().push(Event::Back(bob));
+                    self.gui
+                        .outside
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(Event::Back(bob));
                 } else if self.step == 5 && t > 11.0 {
                     self.step = 6;
                     assert!(tray::shown(self.window), "still in the tray");

@@ -15,6 +15,7 @@
 //! make it end-to-end encrypted. Voice and radio use unreliable datagrams.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -319,7 +320,13 @@ impl Node {
 
     /// Our current address, serialized for invites.
     pub fn addr_bytes(&self) -> Vec<u8> {
-        if let Some(a) = self.shared.advertised.lock().unwrap().clone() {
+        if let Some(a) = self
+            .shared
+            .advertised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
             return a;
         }
         postcard::to_allocvec(&self.router.endpoint().addr()).expect("address always serializes")
@@ -329,49 +336,84 @@ impl Node {
     /// instead of our own, so a link emulator can sit between two nodes.
     #[doc(hidden)]
     pub fn advertise_instead(&self, addr: Option<Vec<u8>>) {
-        *self.shared.advertised.lock().unwrap() = addr;
+        *self
+            .shared
+            .advertised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = addr;
     }
 
     /// Voice and video go to `sink` from now on, not to the media queue.
     pub fn set_media_sink(&self, sink: Arc<dyn MediaSink>) {
-        *self.shared.sink.write().unwrap() = Some(sink);
+        *self
+            .shared
+            .sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
     pub fn allow(&self, peer: PeerId) {
-        self.shared.allow.write().unwrap().insert(peer);
+        self.shared
+            .allow
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer);
     }
 
     /// Removes a peer and drops any open connection to it.
     pub fn disallow(&self, peer: PeerId) {
-        self.shared.allow.write().unwrap().remove(&peer);
-        if let Some(conn) = self.shared.conns.lock().unwrap().remove(&peer) {
+        self.shared
+            .allow
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&peer);
+        if let Some(conn) = self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&peer)
+        {
             conn.close(1u32.into(), b"removed");
         }
     }
 
     pub fn is_allowed(&self, peer: &PeerId) -> bool {
-        self.shared.allow.read().unwrap().contains(peer)
+        self.shared
+            .allow
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(peer)
     }
 
     async fn connection(&self, peer: PeerId, addr: Option<EndpointAddr>) -> Result<Connection> {
         if !self.is_allowed(&peer) {
             return Err(Error::NotAllowed);
         }
-        if let Some(c) = self.shared.conns.lock().unwrap().get(&peer)
+        if let Some(c) = self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
             && c.close_reason().is_none()
         {
             return Ok(c.clone());
         }
         let addr = match addr {
             Some(a) => {
-                self.shared.addrs.lock().unwrap().insert(peer, a.clone());
+                self.shared
+                    .addrs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(peer, a.clone());
                 a
             }
             None => self
                 .shared
                 .addrs
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&peer)
                 .cloned()
                 .unwrap_or_else(|| {
@@ -384,7 +426,11 @@ impl Node {
             .connect(addr, MAIN_ALPN)
             .await
             .map_err(connect_err)?;
-        self.shared.conns.lock().unwrap().insert(peer, conn.clone());
+        self.shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, conn.clone());
         tokio::spawn(datagram_loop(
             conn.clone(),
             peer,
@@ -404,7 +450,11 @@ impl Node {
     /// Remembers where a peer can be reached, for later connections.
     pub fn remember_addr(&self, peer: PeerId, addr: &[u8]) {
         if let Ok(a) = decode_addr(addr) {
-            self.shared.addrs.lock().unwrap().insert(peer, a);
+            self.shared
+                .addrs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(peer, a);
         }
     }
 
@@ -427,7 +477,11 @@ impl Node {
     /// Bytes sent and received on each open connection so far (UDP level,
     /// headers included). Totals restart when a connection does.
     pub fn traffic(&self) -> Vec<(PeerId, u64, u64)> {
-        let conns = self.shared.conns.lock().unwrap();
+        let conns = self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         conns
             .iter()
             .filter(|(_, c)| c.close_reason().is_none())
@@ -478,7 +532,7 @@ impl Node {
         self.shared
             .conns
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(peer)
             .filter(|c| c.close_reason().is_none())
             .cloned()
@@ -489,13 +543,23 @@ impl Node {
         if self.open_connection(&peer).is_some() || !self.is_allowed(&peer) {
             return;
         }
-        if !self.shared.dialing.lock().unwrap().insert(peer) {
+        if !self
+            .shared
+            .dialing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer)
+        {
             return;
         }
         let node = self.clone();
         self.rt.spawn(async move {
             let _ = node.connection(peer, None).await;
-            node.shared.dialing.lock().unwrap().remove(&peer);
+            node.shared
+                .dialing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&peer);
         });
     }
 
@@ -613,7 +677,11 @@ impl Node {
     pub async fn shutdown(&self) {
         // The sink usually holds a clone of this node: let go of it, or the
         // endpoint (and its port) would never be freed.
-        self.shared.sink.write().unwrap().take();
+        self.shared
+            .sink
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let _ = self.router.shutdown().await;
     }
 }
@@ -630,7 +698,11 @@ fn decode_addr(bytes: &[u8]) -> Result<EndpointAddr> {
 }
 
 fn sink_of(shared: &Shared) -> Option<Arc<dyn MediaSink>> {
-    shared.sink.read().unwrap().clone()
+    shared
+        .sink
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 async fn datagram_loop(
@@ -712,11 +784,21 @@ impl std::fmt::Debug for Shared {
 impl ProtocolHandler for MainProtocol {
     async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
         let peer = peer_of(conn.remote_id());
-        if !self.shared.allow.read().unwrap().contains(&peer) {
+        if !self
+            .shared
+            .allow
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&peer)
+        {
             conn.close(2u32.into(), b"not allowed");
             return Ok(());
         }
-        self.shared.conns.lock().unwrap().insert(peer, conn.clone());
+        self.shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, conn.clone());
         tokio::spawn(datagram_loop(
             conn.clone(),
             peer,

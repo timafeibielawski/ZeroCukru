@@ -728,6 +728,28 @@ impl Gui {
             }
         });
         note(ui, "Updates install by themselves in the background.");
+        // Looked up once a while: this is drawn many times a second.
+        let id = egui::Id::unique("settings-crashes");
+        let time = ui.input(|i| i.time);
+        let known: Option<(f64, bool)> = ui.ctx().data(|d| d.get_temp(id));
+        let there = match known {
+            Some((at, there)) if time - at < 5.0 => there,
+            _ => {
+                let there = zerocukru::crash::report().is_some();
+                ui.ctx().data_mut(|d| d.insert_temp(id, (time, there)));
+                there
+            }
+        };
+        if there
+            && link(ui, "copy crash report").clicked()
+            && let Some(text) = zerocukru::crash::report()
+        {
+            ui.ctx().copy_text(text);
+            self.note(
+                "Crash report copied. Paste it to whoever helps.".into(),
+                false,
+            );
+        }
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {

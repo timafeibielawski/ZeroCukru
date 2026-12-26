@@ -443,3 +443,78 @@ mod tests {
         assert!(shaky.target() >= 5, "{}", shaky.target());
     }
 }
+
+/// Looks for crashes: sound that arrives lost, late, twice, cut or damaged.
+#[cfg(test)]
+mod crash_hunt {
+    use super::*;
+    use crate::opus::{Encoder, FRAME, Mode};
+
+    #[test]
+    fn takes_any_packet() {
+        let secs = std::env::var("ZC_HUNT_SECS").map_or(1, |s| s.parse().unwrap());
+        let until = Instant::now() + std::time::Duration::from_secs(secs);
+        let clips: Vec<Vec<Vec<u8>>> = [(Mode::Voice, 1), (Mode::Music, 2)]
+            .into_iter()
+            .map(|(mode, ch)| {
+                let mut e = Encoder::new(mode, ch, 64_000).unwrap();
+                e.set_fec(true, 20);
+                e.set_dred(20);
+                (0..100usize)
+                    .map(|f| {
+                        let pcm: Vec<f32> = (0..FRAME * ch)
+                            .map(|i| ((f * FRAME * ch + i) as f32 * 0.05).sin() * 0.4)
+                            .collect();
+                        e.encode(&pcm).unwrap()
+                    })
+                    .collect()
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for n in 0..4u64 {
+                let clips = &clips;
+                s.spawn(move || {
+                    let mut x = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let mut r = move |n: usize| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        (x % n as u64) as usize
+                    };
+                    let mut rounds = 0;
+                    while Instant::now() < until {
+                        let mut j = JitterBuffer::new().unwrap();
+                        let mut seq = [0, 5, u32::MAX - 20][r(3)];
+                        for _ in 0..200 {
+                            let clip = &clips[r(2)];
+                            seq = match r(30) {
+                                0 => r(usize::from(u16::MAX)) as u32,
+                                1 => seq.wrapping_sub(r(9) as u32),
+                                2 => seq.wrapping_add(r(40) as u32),
+                                _ => seq.wrapping_add(1),
+                            };
+                            let mut p = clip[r(clip.len())].clone();
+                            match r(8) {
+                                0 => p.truncate(r(p.len() + 1)),
+                                1 if !p.is_empty() => {
+                                    let at = r(p.len());
+                                    p[at] ^= 1 << r(8);
+                                }
+                                2 => p = (0..r(1300)).map(|_| r(256) as u8).collect(),
+                                _ => {}
+                            }
+                            j.push(seq, p);
+                            for _ in 0..r(3) {
+                                if let Some(pcm) = j.pull() {
+                                    assert_eq!(pcm.len(), FRAME * 2);
+                                }
+                            }
+                        }
+                        rounds += 1;
+                    }
+                    println!("{n}: {rounds} rounds");
+                });
+            }
+        });
+    }
+}

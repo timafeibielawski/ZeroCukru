@@ -63,12 +63,16 @@ impl CameraCapture {
     /// The newest frame, waiting up to `timeout` for one. An error means the
     /// camera has stopped for good.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<Frame>, String> {
-        let state = self.slot.state.lock().unwrap();
+        let state = self
+            .slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut state, _) = self
             .slot
             .cv
             .wait_timeout_while(state, timeout, |s| s.0.is_none() && s.1.is_none())
-            .unwrap();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match (state.0.take(), &state.1) {
             (Some(f), _) => Ok(Some(f)),
             (None, Some(why)) => Err(why.clone()),
@@ -192,7 +196,10 @@ fn run(index: u32, slot: &Slot, stop: &AtomicBool, ready: mpsc::Sender<Result<()
         Ok(reader) => {
             let _ = ready.send(Ok(()));
             if let Err(why) = read(&reader, slot, stop) {
-                slot.state.lock().unwrap().1 = Some(why);
+                slot.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1 = Some(why);
                 slot.cv.notify_all();
             }
         }
@@ -307,7 +314,10 @@ fn read(reader: &IMFSourceReader, slot: &Slot, stop: &AtomicBool) -> Result<(), 
             data
         };
         let data = data.ok_or("camera stopped: it sent a short picture")?;
-        slot.state.lock().unwrap().0 = Some(Frame {
+        slot.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0 = Some(Frame {
             width,
             height,
             data,

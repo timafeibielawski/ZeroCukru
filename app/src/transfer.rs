@@ -15,6 +15,7 @@
 //! [`FileMsg::Piece`] the piece's bytes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -110,7 +111,7 @@ impl Bucket {
     fn try_take(&self, n: usize, rate: Option<f64>) -> bool {
         let Some(rate) = rate else { return true };
         let cap = rate.max(PIECE as f64);
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let (tokens, at) = b.get_or_insert((cap, now));
         *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * rate).min(cap);
@@ -203,13 +204,19 @@ impl Transfers {
     }
 
     pub fn downloading(&self, id: FileId) -> bool {
-        self.downloads.lock().unwrap().contains_key(&id)
+        self.downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
     }
 
     /// Starts (or resumes) a download; a second call for one that is going
     /// just adds members to ask.
     pub fn download(self: &Arc<Self>, d: Download) {
-        let mut map = self.downloads.lock().unwrap();
+        let mut map = self
+            .downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = map.get(&d.id) {
             let _ = tx.send(DlEvent::Candidates(d.candidates));
             return;
@@ -221,7 +228,10 @@ impl Transfers {
         tokio::spawn(async move {
             let id = d.id;
             let result = me.run(d, rx).await;
-            me.downloads.lock().unwrap().remove(&id);
+            me.downloads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
             let _ = me.internal.send(Internal::FileReceived {
                 id,
                 result: result.map_err(|e| e.to_string()),
@@ -323,7 +333,12 @@ impl Transfers {
                 return;
             };
             let route = |id: [u8; 32], ev: DlEvent| {
-                if let Some(tx) = me.downloads.lock().unwrap().get(&FileId(id)) {
+                if let Some(tx) = me
+                    .downloads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&FileId(id))
+                {
                     let _ = tx.send(ev);
                 }
             };

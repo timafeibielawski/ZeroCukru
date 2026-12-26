@@ -14,6 +14,7 @@ pub mod theme;
 mod when;
 
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use eframe::egui::{
@@ -322,6 +323,9 @@ pub struct Gui {
     /// A picture standing in for a watched stream, for screenshots.
     #[cfg(test)]
     test_video: Option<TextureHandle>,
+    /// The next frame fails halfway.
+    #[cfg(test)]
+    fail_next: bool,
     /// The video file in the player (id), to start it over on Stop.
     file_video_id: Option<String>,
     /// The next video opened waits at its first frame.
@@ -586,6 +590,8 @@ impl Gui {
             notified: Default::default(),
             #[cfg(test)]
             test_video: None,
+            #[cfg(test)]
+            fail_next: false,
             file_video_id: None,
             video_rewound: false,
             audio_id: None,
@@ -1034,7 +1040,10 @@ impl Gui {
         self.media = None;
         self.dialog = None;
         self.status = None;
-        self.videos.lock().unwrap().clear();
+        self.videos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.pips.clear();
         self.tv = None;
         self.preview_tex.clear();
@@ -3028,25 +3037,7 @@ impl Gui {
         let ui = &mut ui;
         let mut press = remote::Press::default();
         ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-            ui.painter().circle_filled(
-                dot.center(),
-                6.0,
-                if live {
-                    theme::ACCENT_HOT
-                } else {
-                    theme::QUIET
-                },
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&title)
-                        .family(theme::serif())
-                        .size(20.0)
-                        .color(theme::HEADING),
-                )
-                .truncate(),
-            );
+            // The keys first: a long name gets what they leave.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let key = self.player_keys_top(ui, &mut press);
                 if let Some(v) = viewers {
@@ -3059,6 +3050,27 @@ impl Gui {
                     );
                     theme::viewer_eye(ui, 14.0).on_hover_text(watching_count(v));
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        6.0,
+                        if live {
+                            theme::ACCENT_HOT
+                        } else {
+                            theme::QUIET
+                        },
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&title)
+                                .family(theme::serif())
+                                .size(20.0)
+                                .color(theme::HEADING),
+                        )
+                        .truncate(),
+                    );
+                });
             });
         });
         let line_y = ui.cursor().top() + 2.0;
@@ -3069,7 +3081,7 @@ impl Gui {
             egui::pos2(inner.left(), line_y + 8.0),
             egui::pos2(inner.right(), inner.bottom() - controls_h),
         );
-        let w = room.width().min(room.height() * 16.0 / 9.0);
+        let w = room.width().min(room.height() * 16.0 / 9.0).max(1.0);
         let video = Rect::from_min_size(
             egui::pos2(room.center().x - w / 2.0, room.top()),
             Vec2::new(w, w * 9.0 / 16.0),
@@ -6036,12 +6048,75 @@ impl Drop for Gui {
 impl eframe::App for Gui {
     /// Everything that has to go on while minimised, when `ui` isn't called.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.manage_window(ctx);
-        self.poll_update(ctx);
-        self.poll_backend(ctx);
+        let go = survive(|| {
+            self.manage_window(ctx);
+            self.poll_update(ctx);
+            self.poll_backend(ctx);
+        });
+        if go.is_none() {
+            self.recover(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if survive(|| self.whole_window(ui)).is_none() {
+            self.recover(ui.ctx());
+        }
+    }
+}
+
+/// When the window's code last failed.
+static FELL: std::sync::Mutex<Vec<std::time::Instant>> = std::sync::Mutex::new(vec![]);
+/// Failing this often within [`FELL_WITHIN`] is no accident: give up and let
+/// the guard start over.
+const FELL_MAX: usize = 8;
+const FELL_WITHIN: Duration = Duration::from_secs(20);
+
+/// Runs one frame of a window. A failure in it costs that frame, not the
+/// call and everything else in the app; `None` then. (Written down by
+/// [`zerocukru::crash`].)
+fn survive<R>(frame: impl FnOnce() -> R) -> Option<R> {
+    let failed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(frame)) {
+        Ok(r) => return Some(r),
+        Err(e) => e,
+    };
+    let mut fell = FELL.lock().unwrap_or_else(PoisonError::into_inner);
+    fell.retain(|t| t.elapsed() < FELL_WITHIN);
+    fell.push(std::time::Instant::now());
+    let often = fell.len() >= FELL_MAX;
+    drop(fell);
+    // Tests are to see their failures.
+    #[cfg(test)]
+    let often = often || !tests::SURVIVE.get();
+    if often {
+        std::panic::resume_unwind(failed);
+    }
+    None
+}
+
+impl Gui {
+    /// After a failed frame: closes what was opened on top, as that is the
+    /// likely cause, and on a second failure soon after also the pop-outs
+    /// and pictures.
+    fn recover(&mut self, ctx: &egui::Context) {
+        self.dialog = None;
+        self.lightbox = None;
+        self.diagnostics = false;
+        self.tab = Tab::Chat;
+        if FELL.lock().unwrap_or_else(PoisonError::into_inner).len() > 1 {
+            self.pips.clear();
+            self.thumbs.clear();
+            self.thumb_order.clear();
+            self.fullscreen = false;
+        }
+        self.note(
+            "Something went wrong there, but ZeroCukru kept going.".into(),
+            true,
+        );
+        ctx.request_repaint();
+    }
+
+    fn whole_window(&mut self, ui: &mut egui::Ui) {
         self.poll_pickers(&ui.ctx().clone());
         if !self.fullscreen {
             let rect = ui.max_rect();
@@ -6072,6 +6147,8 @@ impl eframe::App for Gui {
                 self.video_preview_window(&ctx);
                 self.poll_audio();
                 self.main_layout(ui);
+                #[cfg(test)]
+                assert!(!std::mem::take(&mut self.fail_next), "asked to fail");
                 self.dialogs(&ctx);
                 self.crop_ui(&ctx);
                 self.toast_ui(&ctx);
@@ -6512,6 +6589,53 @@ fn stats_body(ui: &mut egui::Ui, st: &zerocukru::stats::Stats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Failed frames are survived, as outside tests.
+        pub(super) static SURVIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_failed_frame_is_not_the_end() {
+        SURVIVE.set(true);
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        theme::apply(&ctx);
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.tab = Tab::Settings;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut pass = |gui: &mut Gui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                eframe::App::ui(gui, ui, &mut frame)
+            });
+            out.textures_delta.clear();
+            out.shapes.len()
+        };
+        let whole = pass(&mut gui);
+        assert!(whole > 10);
+        gui.fail_next = true;
+        pass(&mut gui);
+        assert!(gui.tab == Tab::Chat, "what was open is closed");
+        assert!(gui.status.as_ref().is_some_and(|s| s.1), "it says so");
+        assert!(pass(&mut gui) > 10, "drawn again");
+        // Again and again: that is for the guard.
+        let gave_up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..FELL_MAX {
+                gui.fail_next = true;
+                pass(&mut gui);
+            }
+        }));
+        FELL.lock().unwrap().clear();
+        assert!(gave_up.is_err());
+    }
     use zerocukru::app::{GroupView, RadioView};
 
     #[test]
@@ -6791,7 +6915,7 @@ mod tests {
                 if !self.settings || std::env::var("ZC_SHOT_MENU").is_err() {
                     return;
                 }
-                let at = *MIC_MENU_AT.lock().unwrap();
+                let at = *MIC_MENU_AT.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(pos) = at
                     && (20..=22).contains(&self.frames)
                 {
@@ -8011,5 +8135,329 @@ mod tests {
             hits.iter().any(|h| h.starts_with("/watch")),
             "no click reached Watch (right panel {right:?}, power key {area:?})"
         );
+    }
+}
+
+/// Looks for crashes: random people, streams, texts, window sizes, clicks
+/// and keys on the whole window.
+#[cfg(test)]
+mod crash_hunt {
+    use super::tests::member;
+    use super::*;
+    use zerocukru::app::{ChannelView, FileState, FileView, GroupView};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn yes(&mut self, percent: usize) -> bool {
+            self.below(100) < percent
+        }
+        fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+            &of[self.below(of.len())]
+        }
+    }
+
+    const TEXTS: [&str; 16] = [
+        "",
+        " ",
+        "hi",
+        "эра вайба",
+        "👨‍👩‍👧‍👦🇵🇱🏴󠁧󠁢󠁥󠁮󠁧󠁿",
+        "\u{202E}drawkcab\u{202C}",
+        "ゼロツクル",
+        "a\u{300}\u{301}\u{302}\u{303}\u{304}\u{305}",
+        "[label](https://example.com/я) [x](http://) [](",
+        "https://youtu.be/p0AbgaYpLTA, (www.a.co) http://[::1]/ж",
+        "[[[[](((](http",
+        "«[ж](https://ж.рф)»",
+        "```\ncode\n```\n\n\n",
+        "\u{0}\u{7}\t\u{FEFF}\u{200B}",
+        "שלום مرحبا",
+        "|| spoiler || *b* _i_ ~s~ `c` ** __",
+    ];
+
+    fn text(r: &mut Rng) -> String {
+        let one = r.pick(&TEXTS).to_string();
+        match r.below(12) {
+            0 => one.repeat(120),
+            1 => format!("{one}{}", r.pick(&TEXTS)),
+            2 => "W".repeat(r.below(900)),
+            _ => one,
+        }
+    }
+
+    fn snapshot(r: &mut Rng) -> Snapshot {
+        let mut members = vec![member("tim", true)];
+        for i in 0..r.below(7) {
+            let mut m = member(&format!("m{i}"), false);
+            m.name = text(r);
+            m.online = r.yes(60);
+            m.in_voice = r.yes(60);
+            m.admin = r.yes(30);
+            m.listening = r.yes(20);
+            let base = m.streams[0].clone();
+            m.streams = (0..r.below(4) as u8)
+                .map(|n| {
+                    let mut s = base.clone();
+                    if n > 0 {
+                        s.id = format!("m{i}-id/{n}");
+                    }
+                    s.slot = n;
+                    s.name = r.yes(70).then(|| text(r));
+                    s.viewers = r.below(4) as _;
+                    s
+                })
+                .collect();
+            members.push(m);
+        }
+        if r.yes(30) {
+            let s = member("x", false).streams.remove(0);
+            members[0].streams = vec![s];
+        }
+        let live: Vec<(String, String)> = members
+            .iter()
+            .filter(|m| !m.me)
+            .flat_map(|m| m.streams.iter().map(|s| (m.name.clone(), s.id.clone())))
+            .collect();
+        let watches: Vec<_> = live.iter().filter(|_| r.yes(40)).cloned().collect();
+        let sharing = if r.yes(50) {
+            members[0].streams.clone()
+        } else {
+            vec![]
+        };
+        let channels = (0..r.below(6))
+            .map(|i| ChannelView {
+                name: text(r),
+                number: i as _,
+                current: i == 0,
+            })
+            .collect();
+        let messages = (0..r.below(25))
+            .map(|i| MessageView {
+                id: format!("{:064x}", i),
+                author_id: format!("m{}-id", r.below(4)),
+                edited: r.yes(20),
+                author: text(r),
+                mine: r.yes(40),
+                text: text(r),
+                file: r.yes(30).then(|| FileView {
+                    id: format!("{:064x}", r.below(9)),
+                    name: format!(
+                        "{}{}",
+                        text(r),
+                        r.pick(&[".png", ".mov", ".mp3", ".gif", "", ".зип"])
+                    ),
+                    state: if r.yes(50) {
+                        FileState::Ready
+                    } else {
+                        FileState::Available
+                    },
+                }),
+                sent_unix: *r.pick(&[
+                    0,
+                    1,
+                    zerocukru::app::now(),
+                    u64::MAX,
+                    i64::MAX as u64,
+                    4_000_000_000,
+                ]),
+                archived: r.yes(20),
+            })
+            .collect();
+        let groups: Vec<_> = (0..r.below(4))
+            .map(|_| GroupView {
+                name: text(r),
+                members: r.below(9),
+            })
+            .collect();
+        Snapshot {
+            me: text(r),
+            current: (!groups.is_empty()).then(|| r.below(groups.len())),
+            groups,
+            members,
+            watching: watches.first().cloned(),
+            watches,
+            sharing,
+            channels,
+            messages,
+            in_call: r.yes(60),
+            admin: r.yes(50),
+            creator: r.yes(50),
+            ..Default::default()
+        }
+    }
+
+    fn hunt(seed: u64, steps: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let img = egui::ColorImage::filled([64, 36], Color32::RED);
+        gui.test_video = Some(ctx.load_texture("t", img, TextureOptions::LINEAR));
+        let mut size = Vec2::new(1000.0, 1000.0);
+        let mut at = egui::Pos2::new(500.0, 500.0);
+        let mut time = 0.0;
+        for step in 0..steps {
+            if step % 12 == 0 {
+                gui.snapshot = snapshot(&mut r);
+            }
+            if r.yes(4) {
+                // Below the smallest window egui's own checks, which only
+                // test builds have, object to what doesn't fit.
+                let sizes = [
+                    MIN_SIZE.into(),
+                    Vec2::new(3840.0, 2160.0),
+                    Vec2::new(1920.0, 1040.0),
+                    Vec2::new(1100.0, 1900.0),
+                    Vec2::new(300.0, 200.0),
+                    Vec2::new(1.0, 1.0),
+                    Vec2::ZERO,
+                ];
+                let any = if cfg!(debug_assertions) {
+                    4
+                } else {
+                    sizes.len()
+                };
+                size = sizes[r.below(any)];
+            }
+            match r.below(60) {
+                0 => gui.fullscreen = !gui.fullscreen,
+                1 => gui.show_osd(text(&mut r)),
+                2 => gui.input = text(&mut r),
+                3 => {
+                    gui.dialog = Some(Dialog::Confirm {
+                        title: "t",
+                        text: text(&mut r),
+                        command: "/x".into(),
+                        button: "b",
+                    })
+                }
+                4 => gui.dialog = Some(Dialog::Ticket(text(&mut r))),
+                5 => gui.dialog = None,
+                6 => {
+                    let n = r.below(4);
+                    let ids: Vec<String> = gui
+                        .snapshot
+                        .watches
+                        .iter()
+                        .take(n)
+                        .map(|w| w.1.clone())
+                        .collect();
+                    gui.pips = ids.iter().map(|i| i.as_str().into()).collect();
+                }
+                7 => gui.diagnostics = !gui.diagnostics,
+                8 => gui.tv = gui.snapshot.watches.last().map(|w| w.1.clone()),
+                9 => gui.tv_off = !gui.tv_off,
+                10 => gui.lightbox = Some(format!("{:064x}", r.below(9))),
+                11 => {
+                    let one = gui
+                        .snapshot
+                        .messages
+                        .first()
+                        .map(|m| (m.id.clone(), m.text.clone()));
+                    gui.editing = one.map(|(id, t)| (id, t, true));
+                }
+                // Settings are only looked at: their switches change the PC.
+                12 => gui.tab = Tab::Settings,
+                13 => gui.tab = Tab::Chat,
+                _ => {}
+            }
+            let mut events = vec![];
+            if r.yes(50) {
+                at = egui::pos2(
+                    r.below(size.x as usize + 40) as f32,
+                    r.below(size.y as usize + 40) as f32,
+                );
+                events.push(egui::Event::PointerMoved(at));
+            }
+            let button = *r.pick(&[
+                egui::PointerButton::Primary,
+                egui::PointerButton::Primary,
+                egui::PointerButton::Secondary,
+            ]);
+            let down = r.yes(50);
+            if gui.tab != Tab::Settings
+                && ctx.animate_bool(egui::Id::unique("settings-slide"), false) == 0.0
+            {
+                events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed: down,
+                    modifiers: Default::default(),
+                });
+                if r.yes(15) {
+                    events.push(egui::Event::Text(text(&mut r)));
+                }
+                if r.yes(15) {
+                    let key = *r.pick(&[
+                        egui::Key::Enter,
+                        egui::Key::Escape,
+                        egui::Key::Tab,
+                        egui::Key::Backspace,
+                        egui::Key::ArrowUp,
+                        egui::Key::ArrowLeft,
+                        egui::Key::A,
+                        egui::Key::X,
+                    ]);
+                    let modifiers = if r.yes(30) {
+                        egui::Modifiers::COMMAND
+                    } else {
+                        Default::default()
+                    };
+                    events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    });
+                }
+            }
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut gui, ui, &mut frame));
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(out.shapes, 1.0);
+        }
+    }
+
+    #[test]
+    fn nothing_random_brings_the_window_down() {
+        let (from, seeds, steps) = std::env::var("ZC_HUNT").ok().map_or((1, 4, 250), |v| {
+            let n: Vec<u64> = v.split(',').map(|n| n.parse().unwrap()).collect();
+            (n[0], n[1], n[2] as usize)
+        });
+        let bad: Vec<u64> = std::thread::scope(|s| {
+            let all: Vec<_> = (from..from + seeds)
+                .map(|n| (n, s.spawn(move || hunt(n, steps))))
+                .collect();
+            all.into_iter()
+                .filter_map(|(n, t)| t.join().is_err().then_some(n))
+                .collect()
+        });
+        assert!(bad.is_empty(), "crashed with seeds {bad:?}");
     }
 }

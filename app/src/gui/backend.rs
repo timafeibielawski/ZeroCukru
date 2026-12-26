@@ -109,11 +109,25 @@ pub fn spawn(ctx: egui::Context, args: Args) -> Handle {
     std::thread::Builder::new()
         .name("zerocukru-backend".into())
         .spawn(move || {
+            let began = std::time::Instant::now();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(run(ctx, args, rx, ui_tx));
+            let session = std::panic::AssertUnwindSafe(|| rt.block_on(run(ctx, args, rx, ui_tx)));
+            if std::panic::catch_unwind(session).is_err() && !cfg!(test) {
+                start_over(began.elapsed());
+            }
         })
         .expect("spawn backend thread");
     Handle { tx, rx: ui_rx }
+}
+
+/// The account's side is gone, and a window without it only looks alive:
+/// nothing arrives and nothing goes out. A fresh start is better.
+fn start_over(ran_for: Duration) -> ! {
+    // The guard does it, or else we do, but never in a loop.
+    if !zerocukru::guard::on() && ran_for > Duration::from_secs(60) {
+        let _ = zerocukru::update::relaunch(None, false);
+    }
+    std::process::exit(zerocukru::guard::FAILED);
 }
 
 struct Ui {

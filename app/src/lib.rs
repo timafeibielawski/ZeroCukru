@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod archive;
+pub mod crash;
 mod flight;
 pub mod guard;
 pub mod lan;

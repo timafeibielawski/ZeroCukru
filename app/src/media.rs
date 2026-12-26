@@ -8,6 +8,7 @@
 //! servers in the middle.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,7 +86,7 @@ fn encode_peer(peer: &[u8; 32]) -> String {
 }
 
 fn decode_peer(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 {
+    if value.len() != 64 || !value.is_ascii() {
         return None;
     }
     let mut peer = [0; 32];
@@ -392,7 +393,10 @@ impl Stream {
     }
 
     fn fps(&self) -> usize {
-        let mut t = self.frame_times.lock().unwrap();
+        let mut t = self
+            .frame_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         while t
             .front()
             .is_some_and(|f| f.elapsed() > Duration::from_secs(1))
@@ -493,7 +497,12 @@ impl MediaShared {
             c.decoded = v.decoded.load(Ordering::Relaxed);
             c.shown = v.shown.load(Ordering::Relaxed);
         }
-        for o in self.outs.lock().unwrap().iter() {
+        for o in self
+            .outs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             let s = &o.stats;
             c.out[o.slot as usize] = OutCounters {
                 captured: s.captured.load(Ordering::Relaxed),
@@ -502,10 +511,15 @@ impl MediaShared {
                 encoded: s.encoded.load(Ordering::Relaxed),
             };
         }
-        if let Some(m) = self.mixer.lock().unwrap().clone() {
-            c.voice = m.lock().unwrap().stats();
+        if let Some(m) = self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            c.voice = m.lock().unwrap_or_else(PoisonError::into_inner).stats();
         }
-        if let Some(a) = &*self.audio.lock().unwrap() {
+        if let Some(a) = &*self.audio.lock().unwrap_or_else(PoisonError::into_inner) {
             c.underruns = a.underruns.load(Ordering::Relaxed);
             c.overruns = a.overruns.load(Ordering::Relaxed);
         }
@@ -518,7 +532,10 @@ impl MediaShared {
         let now = Instant::now();
         let cur = self.counters();
         let (dt, prev) = {
-            let mut p = self.diag_prev.lock().unwrap();
+            let mut p = self
+                .diag_prev
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let (at, prev) = p.get_or_insert((now, cur));
             let dt = now.duration_since(*at).as_secs_f64();
             let out = (dt, *prev);
@@ -535,7 +552,12 @@ impl MediaShared {
             }
         };
         let mut out = vec![];
-        for o in self.outs.lock().unwrap().iter() {
+        for o in self
+            .outs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             let s = &o.stats;
             let (cur, prev) = (cur.out[o.slot as usize], prev.out[o.slot as usize]);
             let us = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -561,7 +583,10 @@ impl MediaShared {
             ));
             out.push((
                 "Your stream",
-                format!("Encoder: {}", s.encoder.lock().unwrap()),
+                format!(
+                    "Encoder: {}",
+                    s.encoder.lock().unwrap_or_else(PoisonError::into_inner)
+                ),
             ));
             let l = &o.link;
             let nominal = l.nominal.load(Ordering::Relaxed) as f64;
@@ -586,7 +611,10 @@ impl MediaShared {
             ));
         }
         if let Some(s) = self.first_stream()
-            && s.video.lock().unwrap().is_some()
+            && s.video
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
         {
             out.push((
                 "Watching",
@@ -607,7 +635,12 @@ impl MediaShared {
                 ),
             ));
         }
-        if self.mixer.lock().unwrap().is_some() {
+        if self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
             let (v, p) = (cur.voice, prev.voice);
             out.push((
                 "Voice",
@@ -623,11 +656,15 @@ impl MediaShared {
             let delay = self
                 .mixer
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone()
-                .map(|m| m.lock().unwrap().delay_ms())
+                .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner).delay_ms())
                 .unwrap_or(0);
-            let audio = self.audio.lock().unwrap().clone();
+            let audio = self
+                .audio
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             let enc = audio
                 .as_ref()
                 .map(|a| a.encode_us.load(Ordering::Relaxed))
@@ -670,7 +707,10 @@ impl MediaShared {
         let now = Instant::now();
         let cur = self.counters();
         let (dt, prev) = {
-            let mut p = self.stat_prev.lock().unwrap();
+            let mut p = self
+                .stat_prev
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let (at, prev) = p.get_or_insert((now, cur));
             let out = (now.duration_since(*at).as_secs_f64(), *prev);
             if out.0 >= 0.4 {
@@ -693,7 +733,10 @@ impl MediaShared {
         };
         let mut out = Stats::default();
         {
-            let mut h = self.stat_hist.lock().unwrap();
+            let mut h = self
+                .stat_hist
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             for (key, name) in names {
                 let Some(info) = self.node.link(&PeerId(*key)) else {
                     continue;
@@ -718,8 +761,17 @@ impl MediaShared {
                 .collect();
             out.totals = h.note_traffic(now, &conns);
         }
-        if let Some(m) = self.mixer.lock().unwrap().clone() {
-            for (k, j, delay) in m.lock().unwrap().track_stats() {
+        if let Some(m) = self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            for (k, j, delay) in m
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .track_stats()
+            {
                 out.speakers.push(SpeakerStat {
                     name: name_of(&k.peer),
                     loss: self.link(&k.peer).and_then(|l| l.loss),
@@ -731,9 +783,13 @@ impl MediaShared {
                 });
             }
         }
-        if let Some(a) = &*self.audio.lock().unwrap() {
+        if let Some(a) = &*self.audio.lock().unwrap_or_else(PoisonError::into_inner) {
             out.voice = MyVoice {
-                in_call: self.call_group.lock().unwrap().is_some(),
+                in_call: self
+                    .call_group
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some(),
                 level: a.mic_level(),
                 gate_open_pct: a.gate_open.load(Ordering::Relaxed) as f32 / 10.0,
                 tier: zc_voice::tune::Tier::from_index(a.tier.load(Ordering::Relaxed)).name(),
@@ -744,7 +800,12 @@ impl MediaShared {
                 worst_rtt_ms: a.net_rtt_ms.load(Ordering::Relaxed),
             };
         }
-        for o in self.outs.lock().unwrap().iter() {
+        for o in self
+            .outs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             let s = &o.stats;
             let (cur, prev) = (cur.out[o.slot as usize], prev.out[o.slot as usize]);
             let l = &o.link;
@@ -755,16 +816,24 @@ impl MediaShared {
                 height: s.height.load(Ordering::Relaxed),
                 fps: rate(cur.encoded, prev.encoded),
                 bitrate_mbit: nominal * l.rate.load(Ordering::Relaxed) as f64 / 1000.0 / 1e6,
-                encoder: s.encoder.lock().unwrap().clone(),
+                encoder: s
+                    .encoder
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
                 dropped_per_s: rate(cur.skipped, prev.skipped),
                 late_frames: l.late.load(Ordering::Relaxed),
                 limit_mbit: (limit > 0).then(|| nominal * limit as f64 / 1000.0 / 1e6),
                 draining: l.late.load(Ordering::Relaxed) > 0,
-                viewers: o.viewers.lock().unwrap().len(),
+                viewers: o
+                    .viewers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
             });
         }
         if let Some(s) = self.first_stream()
-            && let Some((_, img)) = &*s.video.lock().unwrap()
+            && let Some((_, img)) = &*s.video.lock().unwrap_or_else(PoisonError::into_inner)
         {
             out.stream_in = Some(StreamIn {
                 width: img.width,
@@ -782,7 +851,7 @@ impl MediaShared {
     fn set_loss(&self, peer: PeerId, permille: u16) {
         self.loss
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(peer.0, (permille, Instant::now()));
     }
 
@@ -796,7 +865,7 @@ impl MediaShared {
             loss: self
                 .loss
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(key)
                 .filter(|(_, at)| at.elapsed() < LOSS_STALE)
                 .map(|(v, _)| *v as f32 / 10.0),
@@ -805,21 +874,29 @@ impl MediaShared {
 
     /// The window registers how to wake itself when a video frame arrives.
     pub fn set_repaint(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.repaint.lock().unwrap() = Some(Box::new(f));
+        *self.repaint.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
     }
 
     fn repaint(&self) {
-        if let Some(f) = &*self.repaint.lock().unwrap() {
+        if let Some(f) = &*self.repaint.lock().unwrap_or_else(PoisonError::into_inner) {
             f();
         }
     }
 
     /// Voice loudness per member (by public key), for talk indicators.
     pub fn levels(&self) -> HashMap<[u8; 32], f32> {
-        let Some(mixer) = self.mixer.lock().unwrap().clone() else {
+        let Some(mixer) = self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
             return HashMap::new();
         };
-        let levels = mixer.lock().unwrap().levels();
+        let levels = mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .levels();
         levels
             .into_iter()
             .filter(|(k, _)| k.kind == TrackKind::Voice)
@@ -834,10 +911,18 @@ impl MediaShared {
 
     /// Loudness of a stream's sound (0 when silent or not watched).
     pub fn stream_level(&self, id: StreamId) -> f32 {
-        let Some(mixer) = self.mixer.lock().unwrap().clone() else {
+        let Some(mixer) = self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
             return 0.0;
         };
-        let levels = mixer.lock().unwrap().levels();
+        let levels = mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .levels();
         levels
             .into_iter()
             .filter(|(k, _)| *k == id.track())
@@ -848,7 +933,7 @@ impl MediaShared {
     pub fn mic_level(&self) -> f32 {
         self.audio
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|a| a.mic_level())
             .unwrap_or(0.0)
@@ -865,18 +950,26 @@ impl MediaShared {
 
     /// The microphone and speakers to use (`None`: Windows' default).
     pub fn devices(&self) -> zc_voice::DeviceChoice {
-        self.devices.lock().unwrap().clone()
+        self.devices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Takes effect when audio next opens; the app reopens it right away
     /// (`/voice restart`).
     pub fn set_devices(&self, choice: zc_voice::DeviceChoice) {
-        *self.devices.lock().unwrap() = choice;
+        *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = choice;
         self.save_prefs();
     }
 
     fn save_prefs(&self) {
-        let Some(path) = self.prefs.lock().unwrap().clone() else {
+        let Some(path) = self
+            .prefs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let d = self.devices();
@@ -901,7 +994,12 @@ impl MediaShared {
             "noise={}\necho={}\nauto_volume={}\nfocus={}\n",
             e.noise, e.echo, e.auto_volume, e.focus
         );
-        for (peer, volume) in self.peer_voice_volumes.lock().unwrap().iter() {
+        for (peer, volume) in self
+            .peer_voice_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             text += &format!("peer_{}={volume}\n", encode_peer(peer));
         }
         let _ = std::fs::write(path, text);
@@ -929,7 +1027,7 @@ impl MediaShared {
                     Some(("input", v)) if !v.is_empty() => d.input = Some(v.to_string()),
                     Some((k @ ("files_up" | "files_down" | "files_busy"), v)) => {
                         if let Ok(v) = v.parse::<u32>() {
-                            let mut s = self.speed.lock().unwrap();
+                            let mut s = self.speed.lock().unwrap_or_else(PoisonError::into_inner);
                             match k {
                                 "files_up" => s.up = v,
                                 "files_down" => s.down = v,
@@ -939,7 +1037,7 @@ impl MediaShared {
                     }
                     Some((k @ ("noise" | "echo" | "auto_volume" | "focus"), v)) => {
                         let on = v != "false";
-                        let mut e = self.effects.lock().unwrap();
+                        let mut e = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
                         match k {
                             "noise" => e.noise = on,
                             "echo" => e.echo = on,
@@ -948,35 +1046,38 @@ impl MediaShared {
                         }
                     }
                     Some(("files_slow", v)) => {
-                        self.speed.lock().unwrap().slow_when_busy = v == "true";
+                        self.speed
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .slow_when_busy = v == "true";
                     }
                     Some(("output", v)) if !v.is_empty() => d.output = Some(v.to_string()),
                     Some((k, v)) if k.starts_with("peer_") => {
                         if let (Some(peer), Ok(volume)) = (decode_peer(&k[5..]), v.parse::<f32>()) {
                             self.peer_voice_volumes
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(PoisonError::into_inner)
                                 .insert(peer, volume.clamp(0.0, MAX_GAIN));
                         }
                     }
                     _ => {}
                 }
             }
-            *self.devices.lock().unwrap() = d;
+            *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = d;
         }
-        *self.prefs.lock().unwrap() = Some(path);
+        *self.prefs.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
     }
 
     /// Microphone clean-up: noise and echo removal, automatic volume,
     /// voice focus.
     pub fn effects(&self) -> zc_voice::VoiceEffects {
-        *self.effects.lock().unwrap()
+        *self.effects.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies at once to a call in progress.
     pub fn set_effects(&self, e: zc_voice::VoiceEffects) {
-        *self.effects.lock().unwrap() = e;
-        if let Some(a) = &*self.audio.lock().unwrap() {
+        *self.effects.lock().unwrap_or_else(PoisonError::into_inner) = e;
+        if let Some(a) = &*self.audio.lock().unwrap_or_else(PoisonError::into_inner) {
             a.apply(e);
         }
         self.save_prefs();
@@ -984,11 +1085,11 @@ impl MediaShared {
 
     /// File transfer speed limits.
     pub fn speed(&self) -> crate::transfer::SpeedLimits {
-        *self.speed.lock().unwrap()
+        *self.speed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn set_speed(&self, s: crate::transfer::SpeedLimits) {
-        *self.speed.lock().unwrap() = s;
+        *self.speed.lock().unwrap_or_else(PoisonError::into_inner) = s;
         self.save_prefs();
     }
 
@@ -1014,14 +1115,22 @@ impl MediaShared {
 
     /// One share's volume: its own if set, else [`Self::screen_volume`].
     pub fn stream_volume(&self, id: StreamId) -> f32 {
-        let own = self.stream_volumes.lock().unwrap().get(&id).copied();
+        let own = self
+            .stream_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied();
         own.unwrap_or_else(|| self.screen_volume())
     }
 
     /// Kept until that share is no longer watched.
     pub fn set_stream_volume(&self, id: StreamId, v: f32) {
         let v = v.clamp(0.0, MAX_GAIN);
-        self.stream_volumes.lock().unwrap().insert(id, v);
+        self.stream_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, v);
         self.with_mixer(|m| {
             m.peer_screen_volume
                 .insert((id.peer.0, id.slot), loudness(v));
@@ -1036,7 +1145,7 @@ impl MediaShared {
     pub fn local_preview_progress(&self) -> (u64, u64) {
         self.preview_progress
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or((0, 0), |(p, l)| {
                 (p.load(Ordering::Relaxed), l.load(Ordering::Relaxed))
@@ -1070,7 +1179,7 @@ impl MediaShared {
     }
 
     fn apply_mic(&self) {
-        if let Some(a) = &*self.audio.lock().unwrap() {
+        if let Some(a) = &*self.audio.lock().unwrap_or_else(PoisonError::into_inner) {
             a.muted.store(self.muted(), Ordering::Relaxed);
         }
     }
@@ -1086,7 +1195,7 @@ impl MediaShared {
     pub fn peer_voice_volume(&self, peer: &[u8; 32]) -> f32 {
         self.peer_voice_volumes
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(peer)
             .copied()
             .unwrap_or(1.0)
@@ -1094,7 +1203,10 @@ impl MediaShared {
 
     pub fn set_peer_voice_volume(&self, peer: [u8; 32], v: f32) {
         let v = v.clamp(0.0, MAX_GAIN);
-        self.peer_voice_volumes.lock().unwrap().insert(peer, v);
+        self.peer_voice_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(peer, v);
         self.with_mixer(|m| {
             m.peer_voice_volume.insert(peer, loudness(v));
         });
@@ -1121,7 +1233,10 @@ impl MediaShared {
     /// The short cue for someone joining (or leaving) the call.
     pub fn chime(&self, join: bool) {
         #[cfg(test)]
-        self.chimes.lock().unwrap().push(join);
+        self.chimes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(join);
         if let Some(cue) = self.cue(usize::from(!join)) {
             self.with_mixer(|m| m.chime(cue));
         }
@@ -1149,7 +1264,12 @@ impl MediaShared {
         if self.deafened() || cfg!(test) {
             return;
         }
-        if self.mixer.lock().unwrap().is_some() {
+        if self
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
             self.with_mixer(|m| m.chime(cue));
             return;
         }
@@ -1161,7 +1281,11 @@ impl MediaShared {
             .name("zc-message-sound".into())
             .spawn(move || {
                 if let Ok(audio) = Audio::playback(&devices) {
-                    audio.mixer.lock().unwrap().chime(cue.clone());
+                    audio
+                        .mixer
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .chime(cue.clone());
                     // Long enough to play out, plus the device's own buffer.
                     std::thread::sleep(Duration::from_millis(
                         (cue.len() / 2 * 1000 / 48_000) as u64 + 400,
@@ -1172,38 +1296,50 @@ impl MediaShared {
     }
 
     fn with_mixer(&self, f: impl FnOnce(&mut Mixer)) {
-        if let Some(m) = &*self.mixer.lock().unwrap() {
-            f(&mut m.lock().unwrap());
+        if let Some(m) = &*self.mixer.lock().unwrap_or_else(PoisonError::into_inner) {
+            f(&mut m.lock().unwrap_or_else(PoisonError::into_inner));
         }
     }
 
     /// A stream of ours, as we see it; ask it for frames only while it is on
     /// screen.
     pub fn preview(&self, slot: u8) -> Option<Arc<zc_video::Preview>> {
-        let outs = self.outs.lock().unwrap();
+        let outs = self.outs.lock().unwrap_or_else(PoisonError::into_inner);
         outs.iter()
             .find(|o| o.slot == slot)
             .map(|o| o.preview.clone())
     }
 
     fn stream(&self, id: StreamId) -> Option<Arc<Stream>> {
-        let streams = self.streams.lock().unwrap();
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
         streams.iter().find(|s| s.id == id).cloned()
     }
 
     fn first_stream(&self) -> Option<Arc<Stream>> {
-        self.streams.lock().unwrap().first().cloned()
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .cloned()
     }
 
     /// The newest decoded frame of the first screen we watch, with a counter
     /// that changes on every new frame.
     pub fn video(&self) -> Option<(u64, Arc<zc_video::Image>)> {
-        self.first_stream()?.video.lock().unwrap().clone()
+        self.first_stream()?
+            .video
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The same for one stream.
     pub fn video_of(&self, id: StreamId) -> Option<(u64, Arc<zc_video::Image>)> {
-        self.stream(id)?.video.lock().unwrap().clone()
+        self.stream(id)?
+            .video
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Frames of the first watched screen shown in the last second.
@@ -1218,7 +1354,10 @@ impl MediaShared {
 
     fn set_video(&self, stream: &Stream, image: zc_video::Image) {
         {
-            let mut t = stream.frame_times.lock().unwrap();
+            let mut t = stream
+                .frame_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             t.push_back(Instant::now());
             while t
                 .front()
@@ -1229,14 +1368,20 @@ impl MediaShared {
         }
         stream.stats.shown.fetch_add(1, Ordering::Relaxed);
         let n = self.video_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        *stream.video.lock().unwrap() = Some((n, Arc::new(image)));
+        *stream.video.lock().unwrap_or_else(PoisonError::into_inner) = Some((n, Arc::new(image)));
         self.repaint();
     }
 
     /// Forgets a stream no longer watched: picture, volume and sound.
     fn drop_stream(&self, id: StreamId) {
-        self.streams.lock().unwrap().retain(|s| s.id != id);
-        self.stream_volumes.lock().unwrap().remove(&id);
+        self.streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|s| s.id != id);
+        self.stream_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         self.with_mixer(|m| {
             m.peer_screen_volume.remove(&(id.peer.0, id.slot));
             m.remove(&id.track());
@@ -1248,7 +1393,7 @@ impl MediaShared {
         audio.settings.muted.store(self.muted(), Ordering::Relaxed);
         audio.settings.apply(self.effects());
         {
-            let mut m = audio.mixer.lock().unwrap();
+            let mut m = audio.mixer.lock().unwrap_or_else(PoisonError::into_inner);
             m.deafened = self.deafened();
             m.voice_volume = loudness(self.voice_volume());
             m.radio_volume = self.radio_volume();
@@ -1257,39 +1402,50 @@ impl MediaShared {
             m.peer_screen_volume = self
                 .stream_volumes
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .map(|(id, volume)| ((id.peer.0, id.slot), loudness(*volume)))
                 .collect();
             m.peer_voice_volume = self
                 .peer_voice_volumes
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .map(|(peer, volume)| (*peer, loudness(*volume)))
                 .collect();
             m.voice_pan = self
                 .voice_pans
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&g)
                 .cloned()
                 .unwrap_or_default();
         }
-        *self.mixer.lock().unwrap() = Some(audio.mixer.clone());
-        *self.audio.lock().unwrap() = Some(audio.settings.clone());
-        *self.call_group.lock().unwrap() = Some(g);
+        *self.mixer.lock().unwrap_or_else(PoisonError::into_inner) = Some(audio.mixer.clone());
+        *self.audio.lock().unwrap_or_else(PoisonError::into_inner) = Some(audio.settings.clone());
+        *self
+            .call_group
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(g);
     }
 
     fn detach(&self) {
-        *self.mixer.lock().unwrap() = None;
-        *self.audio.lock().unwrap() = None;
-        *self.call_group.lock().unwrap() = None;
+        *self.mixer.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.audio.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .call_group
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Plays a packet if we are in a call in group `g`.
     fn push_audio(&self, g: GroupId, key: TrackKey, seq: u32, payload: &[u8]) {
-        if *self.call_group.lock().unwrap() != Some(g) {
+        if *self
+            .call_group
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            != Some(g)
+        {
             return;
         }
         self.with_mixer(|m| m.push(key, seq, payload));
@@ -1353,7 +1509,11 @@ async fn pace_share(viewers: Viewers, link: Arc<SendLink>, hold: Arc<AtomicBool>
         // The viewer furthest behind sets the pace for all.
         let mut worst: Option<(crate::flight::Standing, Arc<Flight>)> = None;
         let mut backed_up = false;
-        for viewer in viewers.lock().unwrap().values() {
+        for viewer in viewers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
             backed_up |= VIEWER_QUEUE - viewer.tx.capacity() > QUEUE_BACKOFF;
             let standing = viewer.flight.standing(now);
             if worst
@@ -1551,7 +1711,7 @@ impl Inbound {
     fn targets(&self, g: GroupId) -> Arc<Mutex<Vec<PeerId>>> {
         self.routes
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .targets
             .entry(g)
             .or_default()
@@ -1565,12 +1725,14 @@ impl Inbound {
         let tag: [u8; 4] = data[1..5].try_into().expect("4 bytes");
         let seq = u32::from_le_bytes(data[5..9].try_into().expect("4 bytes"));
         let payload = &data[AUDIO_HEADER..];
-        let mut r = self.routes.lock().unwrap();
+        let mut r = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
         let call = r.call.filter(|g| gtag(*g) == tag);
         let in_call = |r: &Routes, g: GroupId| {
-            r.targets
-                .get(&g)
-                .is_some_and(|t| t.lock().unwrap().contains(&from))
+            r.targets.get(&g).is_some_and(|t| {
+                t.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&from)
+            })
         };
         match data[0] {
             KIND_VOICE_RED => {
@@ -1615,7 +1777,7 @@ impl Inbound {
                     let permille = u16::from_le_bytes([payload[0], payload[1]]);
                     self.their_loss
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(PoisonError::into_inner)
                         .insert(from, (permille, Instant::now()));
                 }
             }
@@ -1649,7 +1811,10 @@ impl Inbound {
                 let slot = payload.first().copied().unwrap_or(0);
                 if let Some(s) = r.shares.iter().find(|s| s.slot == slot)
                     && gtag(s.group) == tag
-                    && s.viewers.lock().unwrap().contains_key(&from)
+                    && s.viewers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&from)
                 {
                     s.keyframe.store(true, Ordering::Relaxed);
                 }
@@ -1676,7 +1841,13 @@ impl Inbound {
             peer: from,
             slot: kind >> 1,
         };
-        if let Some(w) = self.routes.lock().unwrap().watches.get(&id) {
+        if let Some(w) = self
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watches
+            .get(&id)
+        {
             w.stream.stats.received(data.len());
             if w.tx.try_send(data).is_err() {
                 w.stream.stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -1767,8 +1938,15 @@ impl Media {
     /// In a call with `peers`, but without opening a microphone.
     #[cfg(test)]
     pub(crate) fn test_call(&mut self, g: GroupId, members: &[PeerId], peers: &[PeerId]) {
-        self.inbound.routes.lock().unwrap().call = Some(g);
-        *self.targets(g).lock().unwrap() = peers.to_vec();
+        self.inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .call = Some(g);
+        *self
+            .targets(g)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = peers.to_vec();
         self.shared.lan.sync(g, self.me, members, peers);
     }
 
@@ -1790,12 +1968,24 @@ impl Media {
         if in_call {
             self.shared.with_mixer(|m| m.voice_pan = pans.clone());
         }
-        self.shared.voice_pans.lock().unwrap().insert(g, pans);
-        *self.targets(g).lock().unwrap() = peers;
+        self.shared
+            .voice_pans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(g, pans);
+        *self
+            .targets(g)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = peers;
     }
 
     pub fn set_dj(&mut self, g: GroupId, dj: Option<PeerId>) {
-        let djs = &mut self.inbound.routes.lock().unwrap().djs;
+        let djs = &mut self
+            .inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .djs;
         match dj {
             Some(p) => djs.insert(g, p),
             None => djs.remove(&g),
@@ -1830,9 +2020,13 @@ impl Media {
             ticks += 1;
             if ticks >= 25 {
                 ticks = 0;
-                let loss = their_loss.lock().unwrap();
+                let loss = their_loss.lock().unwrap_or_else(PoisonError::into_inner);
                 let (mut worst_loss, mut worst_rtt) = (0u16, 0f32);
-                for p in targets.lock().unwrap().iter() {
+                for p in targets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                {
                     if let Some((v, _)) = loss.get(p).filter(|(_, at)| at.elapsed() < LOSS_STALE) {
                         worst_loss = worst_loss.max(*v);
                     }
@@ -1841,7 +2035,7 @@ impl Media {
                     }
                 }
                 drop(loss);
-                if let Some(a) = &*shared.audio.lock().unwrap() {
+                if let Some(a) = &*shared.audio.lock().unwrap_or_else(PoisonError::into_inner) {
                     a.net_loss.store(worst_loss as u32, Ordering::Relaxed);
                     a.net_rtt_ms.store(worst_rtt as u32, Ordering::Relaxed);
                 }
@@ -1850,8 +2044,15 @@ impl Media {
             // pause they would be stale.
             recent.retain(|(s, _)| seq.wrapping_sub(*s) as usize <= MAX_REDUNDANCY);
             let mut built: [Option<Bytes>; MAX_REDUNDANCY + 1] = Default::default();
-            let loss = their_loss.lock().unwrap().clone();
-            for p in targets.lock().unwrap().iter() {
+            let loss = their_loss
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for p in targets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+            {
                 let want = redundancy_for(
                     loss.get(p)
                         .filter(|(_, at)| at.elapsed() < LOSS_STALE)
@@ -1878,10 +2079,19 @@ impl Media {
             recent.push_back((seq, pkt));
         })?;
         self.shared.attach(g, &audio);
-        for p in self.targets(g).lock().unwrap().iter() {
+        for p in self
+            .targets(g)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
             self.node.warm_up(*p);
         }
-        self.inbound.routes.lock().unwrap().call = Some(g);
+        self.inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .call = Some(g);
         self.call = Some(Call {
             group: g,
             _audio: audio,
@@ -1906,7 +2116,11 @@ impl Media {
 
     pub fn leave_call(&mut self) {
         if self.call.take().is_some() {
-            self.inbound.routes.lock().unwrap().call = None;
+            self.inbound
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .call = None;
             self.shared.detach();
             self.ensure_watch_speaker();
         }
@@ -1932,7 +2146,12 @@ impl Media {
                 slot: s.slot,
                 name: s.info.name.clone(),
                 quality: s.quality,
-                viewers: s.info.viewers.lock().unwrap().len(),
+                viewers: s
+                    .info
+                    .viewers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
                 since: s.since,
             })
             .collect();
@@ -1997,7 +2216,11 @@ impl Media {
             b.extend_from_slice(&f.data);
             let b = Bytes::from(b);
             let mut want_key = false;
-            for viewer in v.lock().unwrap().values_mut() {
+            for viewer in v
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values_mut()
+            {
                 if viewer.need_key && !f.keyframe {
                     want_key = true;
                     continue;
@@ -2041,13 +2264,22 @@ impl Media {
             share.hold_handle(),
             nominal,
         ));
-        self.inbound.routes.lock().unwrap().shares.push(ShareRoute {
-            group: g,
-            slot,
-            keyframe: share.keyframe_handle(),
-            viewers,
-        });
-        self.shared.outs.lock().unwrap().push(info.clone());
+        self.inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shares
+            .push(ShareRoute {
+                group: g,
+                slot,
+                keyframe: share.keyframe_handle(),
+                viewers,
+            });
+        self.shared
+            .outs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(info.clone());
         let window = match source {
             zc_video::Source::Window(w) => Some(w),
             _ => None,
@@ -2107,10 +2339,14 @@ impl Media {
         self.inbound
             .routes
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .shares
             .retain(|s| !gone(s.slot));
-        self.shared.outs.lock().unwrap().retain(|o| !gone(o.slot));
+        self.shared
+            .outs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|o| !gone(o.slot));
         self.match_sound();
     }
 
@@ -2144,15 +2380,19 @@ impl Media {
                 }
             }
         });
-        s.info.viewers.lock().unwrap().insert(
-            peer,
-            Viewer {
-                tx,
-                need_key: true,
-                flight,
-                task,
-            },
-        );
+        s.info
+            .viewers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                peer,
+                Viewer {
+                    tx,
+                    need_key: true,
+                    flight,
+                    task,
+                },
+            );
         s.share.request_keyframe();
     }
 
@@ -2162,7 +2402,13 @@ impl Media {
         let mut any = false;
         for s in &self.outgoing {
             if only.is_none_or(|o| o == s.slot) {
-                any |= s.info.viewers.lock().unwrap().remove(&peer).is_some();
+                any |= s
+                    .info
+                    .viewers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&peer)
+                    .is_some();
             }
         }
         any
@@ -2196,7 +2442,11 @@ impl Media {
         // next keyframe.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(VIEWER_QUEUE);
         let stream = Arc::new(Stream::new(id));
-        self.shared.streams.lock().unwrap().push(stream.clone());
+        self.shared
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(stream.clone());
         let shared = self.shared.clone();
         let node = self.node.clone();
         let tag = gtag(g);
@@ -2204,14 +2454,19 @@ impl Media {
         let _ = std::thread::Builder::new()
             .name("zc-video-decoder".into())
             .spawn(move || decode_loop(rx, shared, decoding, node, tag));
-        self.inbound.routes.lock().unwrap().watches.insert(
-            id,
-            WatchRoute {
-                group: g,
-                tx,
-                stream,
-            },
-        );
+        self.inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watches
+            .insert(
+                id,
+                WatchRoute {
+                    group: g,
+                    tx,
+                    stream,
+                },
+            );
         self.watches.push((g, id));
         self.ensure_watch_speaker();
         Ok(())
@@ -2238,7 +2493,12 @@ impl Media {
         let Some(at) = self.watches.iter().position(|w| w.1 == id) else {
             return false;
         };
-        self.inbound.routes.lock().unwrap().watches.remove(&id);
+        self.inbound
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watches
+            .remove(&id);
         self.watches.remove(at);
         self.shared.drop_stream(id);
         if self.watches.is_empty() && self.watch_speaker.take().is_some() {
@@ -2283,7 +2543,11 @@ impl Media {
             self.radio_seq.clone(),
             move |seq, pkt| {
                 let b = audio_packet(KIND_RADIO, g, seq, &pkt);
-                for p in targets.lock().unwrap().iter() {
+                for p in targets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                {
                     node.send_datagram(*p, b.clone());
                 }
                 let key = TrackKey {
@@ -2306,20 +2570,30 @@ impl Media {
     /// mixer is reused; otherwise a playback-only device is opened.
     pub fn play_local_preview(&mut self, track: zc_radio::Fetched, start_ms: u64) -> AppResult<()> {
         self.stop_local_preview();
-        let mixer = if let Some(mixer) = self.shared.mixer.lock().unwrap().clone() {
+        let mixer = if let Some(mixer) = self
+            .shared
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
             mixer
         } else {
             let audio = Audio::playback(&self.shared.devices())?;
             let mixer = audio.mixer.clone();
             {
-                let mut m = mixer.lock().unwrap();
+                let mut m = mixer.lock().unwrap_or_else(PoisonError::into_inner);
                 m.radio_volume = self.shared.radio_volume();
                 m.voice_volume = crate::media::loudness(self.shared.voice_volume());
                 m.screen_volume = crate::media::loudness(self.shared.screen_volume());
                 m.deafened = self.shared.deafened();
                 m.screen_muted = self.shared.stream_muted();
             }
-            *self.shared.mixer.lock().unwrap() = Some(mixer.clone());
+            *self
+                .shared
+                .mixer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(mixer.clone());
             self.preview_audio = Some(audio);
             mixer
         };
@@ -2333,13 +2607,22 @@ impl Media {
         let player = zc_radio::Player::start_at(
             track,
             self.radio_seq.clone(),
-            move |seq, packet| for_packets.lock().unwrap().push(key, seq, &packet),
+            move |seq, packet| {
+                for_packets
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(key, seq, &packet)
+            },
             move |error| {
                 let _ = internal.send(Internal::LocalPreviewEnded(error));
             },
             start_ms,
         );
-        *self.shared.preview_progress.lock().unwrap() = Some(player.progress_handle());
+        *self
+            .shared
+            .preview_progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(player.progress_handle());
         self.local_preview = Some(player);
         Ok(())
     }
@@ -2351,8 +2634,17 @@ impl Media {
             peer: self.me.0,
             kind: TrackKind::Preview,
         };
-        if let Some(mixer) = self.shared.mixer.lock().unwrap().clone() {
-            mixer.lock().unwrap().remove(&key);
+        if let Some(mixer) = self
+            .shared
+            .mixer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            mixer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
         }
         if self.preview_audio.take().is_some() {
             self.shared.detach();
@@ -2417,7 +2709,11 @@ fn start_sound(node: &Node, s: &Outgoing, from: SoundFrom) -> Result<SystemSound
             numbered.extend_from_slice(&pkt);
             audio_packet(KIND_SLOT_AUDIO, g, seq, &numbered)
         };
-        for p in viewers.lock().unwrap().keys() {
+        for p in viewers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+        {
             node.send_datagram(*p, b.clone());
         }
     })

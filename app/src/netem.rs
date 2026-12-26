@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -93,7 +94,7 @@ impl Pipe {
 
     fn push(&self, out: Arc<UdpSocket>, dest: SocketAddr, data: Vec<u8>) {
         let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.rng ^= st.rng << 13;
         st.rng ^= st.rng >> 7;
         st.rng ^= st.rng << 17;
@@ -123,7 +124,7 @@ impl Pipe {
 
     /// Hands each packet on when it is due, until `stop`.
     fn run(&self, stop: &AtomicBool) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while !stop.load(Ordering::Relaxed) {
             let Some((at, ..)) = st.due.front() else {
                 st = self
@@ -138,13 +139,13 @@ impl Pipe {
                 let wait = (*at - now).min(Duration::from_millis(1));
                 drop(st);
                 std::thread::sleep(wait);
-                st = self.state.lock().unwrap();
+                st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             let (_, out, dest, data) = st.due.pop_front().unwrap();
             drop(st);
             let _ = out.send_to(&data, dest);
-            st = self.state.lock().unwrap();
+            st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         }
     }
 }

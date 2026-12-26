@@ -71,6 +71,7 @@ fn main() {
         replace: None,
         tray: false,
     });
+    zerocukru::crash::start(&args.data);
     if let Some(old) = args.replace.clone() {
         zerocukru::update::remove_old(old);
     }

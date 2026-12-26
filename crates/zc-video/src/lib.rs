@@ -172,22 +172,34 @@ pub struct Preview {
 impl Preview {
     /// Asks for frames for the next second; keep asking while it is shown.
     pub fn set_wanted(&self, on: bool) {
-        *self.wanted.lock().unwrap() = on.then(Instant::now);
+        *self
+            .wanted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = on.then(Instant::now);
     }
 
     /// The newest preview frame, with a number that changes with each one.
     pub fn latest(&self) -> Option<(u64, Arc<Image>)> {
-        self.frame.lock().unwrap().clone()
+        self.frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn wanted(&self) -> bool {
-        let asked = *self.wanted.lock().unwrap();
+        let asked = *self
+            .wanted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         asked.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
     }
 
     fn put(&self, img: Image) {
         let n = self.counter.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.frame.lock().unwrap() = Some((n, Arc::new(img)));
+        *self
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((n, Arc::new(img)));
     }
 }
 
@@ -989,20 +1001,29 @@ struct Mailbox {
 
 impl Mailbox {
     fn put(&self, p: Arc<Planes>) -> bool {
-        let mut s = self.slot.lock().unwrap();
+        let mut s = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let replaced = s.0.replace(p).is_some();
         self.cv.notify_one();
         replaced
     }
 
     fn close(&self) {
-        self.slot.lock().unwrap().1 = true;
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = true;
         self.cv.notify_one();
     }
 
     /// The next picture, or `None` once closed.
     fn take(&self) -> Option<Arc<Planes>> {
-        let mut s = self.slot.lock().unwrap();
+        let mut s = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(p) = s.0.take() {
                 return Some(p);
@@ -1010,7 +1031,10 @@ impl Mailbox {
             if s.1 {
                 return None;
             }
-            s = self.cv.wait(s).unwrap();
+            s = self
+                .cv
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -1276,7 +1300,10 @@ fn encode_loop(
     let mut gpu: Option<hw::HwEncoder> = None;
     #[cfg(windows)]
     let mut gpu_ok = std::env::var("ZC_SOFTWARE_VIDEO").as_deref() != Ok("1");
-    *stats.encoder.lock().unwrap() = "CPU (openh264)".into();
+    *stats
+        .encoder
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "CPU (openh264)".into();
     while let Some(planes) = mailbox.take() {
         // Links still busy with what is already on its way: leave this
         // picture out (a keyframe somebody is waiting for goes anyway).
@@ -1312,7 +1339,10 @@ fn encode_loop(
                 card_set_aside = true;
                 over_since = None;
                 stats.on_gpu.store(false, Ordering::Relaxed);
-                *stats.encoder.lock().unwrap() =
+                *stats
+                    .encoder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     "CPU (openh264; the card's encoder ignored the bitrate)".into();
                 keyframe.store(true, Ordering::Relaxed);
                 encoder = new_encoder(q).unwrap_or(encoder);
@@ -1347,7 +1377,11 @@ fn encode_loop(
                 match hw::HwEncoder::new(w, h, q.fps, bps) {
                     Ok(e) => {
                         tracing::info!("encoding on {}", e.name());
-                        *stats.encoder.lock().unwrap() = e.name().to_string();
+                        *stats
+                            .encoder
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            e.name().to_string();
                         stats.on_gpu.store(true, Ordering::Relaxed);
                         gpu = Some(e);
                     }
@@ -1382,7 +1416,11 @@ fn encode_loop(
                     gpu = None;
                     gpu_ok = false;
                     stats.on_gpu.store(false, Ordering::Relaxed);
-                    *stats.encoder.lock().unwrap() = format!("CPU (openh264; card failed: {e})");
+                    *stats
+                        .encoder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        format!("CPU (openh264; card failed: {e})");
                     keyframe.store(true, Ordering::Relaxed);
                     applied_rate = 0;
                     continue;
@@ -1743,7 +1781,9 @@ mod tests {
                 st.height.load(Ordering::Relaxed),
                 st.convert_us.load(Ordering::Relaxed) as f64 / 1000.0,
                 st.encode_us.load(Ordering::Relaxed) as f64 / 1000.0,
-                st.encoder.lock().unwrap(),
+                st.encoder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 st.unchanged.load(Ordering::Relaxed),
                 st.dropped.load(Ordering::Relaxed),
             );
@@ -1875,7 +1915,7 @@ mod tests {
             window.source,
             Quality::FULL_HD_60,
             move |f| {
-                let mut s = s2.lock().unwrap();
+                let mut s = s2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.0 += 1;
                 s.1 += f.data.len();
                 s.2 += f.keyframe as usize;
@@ -1888,14 +1928,18 @@ mod tests {
         )
         .unwrap();
         std::thread::sleep(Duration::from_secs(1));
-        *stats.lock().unwrap() = (0, 0, 0);
+        *stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (0, 0, 0);
         let cpu0 = process_cpu();
         std::thread::sleep(Duration::from_secs(5));
         println!(
             "CPU while sharing: {:.0}% of one core",
             (process_cpu() - cpu0).as_secs_f64() / 5.0 * 100.0
         );
-        let (n, bytes, keys) = *stats.lock().unwrap();
+        let (n, bytes, keys) = *stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(share);
         // Capture alone, no encoding: what the window itself delivers.
         let mut g = Grabber::open(window.source, 60).unwrap();
@@ -1974,5 +2018,144 @@ mod tests {
         assert!(frames >= 115, "frames went missing");
         assert!(shown >= 115, "decoder could not show them");
         assert!(keys >= 2, "first frame and the requested one are keyframes");
+    }
+}
+
+/// Looks for crashes in the codecs, which are not Rust. Run one at a time
+/// with `cargo test --release -p zc-video crash_hunt -- --ignored`;
+/// ZC_HUNT_SECS sets how long.
+#[cfg(test)]
+mod crash_hunt {
+    use super::*;
+
+    fn secs() -> Duration {
+        let s = std::env::var("ZC_HUNT_SECS").map_or(15, |s| s.parse().unwrap());
+        Duration::from_secs(s)
+    }
+
+    fn rng(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as usize
+        }
+    }
+
+    const SIZES: [(u32, u32); 6] = [
+        (320, 240),
+        (1280, 720),
+        (642, 362),
+        (1920, 1080),
+        (1080, 1918),
+        (98, 50),
+    ];
+
+    fn picture(w: u32, h: u32, f: u32) -> Planes {
+        let raw: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let v = ((x / 16 + y / 16 + f) % 7 * 30) as u8;
+                [v, v / 2, 255 - v, 255]
+            })
+            .collect();
+        to_planes(&raw, w, h, w, h, true)
+    }
+
+    /// Streams change size, lose frames and arrive damaged.
+    #[test]
+    #[ignore]
+    fn decoder_takes_anything() {
+        let clips: Vec<Vec<Vec<u8>>> = SIZES
+            .iter()
+            .map(|&(w, h)| {
+                let mut enc = new_encoder(Quality::HD_30).unwrap();
+                (0..24)
+                    .map(|f| {
+                        if f % 8 == 0 {
+                            enc.force_intra_frame();
+                        }
+                        enc.encode(&picture(w, h, f).yuv).unwrap().to_vec()
+                    })
+                    .collect()
+            })
+            .collect();
+        let until = Instant::now() + secs();
+        std::thread::scope(|s| {
+            for n in 0..4u64 {
+                let clips = &clips;
+                s.spawn(move || {
+                    let mut r = rng(n + 1);
+                    let (mut frames, mut shown) = (0u32, 0u32);
+                    while Instant::now() < until {
+                        let mut dec = VideoDecoder::new().unwrap();
+                        for _ in 0..r(300) {
+                            let clip = &clips[r(clips.len())];
+                            let from = r(clip.len());
+                            for f in &clip[from..(from + 1 + r(6)).min(clip.len())] {
+                                let mut f = f.clone();
+                                // Thread 0 only loses frames, as the network does.
+                                match (n, r(5)) {
+                                    (0, _) => {}
+                                    (_, 0) if !f.is_empty() => f.truncate(r(f.len()) + 1),
+                                    (_, 1) if !f.is_empty() => {
+                                        for _ in 0..1 + r(8) {
+                                            let at = r(f.len());
+                                            f[at] ^= 1 << r(8);
+                                        }
+                                    }
+                                    (_, 2) => f.clear(),
+                                    _ => {}
+                                }
+                                frames += 1;
+                                shown += matches!(dec.decode(&f), Ok(Some(_))) as u32;
+                            }
+                        }
+                    }
+                    println!("decoder {n}: {frames} frames, {shown} shown");
+                });
+            }
+        });
+    }
+
+    /// Shares that start, change size and stop, two at a time.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn gpu_encoders_come_and_go() {
+        let until = Instant::now() + secs();
+        std::thread::scope(|s| {
+            for n in 0..2u64 {
+                s.spawn(move || {
+                    let mut r = rng(n + 1);
+                    let (mut made, mut failed) = (0u32, 0u32);
+                    while Instant::now() < until {
+                        let (w, h) = SIZES[r(SIZES.len())];
+                        match hw::HwEncoder::new(w, h, 60, 4_000_000) {
+                            Ok(mut e) => {
+                                made += 1;
+                                for f in 0..r(12) as u32 {
+                                    if r(4) == 0 {
+                                        e.set_bitrate(500_000 + r(9_000_000) as u32);
+                                    }
+                                    if let Err(e) = e.encode(&picture(w, h, f).yuv, r(3) == 0) {
+                                        println!("{w}x{h}: {e}");
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                failed += 1;
+                                if failed == 1 {
+                                    println!("{w}x{h}: {e}");
+                                }
+                            }
+                        }
+                    }
+                    println!("encoder {n}: {made} made, {failed} refused");
+                });
+            }
+        });
     }
 }
