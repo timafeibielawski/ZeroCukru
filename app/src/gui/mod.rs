@@ -6536,8 +6536,7 @@ static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new
 pub(super) const CHAT_TEXT_MIN: f32 = 0.85;
 pub(super) const CHAT_TEXT_MAX: f32 = 1.8;
 
-/// The size the window opens at, and the smallest it can be made.
-pub const DEFAULT_SIZE: [f32; 2] = [1184.0, 998.0];
+/// The smallest the window can be made, which is also how it opens.
 pub const MIN_SIZE: [f32; 2] = [993.0, 998.0];
 
 /// Room kept under the picture for the control row, whatever is playing.
@@ -7289,12 +7288,12 @@ mod tests {
         };
         let path = out.join(format!("design-{name}.png"));
         let options = eframe::NativeOptions {
-            // ZC_SHOT_MIN: at the smallest size the window can have.
+            // ZC_SHOT_WIDE: wide enough for the toolbar's words.
             viewport: egui::ViewportBuilder::default().with_inner_size(
-                if std::env::var("ZC_SHOT_MIN").is_ok() {
-                    MIN_SIZE
+                if std::env::var("ZC_SHOT_WIDE").is_ok() {
+                    [1184.0, 998.0]
                 } else {
-                    DEFAULT_SIZE
+                    MIN_SIZE
                 },
             ),
             event_loop_builder: Some(Box::new(|b| {
