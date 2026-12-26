@@ -7,6 +7,7 @@ mod backend;
 mod board;
 mod crop;
 mod links;
+mod pasted;
 mod settings;
 pub mod theme;
 mod when;
@@ -253,6 +254,8 @@ pub struct Gui {
     chat_rect: Rect,
     /// Ctrl+V was down at the last frame (to see a new press).
     paste_down: bool,
+    /// Pasted files and pictures, waiting for Enter.
+    pasted: pasted::Pasted,
     /// What the backend was last told about the window being away.
     away_sent: Option<bool>,
     /// A small note that fades out: its text and when it appeared.
@@ -539,6 +542,7 @@ impl Gui {
             player_rect: Rect::NOTHING,
             chat_rect: Rect::NOTHING,
             paste_down: false,
+            pasted: Default::default(),
             away_sent: None,
             toast: None,
             crop: None,
@@ -738,7 +742,7 @@ impl Gui {
 
     /// Text that a restart would lose.
     fn unsent(&self) -> bool {
-        !self.input.trim().is_empty() || self.editing.is_some()
+        !self.input.trim().is_empty() || self.editing.is_some() || !self.pasted.is_empty()
     }
 
     /// In the tray or minimised.
@@ -3843,6 +3847,7 @@ impl Gui {
                 bottom: 10,
             }))
             .show(ui, |ui| {
+                self.pasted_strip(ui);
                 ui.horizontal(|ui| {
                     if theme::toggle(ui, false, theme::ACCENT, &theme::icon_or(icon::ATTACH, "+"))
                         .on_hover_text("Share a file (or drop files on the window)")
@@ -3856,21 +3861,37 @@ impl Gui {
                                 .clicked();
                         let edit = ui.add(
                             TextEdit::singleline(&mut self.input)
+                                // Fixed, or the strip of pasted things coming
+                                // and going would take the cursor out of it.
+                                .id(egui::Id::unique("message-box"))
                                 .hint_text(format!("Message #{group}"))
                                 .margin(Margin::symmetric(14, 7))
                                 .desired_width(f32::INFINITY),
                         );
                         self.input_menu(&edit);
-                        // Ctrl+V with files or a picture on the clipboard shares
-                        // them; text still pastes into the box as usual.
+                        // Ctrl+V with files or a picture on the clipboard puts
+                        // them above the box; text goes into it as usual.
+                        // Neither is sent before Enter.
                         let pasted = zc_platform::clipboard::paste_pressed(&mut self.paste_down);
                         if pasted && edit.has_focus() {
                             self.paste_from_clipboard(ui.ctx());
                         }
                         let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (send || enter) && !self.input.trim().is_empty() {
-                            let text = std::mem::take(&mut self.input);
-                            self.backend.send(ToBackend::Say(text));
+                        if send || enter {
+                            if !self.pasted.is_empty() {
+                                self.pasted.confirm();
+                                ui.ctx().request_repaint();
+                                edit.request_focus();
+                            }
+                            if !self.input.trim().is_empty() {
+                                let text = std::mem::take(&mut self.input);
+                                self.backend.send(ToBackend::Say(text));
+                                edit.request_focus();
+                            }
+                        }
+                        let esc = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                        if esc && !self.pasted.is_empty() {
+                            self.pasted.clear();
                             edit.request_focus();
                         }
                     });
@@ -3948,49 +3969,6 @@ impl Gui {
         }
         state.store(&ctx, id);
         edit.request_focus();
-    }
-
-    /// Shares what Ctrl+V finds on the clipboard: copied files as they are,
-    /// a picture (a screenshot) as a PNG with a dated name.
-    fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
-        if !zc_platform::clipboard::has_files_or_picture() {
-            return;
-        }
-        match zc_platform::clipboard::read() {
-            Some(zc_platform::clipboard::Clip::Files(paths)) => {
-                for p in &paths {
-                    self.command(format!("/file {}", p.display()));
-                }
-                self.toast_now(ctx, &format!("Sharing {} pasted file(s)", paths.len()));
-            }
-            Some(zc_platform::clipboard::Clip::Bitmap(bmp)) => {
-                let tx = self.backend.tx.clone();
-                let _ = std::thread::Builder::new()
-                    .name("zc-paste".into())
-                    .spawn(move || {
-                        let Ok(img) = image::load_from_memory(&bmp) else {
-                            return;
-                        };
-                        // Clipboard bitmaps often carry no alpha: opaque.
-                        let mut rgba = img.to_rgba8();
-                        for px in rgba.pixels_mut() {
-                            px.0[3] = 255;
-                        }
-                        let dir = std::env::temp_dir().join("zerocukru-paste");
-                        let _ = std::fs::create_dir_all(&dir);
-                        let path = dir.join(format!(
-                            "Pasted image {}.png",
-                            zc_platform::clipboard::stamp()
-                        ));
-                        if rgba.save(&path).is_ok() {
-                            let _ =
-                                tx.send(ToBackend::Command(format!("/file {}", path.display())));
-                        }
-                    });
-                self.toast_now(ctx, "Sharing pasted image");
-            }
-            None => {}
-        }
     }
 
     fn toast_now(&mut self, ctx: &egui::Context, text: &str) {
@@ -7233,6 +7211,14 @@ mod tests {
                         picked: vec![Source::Window(1), Source::Camera(0)],
                     });
                 }
+                // ZC_SHOT_PASTE: a picture and a file pasted, not sent yet.
+                if self.frames == 0 && std::env::var("ZC_SHOT_PASTE").is_ok() {
+                    let ctx = ui.ctx().clone();
+                    self.gui.pasted.add_bitmap(&ctx, pasted::test_bmp(320, 180));
+                    self.gui
+                        .pasted
+                        .add_files(&ctx, vec!["C:/notes/shopping list.txt".into()]);
+                }
                 // ZC_SHOT_FULL: the full screen view; "idle" with the remote
                 // left alone.
                 if let Ok(full) = std::env::var("ZC_SHOT_FULL") {
@@ -7738,6 +7724,92 @@ mod tests {
         assert!(gui.unsent());
         gui.input = " ".into();
         assert!(!gui.unsent());
+        let ctx = egui::Context::default();
+        gui.pasted.add_files(&ctx, vec!["C:/a.txt".into()]);
+        assert!(gui.unsent(), "a pasted file isn't sent yet");
+    }
+
+    /// Enter in the message box, and only that, sends what was pasted.
+    #[test]
+    fn enter_sends_what_was_pasted_and_escape_takes_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let args = Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(ctx.clone(), args);
+        gui.screen = Screen::Main;
+        gui.snapshot = Snapshot {
+            me: "tim".into(),
+            groups: vec![GroupView {
+                name: "cool kids".into(),
+                members: 2,
+            }],
+            current: Some(0),
+            members: vec![member("alice", false), member("tim", true)],
+            ..Default::default()
+        };
+        let run = |gui: &mut Gui, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                gui.main_layout(ui);
+            });
+            out.textures_delta.clear();
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let press = |down: bool| egui::Event::PointerButton {
+            pos: egui::pos2(1050.0, 748.0),
+            button: egui::PointerButton::Primary,
+            pressed: down,
+            modifiers: Default::default(),
+        };
+        let paste = |gui: &mut Gui| {
+            gui.last_command = None;
+            gui.pasted.add_files(&ctx, vec!["C:/a.txt".into()]);
+            for _ in 0..5 {
+                run(gui, vec![]);
+            }
+            assert_eq!(gui.last_command, None, "sent without asking");
+        };
+        // Into the message box.
+        run(&mut gui, vec![]);
+        run(
+            &mut gui,
+            vec![egui::Event::PointerMoved(egui::pos2(1050.0, 748.0))],
+        );
+        run(&mut gui, vec![press(true)]);
+        run(&mut gui, vec![press(false)]);
+        assert!(ctx.egui_wants_keyboard_input(), "missed the message box");
+
+        paste(&mut gui);
+        run(&mut gui, vec![key(Key::Escape)]);
+        run(&mut gui, vec![]);
+        assert!(gui.pasted.is_empty());
+        assert_eq!(gui.last_command, None);
+
+        paste(&mut gui);
+        run(&mut gui, vec![key(Key::Enter)]);
+        run(&mut gui, vec![]);
+        assert_eq!(gui.last_command.as_deref(), Some("/file C:/a.txt"));
+        assert!(gui.pasted.is_empty());
     }
 
     #[test]

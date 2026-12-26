@@ -929,11 +929,11 @@ fn chrome_text(p: &Painter, at: Pos2, galley: &Arc<Galley>) {
     // How far down the letters, and the colour there.
     const STOPS: [(f32, Color32); 6] = [
         (0.0, Color32::from_rgb(255, 255, 255)),
-        (0.40, Color32::from_rgb(196, 192, 204)),
-        (0.52, Color32::from_rgb(128, 118, 134)),
-        (0.60, Color32::from_rgb(255, 250, 250)),
-        (0.80, Color32::from_rgb(232, 218, 224)),
-        (1.0, Color32::from_rgb(178, 150, 164)),
+        (0.40, Color32::from_rgb(246, 244, 250)),
+        (0.52, Color32::from_rgb(198, 188, 206)),
+        (0.60, Color32::from_rgb(255, 255, 255)),
+        (0.80, Color32::from_rgb(255, 252, 254)),
+        (1.0, Color32::from_rgb(240, 224, 232)),
     ];
     let letters = galley.mesh_bounds.translate(at.to_vec2());
     let px = 1.0 / p.pixels_per_point();
@@ -974,7 +974,7 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
         Sense::hover(),
     );
     let p = ui.painter();
-    // A faint shadow, crimson going down to plum, then the face. The galley
+    // Layers behind it, crimson going down to plum, then the face. The galley
     // has a colour of its own, which only an override replaces.
     let steps = depth.ceil() as usize;
     for k in (1..=steps).rev() {
@@ -982,7 +982,7 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
         p.galley_with_override_text_color(
             rect.min + vec2(k as f32, k as f32),
             galley.clone(),
-            lerp_color(SELECTED, PLUM, t),
+            lerp_color(ACCENT_DEEP, Color32::from_rgb(84, 20, 54), t),
         );
     }
     chrome_text(p, rect.min, &galley);
