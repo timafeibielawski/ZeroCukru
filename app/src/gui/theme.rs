@@ -941,14 +941,15 @@ pub fn masthead_title(ui: &mut Ui, size: f32, kana: bool) {
         Sense::hover(),
     );
     let p = ui.painter();
-    // A neon drop shadow: magenta going down to plum, then the face.
+    // A faint shadow, crimson going down to plum, then the face. The galley
+    // has a colour of its own, which only an override replaces.
     let steps = depth.ceil() as usize;
     for k in (1..=steps).rev() {
         let t = k as f32 / steps as f32;
-        p.galley(
+        p.galley_with_override_text_color(
             rect.min + vec2(k as f32, k as f32),
             galley.clone(),
-            lerp_color(ACCENT_HOT, PLUM, t),
+            lerp_color(SELECTED, PLUM, t),
         );
     }
     p.galley(rect.min, galley.clone(), HEADING);
