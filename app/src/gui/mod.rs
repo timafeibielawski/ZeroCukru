@@ -3357,7 +3357,7 @@ impl Gui {
                         .on_hover_text("Share a file (or drop files on the window)")
                         .clicked()
                     {
-                        self.pick_file_to_share();
+                        self.pick_file_to_share(ui.ctx());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let send =
@@ -3367,7 +3367,7 @@ impl Gui {
                             TextEdit::singleline(&mut self.input)
                                 // Fixed, or the strip of pasted things coming
                                 // and going would take the cursor out of it.
-                                .id(egui::Id::unique("message-box"))
+                                .id(pasted::message_box())
                                 .hint_text(format!("Message #{group}"))
                                 .margin(Margin::symmetric(14, 7))
                                 .desired_width(f32::INFINITY),
@@ -3480,15 +3480,16 @@ impl Gui {
     }
 
     /// The Windows "Open" box, on its own thread so the window keeps
-    /// drawing; the chosen file is shared in the current group.
-    fn pick_file_to_share(&self) {
-        let tx = self.backend.tx.clone();
+    /// drawing; the chosen file waits above the message box, like a pasted
+    /// one.
+    fn pick_file_to_share(&self, ctx: &egui::Context) {
+        let picked = self.pasted.picker(ctx);
         let _ = std::thread::Builder::new()
             .name("zc-open-file".into())
             .spawn(move || {
                 let filters = [("All files", "*.*")];
                 if let Some(p) = zc_platform::dialog::open_file("Share a file", &filters) {
-                    let _ = tx.send(ToBackend::Command(format!("/file {}", p.display())));
+                    picked(p);
                 }
             });
     }
@@ -7501,6 +7502,23 @@ mod tests {
             }
             assert_eq!(gui.last_command, None, "sent without asking");
         };
+        // Picked with the attach button: waits, and Enter sends it without a
+        // click into the message box.
+        run(&mut gui, vec![]);
+        assert!(!ctx.egui_wants_keyboard_input());
+        gui.last_command = None;
+        gui.pasted.picker(&ctx)("C:/b.txt".into());
+        for _ in 0..5 {
+            run(&mut gui, vec![]);
+        }
+        assert!(!gui.pasted.is_empty());
+        assert_eq!(gui.last_command, None, "sent without asking");
+        run(&mut gui, vec![key(Key::Enter)]);
+        run(&mut gui, vec![]);
+        assert_eq!(gui.last_command.as_deref(), Some("/file C:/b.txt"));
+        assert!(gui.pasted.is_empty());
+        gui.last_command = None;
+
         // Into the message box.
         run(&mut gui, vec![]);
         run(

@@ -1,5 +1,6 @@
-//! Files and pictures pasted into the message box. They wait above it, so
-//! nothing leaves this PC until Enter or Send says so.
+//! Files and pictures pasted into the message box or picked with the attach
+//! button. They wait above it, so nothing leaves this PC until Enter or Send
+//! says so.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,8 +25,10 @@ struct Item {
     thumb: Option<egui::TextureHandle>,
 }
 
-/// What the helper thread found out about an item.
+/// What a helper thread found out about an item.
 enum Found {
+    /// A new item: a file chosen in the "Open" box.
+    Picked(PathBuf),
     Saved(PathBuf),
     Thumb(egui::ColorImage),
     /// The clipboard picture couldn't be read or saved.
@@ -35,8 +38,9 @@ enum Found {
 pub(super) struct Pasted {
     items: Vec<Item>,
     next: u64,
-    /// Enter came while a picture was still being saved.
-    sending: bool,
+    /// Enter was pressed for the items up to this one. Later ones wait for
+    /// an Enter of their own, even while a picture is still being saved.
+    confirmed: u64,
     tx: mpsc::Sender<(u64, Found)>,
     rx: mpsc::Receiver<(u64, Found)>,
 }
@@ -47,7 +51,7 @@ impl Default for Pasted {
         Self {
             items: vec![],
             next: 0,
-            sending: false,
+            confirmed: 0,
             tx,
             rx,
         }
@@ -92,7 +96,16 @@ impl Pasted {
         self.next
     }
 
-    /// Files copied in Explorer.
+    /// For the thread of the "Open" box: hands over the file chosen there.
+    pub fn picker(&self, ctx: &egui::Context) -> impl Fn(PathBuf) + Send + 'static {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        move |path| {
+            let _ = tx.send((0, Found::Picked(path)));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Files copied in Explorer, or picked.
     pub fn add_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         for p in paths {
             if self.items.iter().any(|i| i.path.as_ref() == Some(&p)) {
@@ -166,6 +179,12 @@ impl Pasted {
     fn poll(&mut self, ctx: &egui::Context) -> bool {
         let mut ok = true;
         while let Ok((id, found)) = self.rx.try_recv() {
+            if let Found::Picked(path) = found {
+                self.add_files(ctx, vec![path]);
+                // So that Enter sends it, without a click first.
+                ctx.memory_mut(|m| m.request_focus(message_box()));
+                continue;
+            }
             let Some(at) = self.items.iter().position(|i| i.id == id) else {
                 // Taken back before it was saved.
                 if let Found::Saved(path) = found {
@@ -174,6 +193,7 @@ impl Pasted {
                 continue;
             };
             match found {
+                Found::Picked(_) => {}
                 Found::Saved(path) => self.items[at].path = Some(path),
                 Found::Thumb(img) => {
                     let name = format!("pasted-{id}");
@@ -185,9 +205,6 @@ impl Pasted {
                     ok = false;
                 }
             }
-        }
-        if self.items.is_empty() {
-            self.sending = false;
         }
         ok
     }
@@ -206,26 +223,37 @@ impl Pasted {
         while let Some(id) = self.items.first().map(|i| i.id) {
             self.remove(id);
         }
-        self.sending = false;
     }
 
     /// Enter or Send: everything goes, once all of it is ready.
     pub fn confirm(&mut self) {
-        self.sending = !self.items.is_empty();
+        self.confirmed = self.next;
+    }
+
+    fn sending(&self) -> bool {
+        self.items.iter().any(|i| i.id <= self.confirmed)
     }
 
     /// The files to send now, if they were confirmed and are all ready.
     fn ready(&mut self) -> Vec<PathBuf> {
-        if !self.sending || self.items.iter().any(|i| i.path.is_none()) {
+        let confirmed = self.confirmed;
+        let goes = |i: &Item| i.id <= confirmed;
+        if self.items.iter().any(|i| goes(i) && i.path.is_none()) {
             return vec![];
         }
-        self.sending = false;
-        self.items.drain(..).filter_map(|i| i.path).collect()
+        // Items are in the order of their ids.
+        let n = self.items.iter().take_while(|i| goes(i)).count();
+        self.items.drain(..n).filter_map(|i| i.path).collect()
     }
 }
 
+/// The message box, which must keep its id while the strip comes and goes.
+pub(super) fn message_box() -> egui::Id {
+    egui::Id::unique("message-box")
+}
+
 impl Gui {
-    /// What is pasted and not sent yet, above the message box.
+    /// What is pasted or picked and not sent yet, above the message box.
     pub(super) fn pasted_strip(&mut self, ui: &mut egui::Ui) {
         if !self.pasted.poll(ui.ctx()) {
             self.note("Couldn't read the picture on the clipboard".into(), true);
@@ -279,7 +307,7 @@ impl Gui {
         if let Some(id) = remove {
             self.pasted.remove(id);
         }
-        let hint = if self.pasted.sending {
+        let hint = if self.pasted.sending() {
             "Sending\u{2026}"
         } else {
             "Not sent yet: Enter sends, Esc takes it back"
@@ -356,6 +384,26 @@ mod tests {
         let sent = p.ready();
         assert_eq!(sent.len(), 1);
         delete_ours(&sent[0]);
+    }
+
+    /// A file that turns up while the confirmed ones are on their way (the
+    /// "Open" box was still up) isn't sent along with them.
+    #[test]
+    fn a_later_file_waits_for_its_own_enter() {
+        let ctx = egui::Context::default();
+        let mut p = Pasted::default();
+        p.add_bitmap(&ctx, test_bmp(40, 30));
+        p.confirm();
+        p.picker(&ctx)("C:/late.txt".into());
+        settle(&mut p, &ctx);
+        let sent = p.ready();
+        assert_eq!(sent.len(), 1);
+        delete_ours(&sent[0]);
+        assert!(p.ready().is_empty());
+        assert_eq!(p.items.len(), 1);
+        assert!(!p.sending());
+        p.confirm();
+        assert_eq!(p.ready(), [PathBuf::from("C:/late.txt")]);
     }
 
     #[test]
