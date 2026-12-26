@@ -118,6 +118,8 @@ const VIDEO_TEXTURE: TextureOptions = TextureOptions {
     ..TextureOptions::LINEAR
 };
 
+/// The full screen key on the player's picture.
+const FULL_SCREEN_KEY: Vec2 = Vec2::new(36.0, 28.0);
 /// The chat is a slim column beside the stage: this share of the window,
 /// kept between these widths.
 const CHAT_SHARE: f32 = 0.3;
@@ -2922,8 +2924,9 @@ impl Gui {
         self.flipped = Some(std::time::Instant::now());
     }
 
-    /// What the remote just did, over the picture for a moment.
-    fn tv_osd(&self, ui: &egui::Ui, video: Rect) {
+    /// What the remote just did, over the picture for a moment, `right` from
+    /// its right edge.
+    fn tv_osd(&self, ui: &egui::Ui, video: Rect, right: f32) {
         let time = ui.input(|i| i.time);
         let p = ui.painter_at(video);
         if let Some(age) = self.flipped.map(|at| at.elapsed().as_secs_f32())
@@ -2937,7 +2940,7 @@ impl Gui {
             if age < CHANNEL_OSD {
                 theme::osd(
                     &p,
-                    egui::pos2(video.right() - 24.0, video.top() + 30.0),
+                    egui::pos2(video.right() - right, video.top() + 26.0),
                     egui::Align2::RIGHT_CENTER,
                     label,
                     22.0,
@@ -2947,11 +2950,11 @@ impl Gui {
         }
     }
 
-    /// Full screen, on the picture's bottom right corner: 60% see-through
+    /// Full screen, on the picture's top right corner: 60% see-through
     /// until the mouse is on it.
     fn full_screen_key(&mut self, ui: &mut egui::Ui, video: Rect) {
-        let size = Vec2::new(36.0, 28.0);
-        let at = Rect::from_min_size(video.right_bottom() - size - Vec2::splat(12.0), size);
+        let size = FULL_SCREEN_KEY;
+        let at = Rect::from_min_size(video.right_top() + Vec2::new(-size.x - 12.0, 12.0), size);
         let mut on = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(at)
@@ -3112,7 +3115,9 @@ impl Gui {
             theme::tape_counter(&ui.painter_at(video), video, Some(secs), time);
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
-        self.tv_osd(ui, video);
+        // Beside the full screen key, not under it.
+        let key = if shown { FULL_SCREEN_KEY.x } else { 0.0 };
+        self.tv_osd(ui, video, 24.0 + key);
         if let Some((_, id)) = &on_tv
             && !tv_off
         {
@@ -3876,7 +3881,7 @@ impl Gui {
                     toggle = true;
                 }
                 on_media.on_hover_text("Click to play or pause");
-                self.tv_osd(ui, at);
+                self.tv_osd(ui, at, 24.0);
                 // The controls, exactly as wide as the picture.
                 let bar = Rect::from_min_size(
                     pos2(at.left(), at.bottom() + 8.0),
@@ -4956,7 +4961,7 @@ impl Gui {
                     ui.centered_and_justified(|ui| self.draw_preview(ui, slot, area));
                 }
                 self.note_channel();
-                self.tv_osd(ui, rect);
+                self.tv_osd(ui, rect, 24.0);
                 // Double-click leaves full screen, as it closes the pop-out.
                 if ui
                     .interact(rect, egui::Id::unique("fullscreen-exit"), Sense::click())
@@ -7778,11 +7783,12 @@ mod tests {
         gui.tv_off = false;
         gui.diagnostics = false;
         run(&mut gui, hover(up));
-        // Full screen, on the picture: above the keys under it, and it
-        // doesn't count as a click on the stream.
+        // Full screen, on the picture's top right corner: it doesn't count
+        // as a click on the stream.
         let full = gui.player_keys["Full screen"];
-        assert!(full.bottom() < gui.player_keys["Mute"].top());
-        assert!(full.top() > gui.player_keys["Power"].bottom() + 100.0);
+        let power = gui.player_keys["Power"];
+        assert!(full.top() > power.bottom() && full.top() < power.bottom() + 40.0);
+        assert!((full.right() - power.right()).abs() < 20.0);
         click(&mut gui, full.center());
         assert!(gui.fullscreen, "full screen did nothing");
         assert!(gui.pips.is_empty());
