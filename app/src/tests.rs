@@ -285,7 +285,9 @@ async fn leaving_a_group_takes_only_you_out() {
     carol
         .until("carol has no group", |s| s.groups.is_empty())
         .await;
-    alice.expect("left the group").await;
+    // From Carol herself, or from Bob's removal of her if that came first:
+    // the two are worded differently.
+    alice.expect(" left ").await;
     for p in [&mut alice, &mut bob] {
         p.until("two left", |s| s.members.len() == 2).await;
     }
