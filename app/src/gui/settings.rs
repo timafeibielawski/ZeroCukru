@@ -66,17 +66,31 @@ fn star(p: &egui::Painter, c: Pos2, r: f32, seed: u32, color: Color32) {
     scribble(p, &pts, seed, 1.0, Stroke::new(1.6, color));
 }
 
-fn heart(p: &egui::Painter, c: Pos2, s: f32, seed: u32) {
-    let pts: Vec<Pos2> = (0..=32)
-        .map(|i| {
-            let t = i as f32 / 32.0 * std::f32::consts::TAU;
-            let x = 16.0 * t.sin().powi(3);
-            let y =
-                13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
-            c + vec2(x, -y) * (s / 16.0)
-        })
-        .collect();
-    scribble(p, &pts, seed, 0.5, Stroke::new(1.8, RED_PEN));
+/// Three sugar cubes piled up, as a quick pen sketch; `s` is a cube's side.
+fn sugar(p: &egui::Painter, c: Pos2, s: f32, seed: u32) {
+    let pen = Stroke::new(1.6, RED_PEN);
+    let (w, h) = (s * 0.87, s * 0.5);
+    for (i, (dx, dy)) in [(-w * 1.08, 0.0), (w * 1.08, 0.0), (0.0, -s * 1.5)]
+        .into_iter()
+        .enumerate()
+    {
+        // The middle corner, where the three faces meet.
+        let m = c + vec2(dx, dy);
+        let rim = [
+            vec2(0.0, 0.0),
+            vec2(-w, -h),
+            vec2(0.0, -2.0 * h),
+            vec2(w, -h),
+            vec2(0.0, 0.0),
+            vec2(0.0, s),
+            vec2(-w, s - h),
+            vec2(-w, -h),
+        ];
+        let side = [vec2(w, -h), vec2(w, s - h), vec2(0.0, s)];
+        let seed = seed + i as u32 * 7;
+        scribble(p, &rim.map(|v| m + v), seed, 0.5, pen);
+        scribble(p, &side.map(|v| m + v), seed + 3, 0.5, pen);
+    }
 }
 
 fn spiral(p: &egui::Painter, c: Pos2, r: f32, seed: u32) {
@@ -741,7 +755,7 @@ impl Gui {
             star(&p, pos2(r.right() - 130.0, r.top() + 34.0), 9.0, 5, RED_PEN);
             star(&p, pos2(r.right() - 28.0, r.top() + 112.0), 6.0, 6, INK);
         }
-        heart(&p, pos2(r.left() + 46.0, r.bottom() - 40.0), 11.0, 8);
+        sugar(&p, pos2(r.left() + 46.0, r.bottom() - 40.0), 11.0, 8);
         spiral(&p, pos2(r.right() - 40.0, r.bottom() - 36.0), 16.0, 11);
         smiley(&p, pos2(r.left() + 45.0, r.top() + 150.0), 12.0, 13);
 

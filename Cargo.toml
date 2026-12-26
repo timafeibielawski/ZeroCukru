@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.11"
+version = "1.3.0"
 edition = "2024"
 license = "FSL-1.1-ALv2"
 
@@ -25,3 +25,8 @@ license = "FSL-1.1-ALv2"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Audio tests push minutes of sound through the voice code; unoptimised they
+# take minutes too.
+[profile.dev.package.zc-voice]
+opt-level = 2

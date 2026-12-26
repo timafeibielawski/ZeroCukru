@@ -319,6 +319,9 @@ pub struct MediaShared {
     stream_muted: AtomicBool,
     /// Loudness of the join, leave and message sounds (f32 bits, 1 = 100%).
     cue_volume: AtomicU32,
+    /// For tests: the join (true) and leave cues asked for.
+    #[cfg(test)]
+    pub(crate) chimes: Mutex<Vec<bool>>,
     local_previewing: AtomicBool,
     /// Position and length (ms) of the file playing on this PC.
     preview_progress: Mutex<Option<(Arc<AtomicU64>, Arc<AtomicU64>)>>,
@@ -457,6 +460,8 @@ impl MediaShared {
             deafened: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
             // Tests join calls: not a sound from them.
+            #[cfg(test)]
+            chimes: Mutex::default(),
             cue_volume: AtomicU32::new(if cfg!(test) { 0f32 } else { 1.0 }.to_bits()),
             local_previewing: AtomicBool::new(false),
             preview_progress: Mutex::new(None),
@@ -1115,6 +1120,8 @@ impl MediaShared {
 
     /// The short cue for someone joining (or leaving) the call.
     pub fn chime(&self, join: bool) {
+        #[cfg(test)]
+        self.chimes.lock().unwrap().push(join);
         if let Some(cue) = self.cue(usize::from(!join)) {
             self.with_mixer(|m| m.chime(cue));
         }

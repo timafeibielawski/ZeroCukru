@@ -12,10 +12,14 @@
 //! rate follows Valin's method: it slows down when we talk over the far
 //! end (double talk), so our own voice doesn't wreck what it learned.
 //! What it can't model (speaker distortion, a moving room) is turned down
-//! afterwards per frequency by a residual echo suppressor.
+//! afterwards per frequency by a residual echo suppressor. That one also
+//! learns how loud the echo is next to what the speakers play, so it holds
+//! the echo down before the filter has learned the room and where it can't.
+//! While only the far end is heard, everything is faded out.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -28,8 +32,10 @@ pub const MAX_DELAY_MS: usize = 400;
 pub const FILTER_MS: usize = 150;
 const PARTS: usize = FILTER_MS * 48 / BLOCK;
 const MAX_LAG: usize = MAX_DELAY_MS * 48 / BLOCK;
-/// Blocks of loudness compared when looking for the delay (2 s).
+/// Blocks of loudness compared when looking for the delay (2 s), and how
+/// many are enough for a first look (0.75 s).
 const DELAY_WINDOW: usize = 400;
+const DELAY_FIRST: usize = 150;
 /// The filter starts this many blocks before the found delay, for
 /// reflections that arrive a little early and for a delay found a little
 /// late. Delay changes within it (the mic and speaker clocks drifting
@@ -51,8 +57,11 @@ type C = Complex<f32>;
 /// steps, and twice the rate still stays stable on real speech.
 const RATE_BOOST: f32 = 2.0;
 
-/// What the speakers played, as the canceller's reference. The speaker
-/// callback pushes, the microphone side pulls the same amount it captures.
+/// What the speakers played, as the canceller's reference, kept against
+/// the clock: the speaker side says when each stretch was handed over, and
+/// the mic side reads what was playing when its own samples came in. The
+/// two devices start at different moments, run on clocks that drift apart
+/// and drop out now and then; counting samples alone goes wrong on each.
 #[derive(Default)]
 pub struct Reference {
     inner: Mutex<RefState>,
@@ -61,57 +70,283 @@ pub struct Reference {
 #[derive(Default)]
 struct RefState {
     buf: VecDeque<f32>,
-    /// Samples handed out as silence because none had come yet; skipped
-    /// when they do, so the two sides stay lined up.
-    owed: usize,
-    /// Times the reference had to be re-lined up.
-    pub resyncs: u64,
+    /// Position of the first sample in `buf`, counted from the start.
+    first: u64,
+    /// Where the speakers were, and when.
+    at: Option<(f64, f64)>,
 }
 
-/// More reference waiting than this (in samples) means the speaker side
-/// ran ahead: drop down to [`REF_KEEP`] so the echo still comes after its
-/// reference.
-const REF_MAX: usize = 48 * 60;
-const REF_KEEP: usize = 48 * 10;
+/// Reference kept, in samples (2 s): far more than the mic side lags.
+const REF_KEEP: usize = 48_000 * 2;
+/// With no word from the speakers for this long, they have stopped.
+const SPEAKER_STALL: f64 = 0.2;
+
+/// Seconds on the clock both sides use.
+pub fn now() -> f64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
 
 impl Reference {
     /// Interleaved stereo at 48 kHz, as the mixer makes it.
     pub fn push_stereo(&self, pcm: &[f32]) {
         let mut s = self.inner.lock().unwrap();
-        for p in pcm.chunks(2) {
-            let v = (p[0] + p.get(1).copied().unwrap_or(p[0])) * 0.5;
-            if s.owed > 0 {
-                s.owed -= 1;
+        s.buf.extend(
+            pcm.chunks(2)
+                .map(|p| (p[0] + p.get(1).copied().unwrap_or(p[0])) * 0.5),
+        );
+        if s.buf.len() > REF_KEEP {
+            let drop = s.buf.len() - REF_KEEP;
+            s.buf.drain(..drop);
+            s.first += drop as u64;
+        }
+    }
+
+    /// The speakers took all that was pushed but the last `waiting`
+    /// samples, at time `t` (see [`now`]).
+    pub fn played(&self, waiting: f64, t: f64) {
+        let mut s = self.inner.lock().unwrap();
+        let pushed = (s.first + s.buf.len() as u64) as f64;
+        s.at = Some((pushed - waiting, t));
+    }
+
+    /// Where the speakers are at time `t`; none if they never started.
+    pub fn position(&self, t: f64) -> Option<f64> {
+        let (pos, at) = self.inner.lock().unwrap().at?;
+        Some(pos + 48_000.0 * (t - at).clamp(0.0, SPEAKER_STALL))
+    }
+
+    /// `n` samples from position `from` (which may fall between samples),
+    /// silence where there is nothing.
+    fn read(&self, from: f64, step: f64, n: usize) -> Vec<f32> {
+        let s = self.inner.lock().unwrap();
+        let at = |i: i64| -> f32 {
+            let i = i - s.first as i64;
+            if i < 0 {
+                0.0
             } else {
-                s.buf.push_back(v);
+                s.buf.get(i as usize).copied().unwrap_or(0.0)
+            }
+        };
+        (0..n)
+            .map(|k| {
+                let x = from + k as f64 * step;
+                let i = x.floor() as i64;
+                let f = (x - i as f64) as f32;
+                let (a, b, c, d) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+                // Cubic (Catmull-Rom) between the samples.
+                b + 0.5
+                    * f
+                    * (c - a + f * (2.0 * a - 5.0 * b + 4.0 * c - d + f * (3.0 * (b - c) + d - a)))
+            })
+            .collect()
+    }
+}
+
+/// The reference is read this far behind the speakers' position (20 ms), so
+/// what is asked for has always been pushed. It only adds to the echo's
+/// delay, which the canceller finds by itself.
+const REF_BEHIND: f64 = 960.0;
+/// The two sides further apart than this from what was expected (15 ms), a
+/// few times in a row: something dropped out, and the reading moves there.
+const REF_JUMP: f64 = 720.0;
+const REF_JUMP_AFTER: usize = 5;
+/// Observations averaged once settled (about 5 s of mic blocks).
+const REF_AVERAGE: f64 = 500.0;
+/// The reading speeds up or slows down by at most this share.
+const REF_SLEW: f64 = 0.0005;
+
+/// The mic's side of the [`Reference`]: how far the speakers' position is
+/// ahead of the mic's, followed smoothly.
+#[derive(Default)]
+pub struct Aligner {
+    /// Mic samples taken in, and handed on.
+    heard: f64,
+    read: f64,
+    /// The offset seen (averaged), and the one in use.
+    seen: f64,
+    used: f64,
+    count: f64,
+    off: Vec<f64>,
+}
+
+impl Aligner {
+    /// `n` more mic samples (at 48 kHz) came in while the speakers stood at
+    /// `speaker`.
+    pub fn heard(&mut self, n: usize, speaker: Option<f64>) {
+        self.heard += n as f64;
+        let Some(speaker) = speaker else { return };
+        let offset = speaker - self.heard;
+        if self.count == 0.0 {
+            (self.seen, self.used, self.count) = (offset, offset, 1.0);
+            return;
+        }
+        if (offset - self.seen).abs() > REF_JUMP {
+            self.off.push(offset);
+            if self.off.len() >= REF_JUMP_AFTER {
+                self.off.sort_by(f64::total_cmp);
+                let mid = self.off[self.off.len() / 2];
+                tracing::debug!("echo reference moved {:.0} ms", (mid - self.seen) / 48.0);
+                (self.seen, self.used, self.count) = (mid, mid, 1.0);
+                self.off.clear();
+            }
+            return;
+        }
+        self.off.clear();
+        self.count = (self.count + 1.0).min(REF_AVERAGE);
+        self.seen += (offset - self.seen) / self.count;
+    }
+
+    /// What the speakers played with the next `n` mic samples.
+    pub fn pull(&mut self, r: &Reference, n: usize) -> Vec<f32> {
+        let from = self.read + self.used - REF_BEHIND;
+        self.read += n as f64;
+        if self.count == 0.0 {
+            return vec![0.0; n];
+        }
+        let most = REF_SLEW * n as f64;
+        let turn = (self.seen - self.used).clamp(-most, most);
+        self.used += turn;
+        r.read(from, 1.0 + turn / n as f64, n)
+    }
+}
+
+/// Bands the residual echo's loudness is learned in, as edges in bins of
+/// 100 Hz.
+const BANDS: [usize; 18] = [
+    1, 2, 3, 4, 5, 7, 9, 12, 15, 19, 24, 30, 38, 48, 62, 82, 120, 241,
+];
+const NBANDS: usize = BANDS.len() - 1;
+/// The echo comes a little after what made it: the far end's loudness
+/// counts for this many blocks (80 ms), then fades as the room does.
+const FAR_HOLD: usize = 16;
+/// How fast that is, per block.
+const ROOM_DECAY: f32 = 0.87;
+/// The echo is taken to be this many times (6 dB) stronger than learned:
+/// syllables stand out of the average.
+const OVER: f32 = 4.0;
+/// Quietest and loudest the echo is ever taken to be, next to the far end.
+const PATH_MIN: f32 = 1e-5;
+const PATH_MAX: f32 = 4.0;
+/// Before anything is known: as loud as the far end. It comes down within
+/// half a second of hearing otherwise.
+const PATH_START: f32 = 1.0;
+/// Far-end power in a band that counts as playing (16-bit units, windowed).
+const FAR_ON: f32 = 2e7;
+/// After we were heard, the fade-out waits this many blocks (200 ms).
+const NEAR_HOLD: u32 = 40;
+/// How far everything is faded while only the far end is heard (-30 dB).
+const DUCK: f32 = 0.03;
+
+/// Learns, per band, how loud the echo left in the mic is next to what the
+/// speakers play, without needing the exact waveform.
+struct EchoPath {
+    /// Far-end power of the last blocks, and its loudness as held.
+    recent: VecDeque<[f32; NBANDS]>,
+    far: [f32; NBANDS],
+    /// Mic power (after the filter), smoothed.
+    mic: [f32; NBANDS],
+    /// The same, fading like `far`, to compare the two fairly.
+    mic_held: [f32; NBANDS],
+    /// Echo power over far-end power.
+    path: [f32; NBANDS],
+    /// Running averages of both sides' loudness, for whether they move
+    /// together: far, mic, far², mic², far·mic.
+    stats: [f32; 5],
+    steps: u32,
+    near_hold: u32,
+    duck: f32,
+}
+
+impl EchoPath {
+    fn new() -> Self {
+        Self {
+            recent: VecDeque::with_capacity(FAR_HOLD + 1),
+            far: [0.0; NBANDS],
+            mic: [0.0; NBANDS],
+            mic_held: [0.0; NBANDS],
+            path: [PATH_START; NBANDS],
+            stats: [0.0; 5],
+            steps: 0,
+            near_hold: 0,
+            duck: 1.0,
+        }
+    }
+
+    /// Takes the far-end and mic power per bin. Returns the echo expected
+    /// per band, and whether only the far end is heard.
+    fn step(&mut self, far: &[f32], mic: &[f32]) -> ([f32; NBANDS], bool) {
+        let bands = |x: &[f32]| -> [f32; NBANDS] {
+            std::array::from_fn(|b| x[BANDS[b]..BANDS[b + 1]].iter().sum())
+        };
+        self.recent.push_back(bands(far));
+        if self.recent.len() > FAR_HOLD {
+            self.recent.pop_front();
+        }
+        let raw = bands(mic);
+        let (mut fl, mut ml) = (0.0f32, 0.0f32);
+        for b in 0..NBANDS {
+            let f = self.recent.iter().map(|r| r[b]).fold(0.0, f32::max);
+            self.far[b] = (self.far[b] * ROOM_DECAY).max(f);
+            self.mic[b] += 0.3 * (raw[b] - self.mic[b]);
+            self.mic_held[b] = (self.mic_held[b] * ROOM_DECAY).max(self.mic[b]);
+            // 200 Hz to 4 kHz, where voices are.
+            if (2..13).contains(&b) {
+                fl += self.far[b];
+                ml += self.mic[b];
             }
         }
-        // Nobody pulling (listening without a mic): keep it bounded.
-        if s.buf.len() > 2 * REF_MAX {
-            let drop = s.buf.len() - REF_MAX;
-            s.buf.drain(..drop);
+        let playing = fl > FAR_ON;
+        // Do the two get louder and quieter together (over about 1 s)?
+        let (x, y) = ((fl + 1e5).ln(), (ml + 1e3).ln());
+        self.steps = self.steps.saturating_add(1);
+        let k = (1.0 / self.steps as f32).max(0.005);
+        for (s, v) in self.stats.iter_mut().zip([x, y, x * x, y * y, x * y]) {
+            *s += k * (v - *s);
         }
-    }
-
-    /// The next `n` samples (silence where none came yet).
-    pub fn pull(&self, n: usize) -> Vec<f32> {
-        let mut s = self.inner.lock().unwrap();
-        if s.buf.len() > REF_MAX + n {
-            let drop = s.buf.len() - REF_KEEP - n;
-            s.buf.drain(..drop);
-            s.resyncs += 1;
+        let [mx, my, xx, yy, xy] = self.stats;
+        let (vx, vy) = (xx - mx * mx, yy - my * my);
+        let together = if vx > 0.05 && vy > 0.05 {
+            (xy - mx * my) / (vx * vy).sqrt()
+        } else {
+            0.0
+        };
+        let mut echo = [0.0f32; NBANDS];
+        let (mut heard, mut on) = (0, 0);
+        for b in 0..NBANDS {
+            if playing && self.far[b] > FAR_ON * 0.02 {
+                let ratio = self.mic_held[b] / self.far[b];
+                // The mic is never quieter than the echo in it, so a lower
+                // ratio is believed soon. A higher one may be us talking:
+                // only when both sides move together is it the echo.
+                let k = if ratio < self.path[b] {
+                    0.975
+                } else if together > 0.7 {
+                    1.04
+                } else {
+                    1.0006
+                };
+                let to = self.path[b] * k;
+                self.path[b] = if k < 1.0 {
+                    to.max(ratio)
+                } else {
+                    to.min(ratio)
+                }
+                .clamp(PATH_MIN, PATH_MAX);
+            }
+            echo[b] = OVER * self.path[b] * self.far[b];
+            if (2..13).contains(&b) {
+                on += 1;
+                heard += (self.mic[b] > 2.0 * echo[b] && self.mic[b] > 1e6) as u32;
+            }
         }
-        let have = s.buf.len().min(n);
-        let mut out: Vec<f32> = s.buf.drain(..have).collect();
-        if have < n {
-            s.owed = (s.owed + n - have).min(REF_MAX);
-            out.resize(n, 0.0);
+        // We talk when a good part of the bands holds more than the echo.
+        if heard * 3 >= on {
+            self.near_hold = NEAR_HOLD;
+        } else {
+            self.near_hold = self.near_hold.saturating_sub(1);
         }
-        out
-    }
-
-    pub fn resyncs(&self) -> u64 {
-        self.inner.lock().unwrap().resyncs
+        (echo, playing && self.near_hold == 0)
     }
 }
 
@@ -152,6 +387,8 @@ pub struct EchoCanceller {
     y_prev: Vec<f32>,
     overlap: Vec<f32>,
     gain: Vec<f32>,
+    x_win_prev: Vec<f32>,
+    path: EchoPath,
     // Scratch.
     time: Vec<f32>,
     spec: Vec<C>,
@@ -215,6 +452,8 @@ impl EchoCanceller {
             y_prev: vec![0.0; BLOCK],
             overlap: vec![0.0; BLOCK],
             gain: vec![1.0; BINS],
+            x_win_prev: vec![0.0; BLOCK],
+            path: EchoPath::new(),
             time: vec![0.0; 2 * BLOCK],
             spec: vec![C::default(); BINS],
             history: VecDeque::new(),
@@ -231,12 +470,6 @@ impl EchoCanceller {
     /// The echo delay in use, in ms.
     pub fn delay_ms(&self) -> usize {
         self.delay / 48
-    }
-
-    /// The reference was cut and lined up again: the delay is unknown.
-    pub fn realign(&mut self) {
-        self.forget();
-        self.candidate = None;
     }
 
     /// Starts learning the echo path afresh (after the delay moved).
@@ -264,9 +497,10 @@ impl EchoCanceller {
             self.mic_env.pop_front();
         }
         self.blocks += 1;
-        if self.far_env.len() < keep || !self.blocks.is_multiple_of(50) {
+        if self.far_env.len() < DELAY_FIRST + MAX_LAG || !self.blocks.is_multiple_of(50) {
             return;
         }
+        let window = self.far_env.len() - MAX_LAG;
         let m: Vec<f32> = self.mic_env.iter().skip(MAX_LAG).copied().collect();
         let f: Vec<f32> = self.far_env.iter().copied().collect();
         let stats = |x: &[f32]| {
@@ -277,7 +511,7 @@ impl EchoCanceller {
         let (mm, mv) = stats(&m);
         let mut best = (0usize, 0.0f32);
         for lag in 0..=MAX_LAG {
-            let fx = &f[MAX_LAG - lag..MAX_LAG - lag + DELAY_WINDOW];
+            let fx = &f[MAX_LAG - lag..MAX_LAG - lag + window];
             let (fm, fv) = stats(fx);
             // The far end has to have said something to learn from.
             if fv < 1.0 || mv < 1e-6 {
@@ -584,20 +818,48 @@ impl EchoCanceller {
         for (i, v) in yf_frame.iter_mut().enumerate() {
             *v *= self.window[i];
         }
+        // The far end on the same windowed frame, for the echo's loudness.
+        let mut xw = self.x_win_prev.clone();
+        xw.extend_from_slice(&far);
+        self.x_win_prev.copy_from_slice(&far);
+        for (v, w) in xw.iter_mut().zip(&self.window) {
+            *v *= w;
+        }
         let mut es = self.forward(&ef_frame);
         let ys = self.forward(&yf_frame);
+        let power = |s: &[C]| s.iter().map(|c| c.norm_sqr()).collect::<Vec<f32>>();
+        let xw = power(&self.forward(&xw));
+        let (echo, only) = self.path.step(&xw, &power(&es));
+        let mut left = [1.0f32; NBANDS];
+        for b in 0..NBANDS {
+            let m = self.path.mic[b] + 1.0;
+            left[b] = ((m - echo[b]) / m).clamp(0.0, 1.0);
+        }
+        // Fades out over about 30 ms and back in within 5.
+        let to = if only { DUCK } else { 1.0 };
+        let duck = &mut self.path.duck;
+        *duck = if to < *duck {
+            *duck * 0.6 + to * 0.4
+        } else {
+            to
+        };
+        let duck = *duck;
+        let mut band = 0;
         let residual_share = self.leak.clamp(0.05, 1.0);
         for k in 0..BINS {
             let e2 = es[k].norm_sqr() + 1.0;
             let r = residual_share * ys[k].norm_sqr();
-            let g = ((e2 - 2.0 * r) / e2).clamp(MIN_GAIN, 1.0);
+            while band + 1 < NBANDS && k >= BANDS[band + 1] {
+                band += 1;
+            }
+            let g = ((e2 - 2.0 * r) / e2).min(left[band]).clamp(MIN_GAIN, 1.0);
             // Drop fast, recover a little slower: no flutter.
             self.gain[k] = if g < self.gain[k] {
                 g
             } else {
                 0.6 * self.gain[k] + 0.4 * g
             };
-            es[k] *= self.gain[k];
+            es[k] *= self.gain[k] * duck;
         }
         let out = self.inverse(&es);
         for i in 0..BLOCK {
@@ -605,9 +867,10 @@ impl EchoCanceller {
             self.overlap[i] = out[BLOCK + i] * self.window[BLOCK + i];
         }
 
-        // A strong echo estimate and the filter took most of the mic away
-        // (9 dB or more): nobody here was talking.
-        self.echo_only = self.adapted && syy > n * 1e4 && sdd > 8.0 * see;
+        // Nobody here is talking, by the bands' loudness or because the
+        // filter took most of the mic away (9 dB or more).
+        self.echo_only =
+            only || (self.adapted && syy > n * 1e4 && sdd > 8.0 * see && self.path.near_hold == 0);
         if syy > n * 1000.0 && sdd > 0.0 {
             let erle = 10.0 * (sdd / see).max(1e-3).log10();
             self.erle_db = 0.95 * self.erle_db + 0.05 * erle;
@@ -802,17 +1065,147 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reference_stays_lined_up() {
+    /// Both sides on their own clocks, as devices run them: 10 ms blocks,
+    /// the speakers starting `lead` seconds after the mic and running
+    /// `ppm` faster, taking a break at `gap`. The far end is a ramp, so
+    /// what the mic side reads says which moment it got. Returns how far
+    /// off it was at worst once settled, in samples.
+    fn worst_misread(lead: f64, ppm: f64, gap: Option<(f64, f64)>) -> f64 {
         let r = Reference::default();
-        // Nothing yet: silence, owed.
-        assert_eq!(r.pull(4), vec![0.0; 4]);
-        // The first four that come stand for the silence handed out.
-        r.push_stereo(&[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0]);
-        assert_eq!(r.pull(1), vec![5.0]);
-        // Far too much waiting: cut back.
-        r.push_stereo(&vec![0.5; 2 * (REF_MAX + 1000)]);
-        assert_eq!(r.pull(10).len(), 10);
-        assert_eq!(r.resyncs(), 1);
+        let mut a = Aligner::default();
+        let rate = 48_000.0 * (1.0 + ppm * 1e-6);
+        // Speaker position -> real time, block by block.
+        let mut times: Vec<f64> = vec![];
+        let mut t_spk = lead;
+        let mut rng = 5u32;
+        let mut jitter = move || {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (rng >> 8) as f64 / (1 << 24) as f64 * 0.003
+        };
+        let mut worst = 0.0f64;
+        let mut delays: Vec<(f64, f64)> = vec![];
+        for block in 1..=12_000usize {
+            let t = block as f64 * 0.01;
+            while t_spk <= t {
+                if let Some((at, len)) = gap
+                    && t_spk >= at
+                    && t_spk < at + len
+                {
+                    t_spk = at + len;
+                    continue;
+                }
+                // Ramp: sample value = position / 1e5.
+                let p = times.len() * 480;
+                let pcm: Vec<f32> = (p..p + 480).flat_map(|i| [(i as f32) / 1e5; 2]).collect();
+                r.push_stereo(&pcm);
+                times.push(t_spk);
+                r.played(0.0, t_spk + jitter());
+                t_spk += 480.0 / rate;
+            }
+            a.heard(480, r.position(t + jitter()));
+            if block % 2 == 0 {
+                let got = a.pull(&r, 960);
+                let p = got[0] as f64 * 1e5;
+                let i = (p / 480.0) as usize;
+                if p > 0.0 && i < times.len() {
+                    let real = times[i] + (p - i as f64 * 480.0) / rate;
+                    delays.push((t, (t - 0.02 - real) * 48_000.0));
+                }
+            }
+        }
+        let after = |from: f64| delays.iter().filter(move |d| d.0 > from);
+        let settled = gap.map_or(5.0, |g| g.0 + g.1 + 5.0);
+        let mid = after(settled).map(|d| d.1).sum::<f64>() / after(settled).count() as f64;
+        for d in after(settled) {
+            worst = worst.max((d.1 - mid).abs());
+        }
+        worst
+    }
+
+    #[test]
+    fn reference_follows_the_clock() {
+        for (lead, ppm, gap) in [
+            (0.0, 0.0, None),
+            // The mic opens first, as it always does here.
+            (0.08, 0.0, None),
+            (0.3, 100.0, None),
+            (0.05, -100.0, None),
+            // The speakers stop for a while and come back.
+            (0.05, 30.0, Some((20.0, 1.3))),
+        ] {
+            let off = worst_misread(lead, ppm, gap);
+            // Within 2 ms for two minutes (the ramp's own rounding included).
+            assert!(
+                off < 96.0,
+                "lead {lead} ppm {ppm} {gap:?}: {off:.0} samples off"
+            );
+        }
+    }
+
+    #[test]
+    fn no_speakers_no_reference() {
+        let r = Reference::default();
+        let mut a = Aligner::default();
+        a.heard(480, r.position(1.0));
+        assert_eq!(a.pull(&r, 4), vec![0.0; 4]);
+    }
+
+    /// A laptop on a desk: a small, distorting speaker close to the mic,
+    /// from a cold start, with the far end talking first, us alone next,
+    /// then both.
+    #[test]
+    fn a_distorting_speaker_is_silenced_and_we_are_heard() {
+        let len = 48_000 * 18;
+        let far = talker(3, len, 0.4);
+        let driven: Vec<f32> = far.iter().map(|v| (v * 6.0).tanh() / 8.0).collect();
+        let echo = convolve(&driven, &room(48 * 60, 48 * 40));
+        let far: Vec<f32> = far
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if (8..12).contains(&(i / 48_000)) {
+                    0.0
+                } else {
+                    *v
+                }
+            })
+            .collect();
+        let echo: Vec<f32> = echo
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if (8..12).contains(&(i / 48_000)) {
+                    0.0
+                } else {
+                    *v
+                }
+            })
+            .collect();
+        let near: Vec<f32> = talker(9, len, 0.3)
+            .iter()
+            .enumerate()
+            .map(|(i, v)| if i >= 48_000 * 8 { *v } else { 0.0 })
+            .collect();
+        let mut aec = EchoCanceller::new();
+        let mut out = vec![];
+        for b in 0..len / BLOCK {
+            let r = b * BLOCK..(b + 1) * BLOCK;
+            let mut mic: Vec<f32> = r.clone().map(|i| echo[i] + near[i]).collect();
+            aec.process(&mut mic, &far[r]);
+            out.extend(mic);
+        }
+        let ratio = |a: &[f32], b: &[f32], from: usize, to: usize| {
+            let s = 48_000 * from..48_000 * to;
+            10.0 * (energy(&a[s.clone()]) / energy(&b[s])).log10()
+        };
+        let first = ratio(&echo, &out, 0, 2);
+        let then = ratio(&echo, &out, 3, 8);
+        let alone = ratio(&out, &near, 9, 12);
+        let both = ratio(&out, &near, 13, 18);
+        eprintln!("first {first:.1} then {then:.1} alone {alone:.1} both {both:.1}");
+        assert!(first > 15.0, "first seconds only {first:.1} dB down");
+        assert!(then > 35.0, "echo only {then:.1} dB down");
+        assert!(alone.abs() < 1.0, "our voice alone changed {alone:.1} dB");
+        assert!(both > -6.0, "our voice lost {both:.1} dB");
     }
 }

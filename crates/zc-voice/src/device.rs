@@ -491,7 +491,7 @@ fn open_input(
     let in_cfg = input.default_input_config().map_err(dev)?;
     let in_rate = in_cfg.sample_rate();
     let in_ch = in_cfg.channels() as usize;
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(PCM_QUEUE);
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<MicChunk>(PCM_QUEUE);
     let s = settings.clone();
     let in_stream = match in_cfg.sample_format() {
         SampleFormat::F32 => build_input::<f32>(&input, in_cfg.config(), in_ch, pcm_tx, s),
@@ -508,11 +508,18 @@ fn open_input(
     Ok(in_stream)
 }
 
+/// What the microphone heard, and where the speakers were just then (a
+/// position in the echo canceller's reference).
+struct MicChunk {
+    pcm: Vec<f32>,
+    speaker: Option<f64>,
+}
+
 fn build_input<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     channels: usize,
-    tx: SyncSender<Vec<f32>>,
+    tx: SyncSender<MicChunk>,
     settings: Arc<AudioSettings>,
 ) -> Result<cpal::Stream>
 where
@@ -523,12 +530,13 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
-                let mono = data
+                let speaker = settings.reference.position(crate::aec::now());
+                let pcm = data
                     .chunks(channels)
                     .map(|f| f.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32)
                     .collect();
                 // Never block the device's thread; count what is lost.
-                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(mono) {
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(MicChunk { pcm, speaker }) {
                     settings.overruns.fetch_add(1, Ordering::Relaxed);
                 }
             },
@@ -565,6 +573,11 @@ where
                     settings.reference.push_stereo(&mixed);
                     buf.extend(resampler.process(&mixed));
                 }
+                // This callback takes `frames` of what is waiting.
+                let left = (buf.len() / 2).saturating_sub(frames) as f64;
+                settings
+                    .reference
+                    .played(left * SAMPLE_RATE as f64 / rate as f64, crate::aec::now());
                 if buf.len() < frames * 2 {
                     settings.underruns.fetch_add(1, Ordering::Relaxed);
                 }
@@ -595,7 +608,7 @@ where
 }
 
 fn encoder_loop(
-    rx: Receiver<Vec<f32>>,
+    rx: Receiver<MicChunk>,
     in_rate: u32,
     settings: Arc<AudioSettings>,
     mut on_packet: impl FnMut(u32, Vec<u8>),
@@ -614,9 +627,11 @@ fn encoder_loop(
     let mut rumble = crate::dsp::Biquad::high_pass(90.0);
     let mut echo = crate::aec::EchoCanceller::new();
     let mut agc = crate::dsp::AutoGain::default();
+    let mut pause = crate::dsp::PauseDuck::default();
+    let mut near = crate::dsp::NearVoice::default();
     let mut focus = crate::dsp::VoiceFocus::default();
     let mut floor = crate::dsp::NoiseFloor::default();
-    let mut resyncs = settings.reference.resyncs();
+    let mut align = crate::aec::Aligner::default();
     let mut tuner = crate::tune::Tuner::new(std::time::Instant::now());
     let mut applied = (crate::tune::Tier::Clean, u16::MAX);
     let mut tune_frames = 0u32;
@@ -625,7 +640,9 @@ fn encoder_loop(
     let mut worst = 0u64;
     let mut worst_since = std::time::Instant::now();
     while let Ok(chunk) = rx.recv() {
-        pending.extend(resampler.process(&chunk));
+        let pcm = resampler.process(&chunk.pcm);
+        align.heard(pcm.len(), chunk.speaker);
+        pending.extend(pcm);
         while pending.len() >= FRAME {
             let started = std::time::Instant::now();
             let mut frame: Vec<f32> = pending.drain(..FRAME).collect();
@@ -655,12 +672,7 @@ fn encoder_loop(
             rumble.process(&mut frame);
             // Always pulled, so the reference keeps pace with the mic even
             // while cancelling is off.
-            let far = settings.reference.pull(FRAME);
-            let r = settings.reference.resyncs();
-            if r != resyncs {
-                resyncs = r;
-                echo.realign();
-            }
+            let far = align.pull(&settings.reference, FRAME);
             let mut echo_only = false;
             if !settings.echo_off.load(Ordering::Relaxed) {
                 echo_only = true;
@@ -708,6 +720,14 @@ fn encoder_loop(
             } else {
                 (voice, if stands_out { level } else { 0.0 })
             };
+            let raw = crate::rms(&frame);
+            let talking = voice >= VOICE_PROBABILITY && stands_out;
+            if denoising {
+                pause.process(&mut frame, talking);
+            }
+            if !settings.focus_off.load(Ordering::Relaxed) {
+                near.process(&mut frame, raw, talking);
+            }
             if !settings.auto_volume_off.load(Ordering::Relaxed) {
                 agc.process_in_noise(&mut frame, voice >= 0.6 && stands_out, floor.floor());
                 settings.auto_gain.store(
@@ -776,7 +796,11 @@ mod tests {
                     s * gain + fan * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
                 })
                 .collect();
-            tx.send(c).unwrap();
+            tx.send(MicChunk {
+                pcm: c,
+                speaker: None,
+            })
+            .unwrap();
         }
         drop(tx);
         let mut sent = vec![];
@@ -1102,6 +1126,131 @@ mod tests {
         println!("total clicks {total}, worst {worst:.3}");
     }
 
+    /// A call on speakers, through the whole microphone path: `far` comes
+    /// out of the speakers and back into the mic 70 ms later at `loud`,
+    /// with `near` talking. The mic opens 60 ms before the speakers, as in
+    /// the app. Returns what the friend gets, one value per input sample.
+    fn on_speakers(far: &[f32], near: &[f32], loud: f32, fx: VoiceEffects) -> Vec<f32> {
+        let settings = Arc::new(AudioSettings::default());
+        settings.apply(fx);
+        // Room for one block: the reference is fed in step with the mic.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let enc = {
+            let settings = settings.clone();
+            std::thread::spawn(move || {
+                let mut sent = vec![];
+                encoder_loop(rx, SAMPLE_RATE, settings, |seq, p| sent.push((seq, p)));
+                sent
+            })
+        };
+        let lead = 6;
+        for (i, n) in near.as_chunks::<480>().0.iter().enumerate() {
+            let t = 1.0 + i as f64 * 0.01;
+            if i >= lead {
+                let from = (i - lead) * 480;
+                let pcm: Vec<f32> = far[from..from + 480].iter().flat_map(|v| [*v; 2]).collect();
+                settings.reference.push_stereo(&pcm);
+                settings.reference.played(0.0, t);
+            }
+            let pcm = (0..480)
+                .map(|k| {
+                    // Reflections after the direct sound.
+                    let echo: f32 = [(0, 1.0), (310, 0.5), (1_130, -0.3), (2_410, 0.15)]
+                        .iter()
+                        .map(|(d, g)| {
+                            let at = (i * 480 + k).checked_sub(lead * 480 + 48 * 70 + d);
+                            at.map_or(0.0, |a| far[a] * g)
+                        })
+                        .sum();
+                    n[k] + loud * echo
+                })
+                .collect();
+            let speaker = settings.reference.position(t);
+            tx.send(MicChunk { pcm, speaker }).unwrap();
+        }
+        drop(tx);
+        let mut out = vec![0f32; near.len() + FRAME];
+        let mut dec = crate::opus::Decoder::new().unwrap();
+        for (seq, p) in enc.join().unwrap() {
+            let at = (seq as usize - 1) * FRAME;
+            let pcm = dec.decode(Some(&p), false);
+            for (o, v) in out[at..].iter_mut().zip(pcm.iter().step_by(2)) {
+                *o = *v;
+            }
+        }
+        out
+    }
+
+    /// What a friend hears of themselves when we are on speakers, on real
+    /// speech with every effect on, next to our own voice:
+    /// ZC_SPEECH_WAV=<16-bit 48 kHz wav>.
+    #[test]
+    #[ignore]
+    fn friends_do_not_hear_themselves() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        let len = speech.len() / 960 * 960;
+        let far: Vec<f32> = speech[..len].iter().map(|v| v * 0.5).collect();
+        let quiet = vec![0.0; len];
+        // Us: the same voice from elsewhere in the recording.
+        let near: Vec<f32> = (0..len)
+            .map(|i| speech[(i + len / 2) % len] * 0.3)
+            .collect();
+        let level = |x: &[f32]| 20.0 * crate::rms(x).max(1e-6).log10();
+        let all = VoiceEffects::default();
+        let off = VoiceEffects { echo: false, ..all };
+        for loud in [0.1, 0.4, 1.0] {
+            let was = level(&on_speakers(&far, &quiet, loud, off));
+            let now = on_speakers(&far, &quiet, loud, all);
+            let alone = on_speakers(&quiet, &near, loud, all);
+            let both = on_speakers(&far, &near, loud, all);
+            eprintln!(
+                "speakers {loud}: echo sent {was:.0} dB without, {:.0} dB with ({:.0} in the first 3 s); our voice {:.0} dB alone, {:.0} dB over the friend",
+                level(&now),
+                level(&now[..48_000 * 3]),
+                level(&alone),
+                level(&both)
+            );
+            assert!(level(&now) < was - 30.0);
+            assert!(level(&both) > level(&alone) - 6.0);
+        }
+    }
+
+    /// The same without a recording, so it always runs.
+    #[test]
+    fn echo_is_gone_though_the_mic_opened_first() {
+        let len = 48_000 * 10;
+        let mut rng = 3u32;
+        let mut lp = 0f32;
+        let far: Vec<f32> = (0..len)
+            .map(|i| {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                lp = 0.85 * lp + 0.15 * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5);
+                // Words of uneven length.
+                let t = i as f32 / 48_000.0;
+                lp * (1.0 + (t * 11.0).sin() * (t * 4.7).sin() + (t * 2.3).sin()).max(0.0)
+            })
+            .collect();
+        let quiet = vec![0.0; len];
+        let raw = VoiceEffects {
+            noise: false,
+            echo: false,
+            auto_volume: true,
+            focus: true,
+        };
+        let was = crate::rms(&on_speakers(&far, &quiet, 0.5, raw));
+        let now = crate::rms(&on_speakers(
+            &far,
+            &quiet,
+            0.5,
+            VoiceEffects { echo: true, ..raw },
+        ));
+        let cut = 20.0 * (was / now.max(1e-6)).log10();
+        assert!(cut > 30.0, "only {cut:.0} dB quieter");
+    }
+
     /// The whole microphone path on real speech with a fan behind it,
     /// effects on and off: ZC_SPEECH_WAV=<16-bit 48 kHz wav>.
     #[test]
@@ -1129,7 +1278,11 @@ mod tests {
                         s * 0.3 + 0.004 * ((rng >> 8) as f32 / (1 << 24) as f32 - 0.5)
                     })
                     .collect();
-                tx.send(c).unwrap();
+                tx.send(MicChunk {
+                    pcm: c,
+                    speaker: None,
+                })
+                .unwrap();
             }
             drop(tx);
             let mut packets = 0;

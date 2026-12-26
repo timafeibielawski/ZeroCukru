@@ -2371,7 +2371,7 @@ impl Gui {
             return;
         }
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(chans));
-        theme::pin().show(&mut c, |ui| {
+        theme::fizzy_pin(&mut c, |ui| {
             ui.set_min_size(chans.size() - Vec2::splat(26.0));
             ScrollArea::vertical()
                 .id_salt("channels")
@@ -2383,7 +2383,7 @@ impl Gui {
                 });
         });
         let mut m = ui.new_child(egui::UiBuilder::new().max_rect(members));
-        theme::pin().show(&mut m, |ui| {
+        theme::fizzy_pin(&mut m, |ui| {
             ui.set_min_size(members.size() - Vec2::splat(26.0));
             let list_h = ui.available_height() - 40.0;
             ScrollArea::vertical()
@@ -2980,6 +2980,8 @@ impl Gui {
         self.player_rect = rect;
         let p = ui.painter();
         p.rect_filled(rect, theme::PIN_RADIUS, theme::PIN);
+        let slot = p.add(egui::Shape::Noop);
+        theme::fizz_behind(ui, slot, rect);
         p.rect_stroke(
             rect,
             theme::PIN_RADIUS,
@@ -4647,6 +4649,7 @@ impl Gui {
                     bottom: 2,
                 })
         };
+        let mut soda = None;
         let shown = egui::CentralPanel::default_margins()
             .frame(frame)
             .show(ui, |ui| {
@@ -4654,6 +4657,7 @@ impl Gui {
                     self.welcome(ui);
                     return;
                 }
+                soda = Some(ui.painter().add(egui::Shape::Noop));
                 if let Some(g) = self
                     .snapshot
                     .current
@@ -4707,6 +4711,9 @@ impl Gui {
                 self.chat(ui);
             });
         self.chat_rect = shown.response.rect;
+        if let Some(slot) = soda {
+            theme::fizz_behind(ui, slot, shown.response.rect - frame.outer_margin);
+        }
     }
 
     /// The groups, dropped down under the group's name.

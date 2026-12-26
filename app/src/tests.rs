@@ -1186,6 +1186,8 @@ async fn voice_list_heals_itself() {
     alice.app.lock().await.test_voice().insert(bob_id);
     assert!(alice.app.lock().await.voice_tick().is_empty());
     assert!(sees(&alice.app.lock().await.snapshot(), bob_id));
+    // She misses his goodbye.
+    alice.app.lock().await.deaf = true;
     bob.app.lock().await.shutdown().await;
     for _ in 0..100 {
         alice.app.lock().await.voice_tick();
@@ -1195,6 +1197,42 @@ async fn voice_list_heals_itself() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("bob is still in the call");
+}
+
+/// People in the call hear others join and leave, however they leave;
+/// people outside it hear nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn others_hear_joins_and_leaves() {
+    let mut alice = peer().await;
+    let mut carol = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create talk").await;
+    for p in [&bob, &carol] {
+        let t = ticket(&alice.cmd("/invite").await);
+        p.cmd(&format!("/join {t}")).await;
+        alice.expect("joined \"talk\"").await;
+    }
+    // A machine with no sound card can't join a call at all.
+    if let Err(e) = alice.app.lock().await.command("/voice").await {
+        assert!(e.to_string().contains("audio device"), "{e}");
+        return;
+    }
+    let heard = async |p: &Peer| p.app.lock().await.test_chimes().clone();
+    alice.app.lock().await.test_chimes().clear();
+    bob.app.lock().await.test_say_voice(true);
+    alice.expect("joined voice").await;
+    assert_eq!(heard(&alice).await, [true]);
+    bob.app.lock().await.test_say_voice(false);
+    alice.expect("left voice").await;
+    assert_eq!(heard(&alice).await, [true, false]);
+    // Closing the app without leaving first sounds the same, at once.
+    bob.app.lock().await.test_say_voice(true);
+    alice.expect("joined voice").await;
+    bob.app.lock().await.say_offline();
+    alice.expect("left voice").await;
+    assert_eq!(heard(&alice).await, [true, false, true, false]);
+    carol.expect("left voice").await;
+    assert!(heard(&carol).await.is_empty());
 }
 
 /// Missing the moment someone is added no longer cuts a member off until

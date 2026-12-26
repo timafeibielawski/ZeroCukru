@@ -1424,6 +1424,19 @@ impl App {
         self.voice.entry(g).or_default()
     }
 
+    /// For tests: the join (true) and leave sounds asked for so far.
+    #[cfg(test)]
+    pub(crate) fn test_chimes(&self) -> std::sync::MutexGuard<'_, Vec<bool>> {
+        self.media.shared.chimes.lock().unwrap()
+    }
+
+    /// For tests: says we joined or left the call, without a microphone.
+    #[cfg(test)]
+    pub(crate) fn test_say_voice(&mut self, on: bool) {
+        let g = self.current.unwrap();
+        self.send_signal(g, &Signal::Voice { on }, None).unwrap();
+    }
+
     /// For tests: the next `voice_tick` says again that we are in the call.
     #[cfg(test)]
     pub(crate) fn test_voice_beat_due(&mut self) {
@@ -3428,6 +3441,15 @@ impl App {
                 if sender != me {
                     self.departed.insert(sender);
                     self.listening.remove(&sender);
+                    // Closing the app ends their call too; the others hear it.
+                    let in_call = self.voice.get(&g).is_some_and(|v| v.contains(&sender));
+                    if in_call {
+                        self.forget_activity(g, sender);
+                        if self.media.call_group() == Some(g) {
+                            self.media.shared.chime(false);
+                        }
+                        out.push(format!("{} left voice.", self.name_of(&sender)));
+                    }
                 }
             }
             Signal::Presence { listening } => {

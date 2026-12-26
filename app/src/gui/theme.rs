@@ -376,6 +376,8 @@ pub struct Textures {
     /// The soda can and its bare shape in white, for tinting, at each of
     /// [`CAN_HEIGHTS`].
     can: [[TextureHandle; 2]; CAN_HEIGHTS.len()],
+    /// Soda bubbles, one per [`BUBBLES`].
+    bubbles: [TextureHandle; BUBBLES.len()],
 }
 
 /// The can is a pixel sprite, 60 x 84. Smaller than that it is drawn from
@@ -463,7 +465,8 @@ pub fn textures(ctx: &egui::Context) -> Textures {
             load(format!("can-shape-{h}"), &shape),
         ]
     });
-    let t = Textures { eye, can };
+    let bubbles = BUBBLES.map(|r| load(format!("bubble-{r}"), &bubble(r)));
+    let t = Textures { eye, can, bubbles };
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
 }
@@ -488,16 +491,128 @@ pub fn glow(center: Pos2, radius: f32, color: Color32) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// The page: black, a little berry light, and the worn shawl print, laid
-/// out from the screen origin so it stays put when panels move.
-pub fn backdrop(_ctx: &egui::Context, painter: &Painter, rect: Rect) {
-    painter.rect_filled(rect, 0.0, INK);
-    let size = rect.width().max(rect.height());
-    painter.add(glow(
-        rect.right_bottom() + vec2(-rect.width() * 0.2, 0.0),
-        size * 0.6,
-        Color32::from_rgba_unmultiplied(110, 14, 36, 40),
-    ));
+/// Radii of the soda bubbles, in pixels.
+const BUBBLES: [u32; 7] = [1, 2, 3, 5, 8, 12, 17];
+/// One bubble at most per square of this size.
+const FIZZ_CELL: f32 = 30.0;
+/// How strong they are inside boxes: barely there, behind text.
+const FIZZ_IN_BOXES: f32 = 0.03;
+
+/// A pixel-art bubble: a ring, a tint that is stronger low down, and a
+/// glint up on the left.
+fn bubble(r: u32) -> image::RgbaImage {
+    let size = 2 * r + 1;
+    let rad = r as f32;
+    image::RgbaImage::from_fn(size, size, |x, y| {
+        let (dx, dy) = (x as f32 - rad, y as f32 - rad);
+        let d = (dx * dx + dy * dy).sqrt();
+        // How far towards the lower right, -1 to 1.
+        let low = (dx + dy) / (rad * std::f32::consts::SQRT_2).max(1.0);
+        let [red, green, blue, _] = ROSE.to_array();
+        let shade = |a: f32| image::Rgba([red, green, blue, a as u8]);
+        if d > rad + 0.4 {
+            image::Rgba([0; 4])
+        } else if r <= 2 {
+            shade(if d < rad * 0.5 { 90.0 } else { 170.0 })
+        } else if d > rad - 0.6 {
+            shade(150.0 + 50.0 * low)
+        } else if low < -0.45 && d > rad * 0.55 && d < rad * 0.55 + (rad * 0.16).max(1.0) {
+            image::Rgba([255, 240, 240, 230])
+        } else if low > 0.4 && d > rad * 0.72 {
+            shade(80.0)
+        } else {
+            shade(20.0 + 12.0 * low)
+        }
+    })
+}
+
+/// Soda bubbles over the part of the window in `rect`, denser towards the
+/// bottom. They are laid out from the window's corner, so those behind the
+/// page and those inside its boxes are one and the same drink.
+fn fizz(ctx: &egui::Context, rect: Rect, strength: f32) -> Shape {
+    let screen = ctx.content_rect();
+    let textures = textures(ctx);
+    let ppp = ctx.pixels_per_point();
+    let zoom = ppp.round().max(1.0);
+    let tint = Color32::WHITE.gamma_multiply(strength);
+    let mut meshes = textures
+        .bubbles
+        .each_ref()
+        .map(|t| Mesh::with_texture(t.id()));
+    let edge = BUBBLES[BUBBLES.len() - 1] as f32 + FIZZ_CELL;
+    let near = rect.expand(edge);
+    let cells = |from: f32, to: f32| {
+        (from / FIZZ_CELL).floor().max(0.0) as u32..(to / FIZZ_CELL).ceil().max(0.0) as u32
+    };
+    for cy in cells(near.top(), near.bottom()) {
+        for cx in cells(near.left(), near.right()) {
+            let mut h = cx.wrapping_mul(0x9E37_79B1) ^ cy.wrapping_mul(0x85EB_CA77);
+            let mut roll = || {
+                h ^= h >> 15;
+                h = h.wrapping_mul(0x2C1B_3C6D);
+                h ^= h >> 12;
+                h = h.wrapping_mul(0x297A_2D39);
+                h ^= h >> 15;
+                (h >> 8) as f32 / (1 << 24) as f32
+            };
+            let at = pos2(
+                (cx as f32 + roll()) * FIZZ_CELL,
+                (cy as f32 + roll()) * FIZZ_CELL,
+            );
+            let depth = (at.y / screen.height().max(1.0)).clamp(0.0, 1.0);
+            if roll() > 0.35 + 0.5 * depth {
+                continue;
+            }
+            // Mostly small ones.
+            let kind = (roll().powf(1.7) * BUBBLES.len() as f32) as usize;
+            let kind = kind.min(BUBBLES.len() - 1);
+            let size = (2 * BUBBLES[kind] + 1) as f32 * zoom / ppp;
+            // On the screen's own pixels, so they stay sharp.
+            let min = ((at.to_vec2() * ppp).round() / ppp).to_pos2();
+            let spot = Rect::from_min_size(min, Vec2::splat(size));
+            if spot.intersects(rect) {
+                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                meshes[kind].add_rect_with_uv(spot, whole, tint);
+            }
+        }
+    }
+    Shape::Vec(meshes.into_iter().map(Shape::mesh).collect())
+}
+
+/// The page: a glass of dark cherry soda, lighter towards the bottom, with
+/// its bubbles.
+pub fn backdrop(ctx: &egui::Context, painter: &Painter, rect: Rect) {
+    let mut soda = Mesh::default();
+    let deep = Color32::from_rgb(58, 9, 28);
+    soda.colored_vertex(rect.left_top(), INK);
+    soda.colored_vertex(rect.right_top(), INK);
+    soda.colored_vertex(rect.right_bottom(), deep);
+    soda.colored_vertex(rect.left_bottom(), deep);
+    soda.add_triangle(0, 1, 2);
+    soda.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(soda));
+    painter.add(fizz(ctx, rect, 0.75));
+}
+
+/// The soda showing faintly through a box, drawn at `slot`, which was added
+/// before the box's contents.
+pub fn fizz_behind(ui: &Ui, slot: egui::layers::ShapeIdx, rect: Rect) {
+    let inside = rect.shrink(1.0);
+    ui.painter()
+        .with_clip_rect(inside)
+        .set(slot, fizz(ui.ctx(), inside, FIZZ_IN_BOXES));
+}
+
+/// A [`pin`] box with the soda showing through it.
+pub fn fizzy_pin<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) {
+    let mut slot = None;
+    let r = pin().show(ui, |ui| {
+        slot = Some(ui.painter().add(Shape::Noop));
+        add(ui)
+    });
+    if let Some(slot) = slot {
+        fizz_behind(ui, slot, r.response.rect);
+    }
 }
 
 /// The hard shadow a box casts on the page; further when lifted.
@@ -740,15 +855,15 @@ pub fn section(ui: &mut Ui, title: &str) {
         GOLD,
         2.0,
     );
-    // Room for a little pixel heart either side of the title.
-    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(34.0, 8.0), Sense::hover());
-    let text_left = rect.left() + 17.0;
+    // Room for a little pile of sugar cubes either side of the title.
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(50.0, 8.0), Sense::hover());
+    let text_left = rect.left() + 25.0;
     let text_right = text_left + galley.size().x;
     ui.painter()
         .galley(pos2(text_left, rect.top() + 4.0), galley, GOLD);
-    for x in [rect.left() + 8.0, text_right + 9.0] {
+    for x in [rect.left() + 11.0, text_right + 13.0] {
         let c = pos2(x, rect.center().y);
-        ui.painter().extend(heart(c, ROSE));
+        ui.painter().extend(sugar(c));
     }
     let band =
         Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range()).expand2(vec2(0.0, 2.0));
@@ -1077,31 +1192,38 @@ pub fn key(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
     resp
 }
 
-/// A pixel heart, 9 x 8, about `center`.
-fn heart(center: Pos2, color: Color32) -> Vec<Shape> {
-    // Per row: where its runs start and end.
-    const ROWS: [&[(f32, f32)]; 8] = [
-        &[(1.0, 3.0), (6.0, 8.0)],
-        &[(0.0, 4.0), (5.0, 9.0)],
-        &[(0.0, 9.0)],
-        &[(0.0, 9.0)],
-        &[(1.0, 8.0)],
-        &[(2.0, 7.0)],
-        &[(3.0, 6.0)],
-        &[(4.0, 5.0)],
+/// Three sugar cubes with faces, stacked as a pyramid, 17 x 14 pixels, about
+/// `center`.
+fn sugar(center: Pos2) -> Vec<Shape> {
+    // One cube: top (W), left (L) and right (D) sides, eyes and cheeks.
+    const CUBE: [&str; 8] = [
+        "...WW...", ".WWWWWW.", "LWWWWWWD", "LLLWWDDD", "LLELLEDD", "LCLLDDCD", ".LLLDDD.",
+        "...LD...",
     ];
-    let o = (center - vec2(4.5, 4.0)).round();
+    let o = (center - vec2(8.5, 7.0)).round();
     let mut out = vec![];
-    for (y, runs) in ROWS.iter().enumerate() {
-        for (a, b) in *runs {
-            let y = o.y + y as f32;
-            let r = Rect::from_min_max(pos2(o.x + a, y), pos2(o.x + b, y + 1.0));
-            out.push(Shape::rect_filled(r, 0.0, color));
+    // The lower two first: the third sits on them.
+    for (dx, dy) in [(0.0, 6.0), (9.0, 6.0), (4.0, 0.0)] {
+        for (y, row) in CUBE.iter().enumerate() {
+            let mut x = 0;
+            for run in row.as_bytes().chunk_by(|a, b| a == b) {
+                let r = Rect::from_min_size(
+                    o + vec2(dx + x as f32, dy + y as f32),
+                    vec2(run.len() as f32, 1.0),
+                );
+                x += run.len();
+                let color = match run[0] {
+                    b'W' => Color32::from_rgb(255, 252, 247),
+                    b'L' => Color32::from_rgb(247, 220, 227),
+                    b'D' => Color32::from_rgb(220, 164, 182),
+                    b'E' => Color32::from_rgb(74, 12, 36),
+                    b'C' => ROSE,
+                    _ => continue,
+                };
+                out.push(Shape::rect_filled(r, 0.0, color));
+            }
         }
     }
-    // A glint.
-    let glint = Rect::from_min_size(o + vec2(1.0, 1.0), Vec2::splat(1.0));
-    out.push(Shape::rect_filled(glint, 0.0, HEADING));
     out
 }
 

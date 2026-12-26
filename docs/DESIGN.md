@@ -135,11 +135,15 @@ not fetched for previews, since this would disclose the reader's IP address.
 The microphone signal passes through these stages:
 
 1. High-pass filter at 90 Hz.
-2. Adaptive echo cancellation, with the loudspeaker signal as reference.
-3. Noise suppression with [RNNoise](https://jmvalin.ca/demo/rnnoise/).
+2. Adaptive echo cancellation. The loudspeaker signal serves as reference and is
+   aligned with the microphone by clock time. A second stage suppresses the residual
+   echo per frequency band, and fades the signal while only the far end is audible.
+3. Noise suppression with [RNNoise](https://jmvalin.ca/demo/rnnoise/), and attenuation
+   of pauses between words.
 4. Automatic gain control, adapted only during speech and limited in noisy
    rooms.
-5. Voice focus: a presence boost near 3 kHz, compression and de-essing.
+5. Voice focus: attenuation of voices much quieter than the speaker's own, a presence
+   boost near 3 kHz, compression and de-essing.
 6. Soft limiting.
 7. Voice activity gate with 80 ms of look-ahead and 600 ms of hold time.
 
@@ -275,7 +279,7 @@ benchmarks.
 | The error correction built into Opus and DRED compete for the same bits | DRED is used alone. At 8% bursty loss the concealed share of audio fell from 8.7% to 3.4%, at a cost of about 4 kbit/s |
 | Audible clicks occurred at the start and end of speech | Abrupt signal edges were the cause; short fades removed them |
 | Pauses in speech were counted as packet loss | Loss is now calculated only while the speaker is transmitting |
-| Echo cancellation was measured after 3 seconds of adaptation | Echo was reduced by about 28 dB, with the near-end voice changed by less than 1 dB |
+| A call over loudspeakers was simulated with recorded speech through the complete microphone path | Echo alone fell from the level of the near-end voice to silence; during simultaneous speech the near-end voice changed by about 2 dB |
 | A 1440p screen was shared at 1080p and 60 frames per second | Hardware encoding used about 1.1 processor cores, software encoding 2.4 |
 
 
