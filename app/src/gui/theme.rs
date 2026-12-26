@@ -495,6 +495,8 @@ pub fn glow(center: Pos2, radius: f32, color: Color32) -> Shape {
 const BUBBLES: [u32; 7] = [1, 2, 3, 5, 8, 12, 17];
 /// One bubble at most per square of this size.
 const FIZZ_CELL: f32 = 30.0;
+/// How strong they are on the page: seen when looked at, not before.
+const FIZZ_ON_PAGE: f32 = 0.28;
 /// How strong they are inside boxes: barely there, behind text.
 const FIZZ_IN_BOXES: f32 = 0.03;
 
@@ -560,7 +562,7 @@ fn fizz(ctx: &egui::Context, rect: Rect, strength: f32) -> Shape {
                 (cy as f32 + roll()) * FIZZ_CELL,
             );
             let depth = (at.y / screen.height().max(1.0)).clamp(0.0, 1.0);
-            if roll() > 0.35 + 0.5 * depth {
+            if roll() > 0.2 + 0.3 * depth {
                 continue;
             }
             // Mostly small ones.
@@ -591,7 +593,7 @@ pub fn backdrop(ctx: &egui::Context, painter: &Painter, rect: Rect) {
     soda.add_triangle(0, 1, 2);
     soda.add_triangle(0, 2, 3);
     painter.add(Shape::mesh(soda));
-    painter.add(fizz(ctx, rect, 0.75));
+    painter.add(fizz(ctx, rect, FIZZ_ON_PAGE));
 }
 
 /// The soda showing faintly through a box, drawn at `slot`, which was added
