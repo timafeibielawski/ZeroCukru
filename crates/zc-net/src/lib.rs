@@ -20,7 +20,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use bytes::Bytes;
-use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
+use iroh::address_lookup::pkarr::{
+    N0_DNS_PKARR_RELAY_PROD, PkarrPublisher, PkarrRelayClient, PkarrResolver,
+};
+use iroh::address_lookup::{EndpointData, EndpointInfo};
 use iroh::endpoint::{Connection, presets};
 pub use iroh::endpoint::{RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -54,6 +57,8 @@ enum StreamKind {
     File = 2,
 }
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// For one answer of a lookup service.
+const NOTE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -164,6 +169,8 @@ pub trait MediaSink: Send + Sync {
 #[derive(Clone)]
 pub struct Node {
     router: Router,
+    /// Whether the public lookup services may be used.
+    lookups: bool,
     shared: Arc<Shared>,
     events: mpsc::Sender<Event>,
     media: mpsc::Sender<Media>,
@@ -207,6 +214,36 @@ fn key_of(peer: PeerId) -> Result<PublicKey> {
 /// Our own address lookup (a Cloudflare Worker), in the same signed format
 /// as n0's. It stores only each key's relay, never an IP.
 pub const OWN_LOOKUP: &str = "https://zerocukru-net.timafei-bielawski.workers.dev/pkarr";
+
+type Url = <iroh::RelayUrl as std::ops::Deref>::Target;
+
+/// The lookup services notes go to. A `RelayUrl` ends its path with a slash,
+/// and n0's service does not know `pkarr//key`.
+fn note_services() -> Result<Vec<Url>> {
+    let service = |text: &str| {
+        let url: iroh::RelayUrl = text.parse().map_err(|_| Error::BadAddress)?;
+        let mut url = Url::from(url);
+        url.path_segments_mut()
+            .map_err(|()| Error::BadAddress)?
+            .pop_if_empty();
+        Ok(url)
+    };
+    [OWN_LOOKUP, N0_DNS_PKARR_RELAY_PROD]
+        .into_iter()
+        .map(service)
+        .collect()
+}
+
+/// A short text kept in the lookup services for as long as this lives.
+pub struct Note {
+    _publishers: Vec<PkarrPublisher>,
+}
+
+/// The address of someone known only by their key, serialized as in invites:
+/// the lookups find the rest.
+pub fn bare_addr(peer: PeerId) -> Result<Vec<u8>> {
+    postcard::to_allocvec(&EndpointAddr::new(key_of(peer)?)).map_err(|_| Error::BadAddress)
+}
 
 impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
@@ -283,6 +320,7 @@ impl Node {
         Ok(Spawned {
             node: Node {
                 router,
+                lookups: config.use_relays,
                 shared,
                 events: tx,
                 media: media_tx,
@@ -307,6 +345,71 @@ impl Node {
     #[doc(hidden)]
     pub fn bound(&self) -> Vec<std::net::SocketAddr> {
         self.router.endpoint().bound_sockets()
+    }
+
+    /// Publishes `text` (up to 245 bytes) under the key `place`, for whoever
+    /// has that key too. None without lookups.
+    pub fn publish_note(&self, place: &[u8; 32], text: &str) -> Result<Option<Note>> {
+        if !self.lookups {
+            return Ok(None);
+        }
+        let ep = self.router.endpoint();
+        let dns = ep.dns_resolver().map_err(net)?;
+        let mut data = EndpointData::default();
+        data.set_user_data(Some(text.parse().map_err(net)?));
+        let mut publishers = vec![];
+        for service in note_services()? {
+            let p = PkarrPublisher::builder(service)
+                .dns_resolver(dns.clone())
+                // Both services keep a record for days.
+                .republish_interval(Duration::from_secs(6 * 3600))
+                .build(SecretKey::from_bytes(place), ep.tls_config().clone());
+            p.update_endpoint_data(&data);
+            publishers.push(p);
+        }
+        Ok(Some(Note {
+            _publishers: publishers,
+        }))
+    }
+
+    /// The text [`Node::publish_note`] put under `place`, if there is one.
+    pub async fn find_note(&self, place: &[u8; 32]) -> Option<String> {
+        if !self.lookups {
+            return None;
+        }
+        let id = SecretKey::from_bytes(place).public();
+        let ep = self.router.endpoint();
+        let ask = |service: Url| {
+            let dns = ep.dns_resolver().ok().cloned();
+            let tls = ep.tls_config().clone();
+            async move {
+                let client = PkarrRelayClient::new(service, tls, dns?);
+                // Again once: it may have been published this very moment.
+                for wait in [0, 2] {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    let asked = client.resolve(id);
+                    let Ok(Ok(packet)) = tokio::time::timeout(NOTE_TIMEOUT, asked).await else {
+                        continue;
+                    };
+                    let info = EndpointInfo::from_pkarr_signed_packet(&packet).ok();
+                    if let Some(text) = info.as_ref().and_then(|i| i.user_data()) {
+                        return Some(text.to_string());
+                    }
+                }
+                None
+            }
+        };
+        // Whichever has it first.
+        let mut asked = tokio::task::JoinSet::new();
+        for service in note_services().ok()? {
+            asked.spawn(ask(service));
+        }
+        while let Some(answer) = asked.join_next().await {
+            if let Ok(Some(text)) = answer {
+                return Some(text);
+            }
+        }
+        None
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -958,6 +1061,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A note is found by its key alone, in each service by itself, and
+    /// another key finds nothing.
+    /// `cargo test --release -p zc-net a_note_is_found -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn a_note_is_found() {
+        let id = Identity::generate().unwrap();
+        let s = Node::spawn(&id.secret(), Config::default()).await.unwrap();
+        let place = Identity::generate().unwrap().secret();
+        let text = "a".repeat(235);
+        let note = s.node.publish_note(&place, &text).unwrap();
+        assert!(note.is_some());
+        let t = std::time::Instant::now();
+        assert_eq!(s.node.find_note(&place).await.as_ref(), Some(&text));
+        println!("found after {:?}", t.elapsed());
+        let ep = s.node.router.endpoint();
+        for service in note_services().unwrap() {
+            let dns = ep.dns_resolver().unwrap().clone();
+            let client = PkarrRelayClient::new(service.clone(), ep.tls_config().clone(), dns);
+            let mut tries = 0;
+            let packet = loop {
+                match client.resolve(SecretKey::from_bytes(&place).public()).await {
+                    Ok(p) => break p,
+                    Err(e) if tries == 30 => panic!("{service}: {e:?}"),
+                    Err(_) => tries += 1,
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            println!("{service} has it after {:?}", t.elapsed());
+            let info = EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
+            assert_eq!(info.user_data().unwrap().as_ref(), text, "{service}");
+        }
+        let other = Identity::generate().unwrap().secret();
+        assert_eq!(s.node.find_note(&other).await, None);
+        s.node.shutdown().await;
     }
 
     /// Two nodes on the real internet find each other by peer id alone,

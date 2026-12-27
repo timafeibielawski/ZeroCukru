@@ -7,6 +7,7 @@
 //! - `state.zc`    — MLS state, groups and chat history, sealed with the
 //!   storage key.
 //! - `opened.zc`   — the group and channels last open, sealed likewise.
+//! - `codes.zc`    — our open invite codes, sealed likewise.
 //! - `vault/`      — encrypted received files (see zc-files).
 //!
 //! An exported account file bundles `identity.zc` and `state.zc` as they are:
@@ -31,6 +32,7 @@ pub const STATE_FILE: &str = "state.zc";
 pub const EXTRAS_FILE: &str = "extras.zc";
 /// The group and channels last open, sealed with the storage key.
 pub const OPENED_FILE: &str = "opened.zc";
+pub const CODES_FILE: &str = "codes.zc";
 /// The name shown on the sign-in screen: the one thing kept unencrypted,
 /// like the user name on a PC's own sign-in screen.
 const NAME_FILE: &str = "name.txt";
@@ -162,6 +164,7 @@ pub fn delete_account(dir: &Path, passphrase: &str) -> AppResult<()> {
         STATE_FILE,
         EXTRAS_FILE,
         OPENED_FILE,
+        CODES_FILE,
         NAME_FILE,
         HINT_FILE,
         "audio.prefs",

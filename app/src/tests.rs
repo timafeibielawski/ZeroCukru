@@ -30,6 +30,14 @@ async fn start_on(
         bind_only,
         ..Default::default()
     };
+    start_with(dir, unlocked, config).await
+}
+
+async fn start_with(
+    dir: tempfile::TempDir,
+    unlocked: store::Unlocked,
+    config: zc_net::Config,
+) -> Peer {
     let (app, streams) = App::open(dir.path(), unlocked, config).await.unwrap();
     let crate::app::Streams {
         mut events,
@@ -144,6 +152,78 @@ fn ticket(lines: &[String]) -> String {
         .find(|l| l.starts_with("zc1"))
         .expect("no ticket in output")
         .to_string()
+}
+
+#[test]
+fn invites_are_found_in_messages() {
+    use crate::app::find_invite;
+    let code = zc_core::code::generate().unwrap();
+    let ticket = format!("zc1{}", "aB3_-".repeat(60));
+    for t in [
+        code.clone(),
+        format!("  {}\n", code.to_lowercase()),
+        format!("Join my group with this code: {code}\nGet it: https://github.com/a/b-c"),
+        format!("({code})."),
+    ] {
+        assert_eq!(find_invite(&t).as_ref(), Some(&code), "{t}");
+    }
+    for t in [ticket.clone(), format!("here:\n{ticket}\nsee you")] {
+        assert_eq!(find_invite(&t).as_ref(), Some(&ticket));
+    }
+    for t in ["", "hello", "zc1short", "https://example.com/zc1-abcd-efgh"] {
+        assert_eq!(find_invite(t), None, "{t}");
+    }
+}
+
+/// On the real internet: a friend joins with nothing but the short code,
+/// also after the inviter restarted; it opens once.
+/// `cargo test -p zerocukru --lib joined_by_a_short_code -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn joined_by_a_short_code() {
+    async fn online(dir: tempfile::TempDir, new: bool) -> Peer {
+        let unlocked = if new {
+            store::create(dir.path(), "pw", Identity::generate().unwrap()).unwrap()
+        } else {
+            store::unlock(dir.path(), "pw").unwrap()
+        };
+        start_with(dir, unlocked, zc_net::Config::default()).await
+    }
+    let fresh = || online(tempfile::tempdir().unwrap(), true);
+    let (alice, bob, carol) = tokio::join!(fresh(), fresh(), fresh());
+    alice.cmd("/create pals").await;
+    let mut codes = vec![];
+    for _ in 0..2 {
+        let lines = alice.cmd("/invite").await.join("\n");
+        codes.push(lines.lines().find_map(zc_core::code::parse).unwrap());
+    }
+    println!("{codes:?}");
+    let t = std::time::Instant::now();
+    let said = bob.cmd(&format!("/join {}", codes[0].to_lowercase())).await;
+    assert!(said[0].contains("Joined \"pals\""), "{said:?}");
+    println!("joined after {:?}", t.elapsed());
+    let err = carol.cmd_err(&format!("/join {}", codes[0])).await;
+    assert!(err.contains("already used"), "{err}");
+    let nobodys = zc_core::code::generate().unwrap();
+    let err = carol.cmd_err(&format!("/join {nobodys}")).await;
+    assert!(err.contains("No invite under that code"), "{err}");
+
+    let Peer {
+        app, dir, driver, ..
+    } = alice;
+    app.lock().await.flush_saves();
+    let node = app.lock().await.test_parts().1;
+    node.shutdown().await;
+    driver.abort();
+    let _ = driver.await;
+    drop(app);
+    let alice = online(dir, false).await;
+    // The used code is gone, the other one still opens.
+    assert_eq!(alice.app.lock().await.open_codes(), codes[1..]);
+    let t = std::time::Instant::now();
+    let said = carol.cmd(&format!("/join {}", codes[1])).await;
+    assert!(said[0].contains("Joined \"pals\""), "{said:?}");
+    println!("after a restart: joined after {:?}", t.elapsed());
 }
 
 /// Both members restart (new processes, no relays or lookups): they still

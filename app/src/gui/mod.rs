@@ -57,8 +57,13 @@ enum Dialog {
     },
     Join {
         ticket: String,
+        /// Taken from the clipboard, not typed.
+        copied: bool,
     },
-    Ticket(String),
+    Ticket {
+        code: Option<String>,
+        ticket: String,
+    },
     Name {
         name: String,
     },
@@ -91,6 +96,15 @@ enum Dialog {
         command: String,
         button: &'static str,
     },
+}
+
+/// What a friend needs to join with `code`, ready to send.
+fn invite_message(code: &str) -> String {
+    format!(
+        "Join my group on ZeroCukru with this code: {code}\n\
+         Copy this message and open the app. It works once, within 7 days, while I'm online.\n\
+         Get the app: https://github.com/timafeibielawski/ZeroCukru/releases/latest"
+    )
 }
 
 enum MessageAction {
@@ -312,6 +326,10 @@ pub struct Gui {
     editing: Option<(String, String, bool)>,
     /// Tell me about new messages while I'm elsewhere.
     notify: bool,
+    /// Look for a copied invite as soon as nothing is in the way.
+    offer_invite: bool,
+    /// Tells the last invite offered from others.
+    invite_offered: u32,
     /// A sound for each burst of incoming messages.
     message_sound: bool,
     /// Loudness of the message, join and leave sounds, 1 = 100%.
@@ -491,6 +509,10 @@ impl Gui {
         let notify = !prefs.contains("notify=off");
         let background = !prefs.contains("background=off");
         let lan = !prefs.contains("lan=off");
+        let invite_offered = prefs
+            .lines()
+            .find_map(|l| l.strip_prefix("invite=")?.parse().ok())
+            .unwrap_or_default();
         let start_hidden = args.tray.then(std::time::Instant::now);
         if background && !cfg!(test) {
             set_background(true, &data_dir);
@@ -627,8 +649,46 @@ impl Gui {
             quit_now: false,
             background,
             lan,
+            offer_invite: false,
+            invite_offered,
             start_hidden,
         }
+    }
+
+    /// Offers to join with an invite copied elsewhere, when the window comes
+    /// to the front: once for each invite, and never our own.
+    fn offer_copied_invite(&mut self) {
+        // Not before we know who we are, nor over something else.
+        if !self.offer_invite || self.snapshot.my_id.is_empty() || self.dialog.is_some() {
+            return;
+        }
+        self.offer_invite = false;
+        if cfg!(test) {
+            return;
+        }
+        if let Some(text) = zc_platform::clipboard::text() {
+            self.offer_invite_in(&text);
+        }
+    }
+
+    fn offer_invite_in(&mut self, text: &str) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(ticket) = zerocukru::app::offered_invite(text, &self.snapshot.my_id) else {
+            return;
+        };
+        let mut h = DefaultHasher::new();
+        ticket.hash(&mut h);
+        // Half a hash is enough to know it again, not to tell what it was.
+        let mark = h.finish() as u32;
+        if self.snapshot.codes.contains(&ticket) || self.invite_offered == mark {
+            return;
+        }
+        self.invite_offered = mark;
+        self.save_window_prefs();
+        self.dialog = Some(Dialog::Join {
+            ticket,
+            copied: true,
+        });
     }
 
     pub(super) fn save_window_prefs(&self) {
@@ -636,7 +696,7 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\ninvite={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
@@ -644,7 +704,8 @@ impl Gui {
                 self.chat_text,
                 on_off(self.background),
                 self.cue_volume,
-                on_off(self.lan)
+                on_off(self.lan),
+                self.invite_offered
             ),
         );
     }
@@ -1207,14 +1268,14 @@ impl Gui {
                         Screen::Main => self.note(e, true),
                     }
                 }
-                ToUi::Ticket(t) => {
-                    // The link is copied for you; the dialog still shows it.
-                    ctx.copy_text(t.clone());
-                    self.toast = Some((
-                        "Invite link copied to clipboard".into(),
-                        ctx.input(|i| i.time),
-                    ));
-                    self.dialog = Some(Dialog::Ticket(t));
+                ToUi::Ticket { code, ticket } => {
+                    // Copied for you; the dialog still shows it.
+                    ctx.copy_text(match &code {
+                        Some(c) => invite_message(c),
+                        None => ticket.clone(),
+                    });
+                    self.toast_now(ctx, "Invite copied");
+                    self.dialog = Some(Dialog::Ticket { code, ticket });
                 }
             }
         }
@@ -1713,10 +1774,11 @@ impl Gui {
                             });
                         }
                         if theme::key(ui, label(icon::LINK, "Join"))
-                            .on_hover_text("Join a group with a ticket a friend sent you")
+                            .on_hover_text("Join a group with a code a friend sent you")
                             .clicked()
                         {
                             self.dialog = Some(Dialog::Join {
+                                copied: false,
                                 ticket: String::new(),
                             });
                         }
@@ -2464,7 +2526,7 @@ impl Gui {
                 if self.snapshot.admin
                     && ui
                         .button(theme::with_icon(icon::ADD_FRIEND, "Invite"))
-                        .on_hover_text("Makes a one-time ticket to send to a friend")
+                        .on_hover_text("Makes a one-time code to send to a friend")
                         .clicked()
                 {
                     self.command("/invite");
@@ -4471,13 +4533,14 @@ impl Gui {
                                 rect,
                                 egui::Id::unique("pin-join"),
                                 icon::LINK,
-                                "join with a ticket",
+                                "join with a code",
                                 "paste what a friend sent you",
                                 false,
                             )
                             .clicked()
                             {
                                 self.dialog = Some(Dialog::Join {
+                                    copied: false,
                                     ticket: String::new(),
                                 });
                             }
@@ -5062,10 +5125,11 @@ impl Gui {
         let mut share: Vec<(zc_video::Source, bool)> = vec![];
         let room = zerocukru::media::MAX_SHARES.saturating_sub(self.snapshot.sharing.len());
         let mut browse_export = false;
+        let mut copy: Option<String> = None;
         let title = match dialog {
             Dialog::NewGroup { .. } => "new group",
             Dialog::Join { .. } => "join a group",
-            Dialog::Ticket(_) => "invite approved",
+            Dialog::Ticket { .. } => "invite a friend",
             Dialog::Name { .. } => "your name",
             Dialog::ExportAccount { .. } => "move account to another pc",
             Dialog::DeleteAccount { .. } => "delete account",
@@ -5073,7 +5137,7 @@ impl Gui {
             Dialog::Text { title, .. } | Dialog::Confirm { title, .. } => title,
         };
         // A one-time ticket must not vanish on a stray click.
-        let sticky = matches!(dialog, Dialog::Ticket(_));
+        let sticky = matches!(dialog, Dialog::Ticket { .. });
         let modal = egui::Modal::new(egui::Id::unique("dialog"))
             .frame(
                 Frame::new()
@@ -5227,26 +5291,34 @@ impl Gui {
                                     }
                                 });
                             }
-                            Dialog::Join { ticket } => {
-                                ui.label(
-                                    RichText::new(
-                                        "Paste the ticket (starts with zc1) a friend sent you",
-                                    )
-                                    .color(theme::MUTED),
-                                );
-                                ui.add(
-                                    TextEdit::multiline(ticket)
-                                        .desired_rows(4)
+                            Dialog::Join { ticket, copied } => {
+                                let label = if *copied {
+                                    "You copied an invite. Join this group?"
+                                } else {
+                                    "The code or message a friend sent you"
+                                };
+                                ui.label(RichText::new(label).color(theme::MUTED));
+                                let r = ui.add(
+                                    TextEdit::singleline(ticket)
+                                        .hint_text("XXXX-XXXX-XXXX")
                                         .desired_width(f32::INFINITY),
                                 );
+                                // Focus once; again each frame would eat Enter.
+                                if (*copied || ticket.is_empty())
+                                    && !r.has_focus()
+                                    && !r.lost_focus()
+                                {
+                                    r.request_focus();
+                                }
+                                let enter =
+                                    r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let found = zerocukru::app::find_invite(ticket);
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    let ok = ticket.trim().starts_with("zc1");
-                                    if theme::primary(ui, ok, "Join", 90.0).clicked() {
-                                        send = Some(ToBackend::Command(format!(
-                                            "/join {}",
-                                            ticket.trim()
-                                        )));
+                                    let join =
+                                        theme::primary(ui, found.is_some(), "Join", 90.0).clicked();
+                                    if let Some(t) = found.filter(|_| join || enter) {
+                                        send = Some(ToBackend::Command(format!("/join {t}")));
                                         close = true;
                                     }
                                     if ui.button("Cancel").clicked() {
@@ -5254,27 +5326,54 @@ impl Gui {
                                     }
                                 });
                             }
-                            Dialog::Ticket(t) => {
+                            Dialog::Ticket { code, ticket } => {
                                 ui.label(
-                                "Send this one-time ticket to your friend. It is valid for 7 days.",
-                            );
-                                let mut shown = t.clone();
-                                ui.add(
-                                    TextEdit::multiline(&mut shown)
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    if theme::primary(
-                                        ui,
-                                        true,
-                                        theme::with_icon(icon::COPY, "Copy"),
-                                        90.0,
+                                    RichText::new(
+                                        "Works once, within 7 days, while you are online.",
                                     )
-                                    .clicked()
-                                    {
-                                        ui.ctx().copy_text(t.clone());
+                                    .color(theme::MUTED),
+                                );
+                                ui.add_space(6.0);
+                                if let Some(code) = code {
+                                    ui.vertical_centered(|ui| {
+                                        let text = RichText::new(code.as_str()).monospace();
+                                        ui.label(text.size(30.0).color(theme::HEADING));
+                                    });
+                                } else {
+                                    let mut shown = ticket.clone();
+                                    ui.add(
+                                        TextEdit::multiline(&mut shown)
+                                            .desired_rows(4)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    let label = theme::with_icon(
+                                        icon::COPY,
+                                        if code.is_some() {
+                                            "Copy message"
+                                        } else {
+                                            "Copy"
+                                        },
+                                    );
+                                    if theme::primary(ui, true, label, 90.0).clicked() {
+                                        copy = Some(match &*code {
+                                            Some(c) => invite_message(c),
+                                            None => ticket.clone(),
+                                        });
+                                    }
+                                    if let Some(c) = &*code {
+                                        if ui.button("Copy code").clicked() {
+                                            copy = Some(c.clone());
+                                        }
+                                        if ui
+                                            .button("Long invite")
+                                            .on_hover_text("For a friend on 1.3.2 or older")
+                                            .clicked()
+                                        {
+                                            copy = Some(ticket.clone());
+                                        }
                                     }
                                     if ui.button("Close").clicked() {
                                         close = true;
@@ -5419,6 +5518,10 @@ impl Gui {
         }
         if let Some(msg) = send {
             self.backend.send(msg);
+        }
+        if let Some(text) = copy {
+            ctx.copy_text(text);
+            self.toast_now(ctx, "Copied");
         }
         for (source, sound) in share {
             self.command(share_command(source, sound));
@@ -6212,6 +6315,7 @@ impl Gui {
                 if self.away_sent != Some(away) {
                     self.away_sent = Some(away);
                     self.backend.send(ToBackend::Away(away));
+                    self.offer_invite |= !away;
                 }
                 if self.fullscreen {
                     self.fullscreen_ui(ui);
@@ -6223,6 +6327,7 @@ impl Gui {
                 self.main_layout(ui);
                 #[cfg(test)]
                 assert!(!std::mem::take(&mut self.fail_next), "asked to fail");
+                self.offer_copied_invite();
                 self.dialogs(&ctx);
                 self.crop_ui(&ctx);
                 self.toast_ui(&ctx);
@@ -7247,6 +7352,22 @@ mod tests {
                         picked: vec![(Source::Window(1), true), (Source::Screen(1), false)],
                     });
                 }
+                // ZC_SHOT_INVITE: a new invite; "join": one found copied.
+                if self.frames == 0
+                    && let Ok(what) = std::env::var("ZC_SHOT_INVITE")
+                {
+                    self.gui.dialog = Some(if what == "join" {
+                        Dialog::Join {
+                            ticket: "ER65-PQKS-G51K".into(),
+                            copied: true,
+                        }
+                    } else {
+                        Dialog::Ticket {
+                            code: Some("ER65-PQKS-G51K".into()),
+                            ticket: "zc1".into(),
+                        }
+                    });
+                }
                 // ZC_SHOT_PASTE: a picture and a file pasted, not sent yet.
                 if self.frames == 0 && std::env::var("ZC_SHOT_PASTE").is_ok() {
                     let ctx = ui.ctx().clone();
@@ -7314,6 +7435,8 @@ mod tests {
             "settings"
         } else if live {
             "live"
+        } else if std::env::var("ZC_SHOT_INVITE").is_ok() {
+            "invite"
         } else if std::env::var("ZC_SHOT_SHARE").is_ok() {
             "share"
         } else if let Some(tv) = &tv {
@@ -7527,6 +7650,50 @@ mod tests {
         assert_eq!(gui.file_video_progress.pos_ms.load(Relaxed), 42_000);
         assert!(!gui.file_video_progress.ended.load(Relaxed));
         assert!(!gui.file_video_paused.load(Relaxed));
+    }
+
+    #[test]
+    fn a_copied_invite_is_offered_once_and_never_our_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = || Args {
+            data: dir.path().into(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(egui::Context::default(), args());
+        let me = zc_core::Identity::generate().unwrap();
+        gui.snapshot.my_id = me.peer_id().to_string();
+        let offers = |gui: &mut Gui, text: &str| {
+            gui.offer_invite_in(text);
+            match gui.dialog.take() {
+                Some(Dialog::Join { ticket, copied }) => copied.then_some(ticket),
+                _ => None,
+            }
+        };
+        let code = zc_core::code::generate().unwrap();
+        let message = invite_message(&code);
+        // Some other thing's code, in words that aren't ours.
+        assert_eq!(offers(&mut gui, &format!("your key: {code}")), None);
+        assert_eq!(offers(&mut gui, &message), Some(code.clone()));
+        assert_eq!(offers(&mut gui, &message), None, "once");
+        let mut gui = Gui::new(egui::Context::default(), args());
+        gui.snapshot.my_id = me.peer_id().to_string();
+        assert_eq!(offers(&mut gui, &code), None, "nor after a restart");
+
+        let mine = zc_core::code::generate().unwrap();
+        gui.snapshot.codes = vec![mine.clone()];
+        assert_eq!(offers(&mut gui, &invite_message(&mine)), None);
+        let long = |by: &zc_core::Identity| {
+            let g = zc_core::GroupId([1; 16]);
+            let until = zerocukru::app::now() + 60;
+            let inv = zc_core::invite::create(by, g, [2; 16], until, vec![0; 40]).unwrap();
+            zc_core::invite::encode(&inv).unwrap()
+        };
+        assert_eq!(offers(&mut gui, &long(&me)), None);
+        let theirs = long(&zc_core::Identity::generate().unwrap());
+        assert_eq!(offers(&mut gui, &theirs), Some(theirs.clone()));
     }
 
     #[test]
@@ -8573,7 +8740,12 @@ mod crash_hunt {
                         button: "b",
                     })
                 }
-                4 => gui.dialog = Some(Dialog::Ticket(text(&mut r))),
+                4 => {
+                    gui.dialog = Some(Dialog::Ticket {
+                        code: r.yes(2).then(|| text(&mut r)),
+                        ticket: text(&mut r),
+                    })
+                }
                 5 => gui.dialog = None,
                 6 => {
                     let n = r.below(4);

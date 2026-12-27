@@ -89,7 +89,11 @@ pub enum ToUi {
     Notice(String),
     Error(String),
     /// An approved invite ticket to show with a Copy button.
-    Ticket(String),
+    /// Our new invite: its short code (none when offline) and long form.
+    Ticket {
+        code: Option<String>,
+        ticket: String,
+    },
 }
 
 pub struct Handle {
@@ -146,7 +150,10 @@ impl Ui {
             Ok(lines) => {
                 for line in lines {
                     if let Some(ticket) = line.lines().find(|l| l.starts_with("zc1")) {
-                        self.send(ToUi::Ticket(ticket.to_string()));
+                        self.send(ToUi::Ticket {
+                            code: line.lines().find_map(zc_core::code::parse),
+                            ticket: ticket.to_string(),
+                        });
                         self.send(ToUi::Notice(line.lines().next().unwrap_or("").to_string()));
                     } else if !is_chat_line(&line) {
                         self.send(ToUi::Notice(line));

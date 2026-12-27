@@ -121,7 +121,19 @@ deterministic rules. The online member with the lowest key commits a change,
 and of two conflicting commits the one with the lower hash is kept. All members
 therefore reach the same state without further negotiation.
 
-### 4.3 Message delivery
+### 4.3 Invites
+
+An invite is a token signed by an administrator. It admits one person, expires
+after 7 days and is about 350 characters long. A code of 12 characters, of which
+the last is a check character, therefore stands for it. Two keys are derived
+from the code with Argon2id
+([RFC 9106](https://www.rfc-editor.org/rfc/rfc9106)). The first determines under
+which address the invite is published in lookup services 1 and 2 of section 3.2,
+and the second encrypts it. The services can neither read the invite nor
+derive the code from it. The administrator's program has to be running when
+the code is used.
+
+### 4.4 Message delivery
 
 Each channel is a signed, append-only log. A returning member obtains the
 missing entries from any member who is online. Messages older than 90 days are

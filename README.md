@@ -46,7 +46,8 @@ the [design document](docs/DESIGN.md).
 
 An installer and a portable version are available on the
 [releases page](https://github.com/timafeibielawski/ZeroCukru/releases).
-After an account and a group have been created, other members join by invite.
+After an account and a group have been created, other members join by invite: a code of 12
+characters that works once.
 
 The program is not code-signed. Windows SmartScreen may therefore show a
 warning, which is passed with "More info" and "Run anyway".

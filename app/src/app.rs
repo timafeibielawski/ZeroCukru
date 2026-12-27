@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use zc_chat::{ChannelId, ChannelLog, Content, GroupPayload, Message, MessageId};
 use zc_core::crypto::SymmetricKey;
 use zc_core::governance::{self, Action, Outcome, Proposal, Vote, decide};
-use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, crypto, invite};
+use zc_core::{GroupId, Identity, Incoming, MlsClient, PeerId, code, crypto, invite};
 use zc_files::{FileId, Vault};
 use zc_net::{Config, Event, Node};
 use zc_video::{Quality, Source};
@@ -374,6 +374,41 @@ struct Opened {
     channels: BTreeMap<GroupId, ChannelId>,
 }
 
+/// An invite of ours under a short code (`codes.zc`). It is published while
+/// we run, as only then we can let anyone in.
+#[derive(Serialize, Deserialize)]
+struct OpenCode {
+    code: String,
+    place: [u8; 32],
+    sealed: String,
+    group: GroupId,
+    token: [u8; 16],
+    expires_unix: u64,
+    #[serde(skip)]
+    note: Option<zc_net::Note>,
+}
+
+/// The invite in `text`, if it is there to join with: a message made by the
+/// app, or nothing but the invite. Codes like ours open other things too.
+pub fn offered_invite(text: &str, me: &str) -> Option<String> {
+    let found = find_invite(text)?;
+    let ours = text.contains("ZeroCukru") || code::parse(text).is_some();
+    if found.starts_with("zc1") {
+        let inv = invite::decode(&found, now()).ok()?;
+        return (inv.author.to_string() != me).then_some(found);
+    }
+    ours.then_some(found)
+}
+
+/// The invite in `text`: a short code or a long `zc1` ticket, alone or with
+/// words around it.
+pub fn find_invite(text: &str) -> Option<String> {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    invite::find(text)
+        .or_else(|| code::parse(text))
+        .or_else(|| text.split(|c| !word(c)).find_map(code::parse))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Note {
     group: GroupId,
@@ -458,6 +493,8 @@ pub struct App {
     channel: BTreeMap<GroupId, ChannelId>,
     /// What `opened.zc` says.
     opened: Opened,
+    /// Invite codes we gave out that still open.
+    codes: Vec<OpenCode>,
     /// Show the archived (older than three months) messages too.
     show_archive: bool,
     /// Members who said they left, until the commit removing them lands.
@@ -515,6 +552,8 @@ pub struct App {
 pub struct Snapshot {
     /// Our display name (or short id).
     pub me: String,
+    /// Invite codes we gave out that still open.
+    pub codes: Vec<String>,
     pub my_id: String,
     pub groups: Vec<GroupView>,
     pub current: Option<usize>,
@@ -838,6 +877,7 @@ impl App {
             logs,
             channel: BTreeMap::new(),
             opened: Opened::default(),
+            codes: Vec::new(),
             show_archive: false,
             leaving: BTreeSet::new(),
             gone,
@@ -870,6 +910,7 @@ impl App {
         };
         app.load_extras();
         app.load_opened();
+        app.load_codes();
         app.refresh_allowlist();
         // Housekeeping on every start; trouble here mustn't stop the app.
         // (It is retried on the next start.)
@@ -924,6 +965,7 @@ impl App {
         let call = self.media.call_group();
         let mut snap = Snapshot {
             me: self.name_of(&me),
+            codes: self.open_codes(),
             my_id: me.to_string(),
             groups,
             current,
@@ -1234,6 +1276,9 @@ impl App {
     }
 
     fn save(&mut self) -> AppResult<()> {
+        if self.drop_used_codes() {
+            self.save_codes()?;
+        }
         for (g, st) in self.groups.iter_mut() {
             st.messages = self
                 .logs
@@ -1323,6 +1368,71 @@ impl App {
         self.channel = opened.channels.clone();
         self.channel.retain(|g, _| self.groups.contains_key(g));
         self.opened = opened;
+    }
+
+    /// Publishes the codes from earlier runs again.
+    fn load_codes(&mut self) {
+        let Ok(sealed) = std::fs::read(self.dir.join(store::CODES_FILE)) else {
+            return;
+        };
+        let codes = crypto::open(&self.key, b"zc-app-codes", &sealed)
+            .ok()
+            .and_then(|plain| postcard::from_bytes(&plain).ok());
+        self.codes = codes.unwrap_or_default();
+        self.drop_used_codes();
+        for c in &mut self.codes {
+            c.note = self.node.publish_note(&c.place, &c.sealed).ok().flatten();
+        }
+    }
+
+    /// The codes we gave out that still open.
+    pub fn open_codes(&self) -> Vec<String> {
+        self.codes.iter().map(|c| c.code.clone()).collect()
+    }
+
+    fn save_codes(&self) -> AppResult<()> {
+        let plain = zeroize::Zeroizing::new(postcard::to_allocvec(&self.codes)?);
+        let sealed = crypto::seal(&self.key, b"zc-app-codes", &plain)?;
+        Ok(self.saver.put(self.dir.join(store::CODES_FILE), sealed)?)
+    }
+
+    /// Whether any used or expired code, or one of a group we left, went.
+    fn drop_used_codes(&mut self) -> bool {
+        let before = self.codes.len();
+        let groups = &self.groups;
+        self.codes.retain(|c| {
+            let open = |st: &GroupState| !st.used_tokens.contains(&c.token);
+            now() <= c.expires_unix && groups.get(&c.group).is_some_and(open)
+        });
+        self.codes.len() != before
+    }
+
+    /// A short code for our approved invite `token`. None without lookups.
+    fn make_code(
+        &mut self,
+        g: GroupId,
+        token: [u8; 16],
+        expires_unix: u64,
+    ) -> AppResult<Option<String>> {
+        let bare = zc_net::bare_addr(self.peer_id())?;
+        let inv = invite::create(&self.identity, g, token, expires_unix, bare)?;
+        let code = code::generate()?;
+        let keys = code::keys(&code)?;
+        let sealed = code::seal(&keys, &inv)?;
+        let Some(note) = self.node.publish_note(&keys.place, &sealed)? else {
+            return Ok(None);
+        };
+        self.codes.push(OpenCode {
+            code: code.clone(),
+            place: *keys.place,
+            sealed,
+            group: g,
+            token,
+            expires_unix,
+            note: Some(note),
+        });
+        self.save_codes()?;
+        Ok(Some(code))
     }
 
     /// Puts back edits, deletions and pictures kept from earlier runs.
@@ -1838,7 +1948,7 @@ impl App {
 
     fn current(&self) -> AppResult<GroupId> {
         self.current
-            .ok_or_else(|| "no group selected: /create <name> or /join <ticket>".into())
+            .ok_or_else(|| "no group selected: /create <name> or /join <code>".into())
     }
 
     // ---- commands ---------------------------------------------------------
@@ -2394,6 +2504,7 @@ impl App {
         let mut out = vec![];
         let mut delete_group = None;
         let mut kicks = vec![];
+        let mut invites = vec![];
         let st = self.groups.get_mut(&g).ok_or("unknown group")?;
         let open: Vec<Proposal> = st
             .proposals
@@ -2414,17 +2525,7 @@ impl App {
                 Action::Invite { token } => {
                     st.approved_tokens.insert(token);
                     if st.my_invites.remove(&token) {
-                        let inv = invite::create(
-                            &self.identity,
-                            g,
-                            token,
-                            now() + INVITE_VALID_SECS,
-                            addr.clone(),
-                        )?;
-                        out.push(format!(
-                            "Send this one-time ticket to your friend (valid 7 days):\n{}",
-                            invite::encode(&inv)?
-                        ));
+                        invites.push(token);
                     } else {
                         out.push(format!("{} made an invite.", short(&p.author)));
                     }
@@ -2480,6 +2581,20 @@ impl App {
                 )),
             }
         }
+        for token in invites {
+            let until = now() + INVITE_VALID_SECS;
+            let inv = invite::create(&self.identity, g, token, until, addr.clone())?;
+            // Without a code the long ticket still works.
+            let code = self.make_code(g, token, until).unwrap_or_else(|e| {
+                eprintln!("no short code: {e}");
+                None
+            });
+            out.push(format!(
+                "Send this one-time invite to your friend (valid 7 days):\n{}\n{}",
+                code.unwrap_or_default(),
+                invite::encode(&inv)?
+            ));
+        }
         for (who, by) in kicks {
             if self.groups.contains_key(&g) {
                 out.extend(self.member_kicked(g, who, by)?);
@@ -2492,13 +2607,31 @@ impl App {
         Ok(out)
     }
 
-    async fn join(&mut self, ticket: &str) -> AppResult<Vec<String>> {
-        let inv = invite::decode(ticket, now())?;
+    /// The long form of the invite a short code opens.
+    async fn look_up(&self, code: &str) -> AppResult<String> {
+        // Slow on purpose: off the thread that keeps connections going.
+        let code = code.to_string();
+        let keys = tokio::task::spawn_blocking(move || code::keys(&code)).await??;
+        let sealed = self.node.find_note(&keys.place).await.ok_or(
+            "No invite under that code. Check the code and your connection, \
+             or ask for a new one.",
+        )?;
+        let addr = |author| zc_net::bare_addr(author).unwrap_or_default();
+        Ok(invite::encode(&code::open(&keys, &sealed, addr)?)?)
+    }
+
+    async fn join(&mut self, text: &str) -> AppResult<Vec<String>> {
+        let found = find_invite(text).ok_or("That is no invite, or the code has a typo.")?;
+        let ticket = match code::parse(&found) {
+            Some(code) => self.look_up(&code).await?,
+            None => found,
+        };
+        let inv = invite::decode(&ticket, now())?;
         if self.groups.contains_key(&inv.body.group) {
             return Ok(vec!["You are already in that group.".into()]);
         }
         let req = JoinRequest {
-            ticket: ticket.trim().into(),
+            ticket,
             key_package: self.mls.key_package()?,
             addr: self.node.addr_bytes(),
         };
@@ -3957,8 +4090,8 @@ Commands:
   /create <name>      create a group (names are up to 10 characters)
   /renamegroup <name> rename the current group (admins)
   /groups, /use <n>   list groups, switch group
-  /invite             make an invite ticket (admins)
-  /join <ticket>      join a group with an invite ticket
+  /invite             make an invite code (admins)
+  /join <code>        join a group with an invite code or ticket
   /refresh            ask everyone for the latest messages and state now
   /kick <id>          remove a member from the current group (admins)
   /leavegroup         leave the current group (just you)

@@ -48,6 +48,14 @@ pub fn encode(invite: &Invite) -> Result<String> {
     ))
 }
 
+/// The ticket in `text`, which may have words around it.
+pub fn find(text: &str) -> Option<String> {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    text.split(|c| !part(c))
+        .find(|w| w.starts_with(PREFIX) && w.len() > 100)
+        .map(str::to_string)
+}
+
 /// Parses and verifies a ticket. Checking the token was approved by vote is
 /// up to the member who receives it.
 pub fn decode(text: &str, now: u64) -> Result<Invite> {
