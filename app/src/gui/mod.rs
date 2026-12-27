@@ -7297,6 +7297,75 @@ mod tests {
         .unwrap();
     }
 
+    /// Draws the README's logo (docs/logo.png), as the app's own title does,
+    /// into ZC_SHOT_DIR.
+    #[test]
+    #[ignore]
+    fn readme_logo() {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        const SIZE: Vec2 = Vec2::new(520.0, 124.0);
+        struct Logo(u32, std::path::PathBuf);
+        impl eframe::App for Logo {
+            fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                let ctx = ui.ctx().clone();
+                ctx.set_pixels_per_point(2.0);
+                let all = ctx.content_rect();
+                ui.painter().rect_filled(all, 0.0, theme::INK);
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(Rect::from_min_size(all.min, SIZE).shrink(20.0)),
+                );
+                let drawn = inner.horizontal(|ui| {
+                    theme::logo(ui, 84.0);
+                    ui.add_space(6.0);
+                    theme::masthead_title(ui, 48.0, true);
+                });
+                self.0 += 1;
+                if self.0 == 20 {
+                    let size = drawn.response.rect.max.to_vec2() + Vec2::splat(20.0);
+                    let out = self.1.clone();
+                    let shot = egui::ScreenshotCallback::new(move |img| {
+                        let (w, h) = ((size.x * 2.0) as usize, (size.y * 2.0) as usize);
+                        assert!(img.width() >= w && img.height() >= h, "the logo is cut");
+                        let r = 24.0f32;
+                        // Rounded corners, clear outside.
+                        let logo = image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
+                            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                            let dx = (r - px).max(px - (w as f32 - r)).max(0.0);
+                            let dy = (r - py).max(py - (h as f32 - r)).max(0.0);
+                            let clear = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                            let [cr, cg, cb, _] = img[(x as usize, y as usize)].to_array();
+                            image::Rgba([cr, cg, cb, (clear * 255.0) as u8])
+                        });
+                        logo.save(&out).unwrap();
+                    });
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
+                }
+                if self.0 > 40 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ctx.request_repaint();
+            }
+        }
+        let out = std::path::PathBuf::from(std::env::var("ZC_SHOT_DIR").unwrap()).join("logo.png");
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size(SIZE * 2.0),
+            event_loop_builder: Some(Box::new(|b| {
+                b.with_any_thread(true);
+            })),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "ZeroCukru logo",
+            options,
+            Box::new(move |cc| {
+                theme::apply(&cc.egui_ctx);
+                Ok(Box::new(Logo(0, out)))
+            }),
+        )
+        .unwrap();
+    }
+
     /// A widget a little wider than its panel used to widen the panel on
     /// every frame until it filled the window.
     #[test]

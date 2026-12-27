@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="ZeroCukru logo: a soda can and the name" width="484">
+
 # ZeroCukru
 
 ZeroCukru is a peer-to-peer (P2P), Discord-like communication application for
