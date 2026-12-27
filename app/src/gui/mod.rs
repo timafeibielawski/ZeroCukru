@@ -7570,6 +7570,11 @@ mod tests {
                             let [cr, cg, cb, _] = img[(x as usize, y as usize)].to_array();
                             image::Rgba([cr, cg, cb, (clear * 255.0) as u8])
                         });
+                        // 70 %, scaled at the end: the can itself is only
+                        // drawn in whole steps and would come out too small.
+                        let (w, h) = (w as u32 * 7 / 10, h as u32 * 7 / 10);
+                        let smooth = image::imageops::FilterType::Lanczos3;
+                        let logo = image::imageops::resize(&logo, w, h, smooth);
                         logo.save(&out).unwrap();
                     });
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));

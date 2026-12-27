@@ -1,4 +1,4 @@
-<img src="docs/logo.png" alt="ZeroCukru logo: a soda can and the name" width="484">
+<img src="docs/logo.png" alt="ZeroCukru logo: a soda can and the name" width="339">
 
 # ZeroCukru
 
