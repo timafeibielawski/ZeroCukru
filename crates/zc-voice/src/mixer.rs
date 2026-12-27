@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::jitter::JitterBuffer;
 use crate::opus::{Decoder, FRAME};
+use crate::spectrum::Recent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrackKind {
@@ -26,8 +27,8 @@ struct Track {
     jitter: JitterBuffer,
     level: f32,
     last_packet: Instant,
-    /// The last 20 ms played, mixed to one channel; streams only.
-    wave: Vec<f32>,
+    /// What was played last; streams only.
+    wave: Recent,
 }
 
 /// Tracks with no packets for this long are dropped.
@@ -191,7 +192,7 @@ impl Mixer {
                 Ok(jitter) => e.insert(Track {
                     jitter,
                     level: 0.0,
-                    wave: vec![],
+                    wave: Recent::default(),
                     last_packet: Instant::now(),
                 }),
                 Err(_) => return,
@@ -220,9 +221,7 @@ impl Mixer {
                 Some(pcm) => {
                     t.level = crate::rms(&pcm).max(t.level * 0.6);
                     if matches!(key.kind, TrackKind::Screen(_)) {
-                        t.wave.clear();
-                        t.wave
-                            .extend(pcm.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) / 2.0));
+                        t.wave.push(&pcm);
                     }
                     let (gain, bus, silent) = match key.kind {
                         TrackKind::Voice => (
@@ -323,9 +322,11 @@ impl Mixer {
         self.tracks.iter().map(|(k, t)| (*k, t.level)).collect()
     }
 
-    /// The last 20 ms of a stream's sound, mono (empty when silent).
-    pub fn wave(&self, key: &TrackKey) -> Vec<f32> {
-        self.tracks.get(key).map_or(vec![], |t| t.wave.clone())
+    /// The latest sound of a stream (empty when silent).
+    pub fn wave(&self, key: &TrackKey) -> Recent {
+        self.tracks
+            .get(key)
+            .map_or_else(Recent::default, |t| t.wave.clone())
     }
 
     /// Plays a cue (interleaved stereo, 48 kHz) once, unless deafened.

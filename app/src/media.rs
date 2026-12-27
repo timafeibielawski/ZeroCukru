@@ -1325,7 +1325,7 @@ impl MediaShared {
     }
 
     /// The sound one of our streams sends, for the visualiser.
-    pub fn sent_bands(&self, slot: u8) -> [f32; spectrum::BANDS] {
+    pub fn sent_bands(&self, slot: u8) -> spectrum::Stereo {
         let outs = self.outs.lock().unwrap_or_else(PoisonError::into_inner);
         let wave = outs.iter().find(|o| o.slot == slot).and_then(|o| {
             o.sound_wave
@@ -1334,14 +1334,14 @@ impl MediaShared {
                 .clone()
         });
         wave.filter(|(_, at)| at.elapsed() < Duration::from_millis(100))
-            .map_or([0.0; spectrum::BANDS], |(wave, _)| spectrum::bands(&wave))
+            .map_or_else(Default::default, |(wave, _)| wave.bands())
     }
 
     /// The sound of a stream we get, for the visualiser.
-    pub fn stream_bands(&self, id: StreamId) -> [f32; spectrum::BANDS] {
-        let mut wave = vec![];
+    pub fn stream_bands(&self, id: StreamId) -> spectrum::Stereo {
+        let mut wave = spectrum::Recent::default();
         self.with_mixer(|m| wave = m.wave(&id.track()));
-        spectrum::bands(&wave)
+        wave.bands()
     }
 
     /// A stream of ours, as we see it; ask it for frames only while it is on
@@ -1666,8 +1666,8 @@ struct OutInfo {
     quality: Option<Quality>,
     /// The sound's bitrate, 0 while none is sent.
     sound_bitrate: AtomicU32,
-    /// The last 20 ms of it, mono, and when that was (only sound).
-    sound_wave: Mutex<Option<(Vec<f32>, Instant)>>,
+    /// The latest of it, and when that was (only sound).
+    sound_wave: Mutex<Option<(spectrum::Recent, Instant)>>,
 }
 
 /// What a stream of only sound says for its quality.
@@ -2887,11 +2887,13 @@ fn start_sound(
     let info = s.info.clone();
     SystemAudio::start(target, bitrate, move |seq, pkt, pcm| {
         if info.quality.is_none() {
-            let mono = pcm.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) / 2.0);
-            *info
+            let mut latest = info
                 .sound_wave
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some((mono.collect(), Instant::now()));
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut wave = latest.take().map(|(w, _)| w).unwrap_or_default();
+            wave.push(pcm);
+            *latest = Some((wave, Instant::now()));
         }
         let seq = base.wrapping_add(seq);
         next.store(seq.wrapping_add(1), Ordering::Relaxed);

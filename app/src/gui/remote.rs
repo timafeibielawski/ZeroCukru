@@ -192,13 +192,18 @@ pub(super) fn stream_bands(media: Option<&MediaShared>, id: &str) -> super::visu
             .unwrap()
             .as_secs_f64()
             % 1000.0;
-        return std::array::from_fn(|i| {
-            let i = i as f64;
-            let beat = (1.0 - (t * 2.0).fract()) * (1.0 - i / 30.0);
-            (0.35 * beat
-                + 0.45 * (i * 0.8 + t * 3.0).sin().abs() * (0.5 + 0.5 * (t * 1.3 + i * 0.3).cos()))
-                as f32
-        });
+        let side = |side: f64| {
+            std::array::from_fn(|i| {
+                let i = i as f64;
+                let t = t + side * 1.7;
+                let beat = (1.0 - (t * 2.0).fract()) * (1.0 - i / 30.0);
+                (0.35 * beat
+                    + 0.45
+                        * (i * 0.8 + t * 3.0).sin().abs()
+                        * (0.5 + 0.5 * (t * 1.3 + i * 0.3).cos())) as f32
+            })
+        };
+        return [side(0.0), side(1.0)];
     }
     media
         .zip(id.parse().ok())
@@ -500,8 +505,8 @@ impl PipFace {
         match self.picture(ui.ctx()) {
             _ if self.sound.is_some() => {
                 let title = self.sound.as_deref().unwrap_or("");
-                let heard = stream_bands(self.media.as_deref(), &self.id);
-                super::visualiser::show(ui, rect, &self.id, title, &heard);
+                let heard = || stream_bands(self.media.as_deref(), &self.id);
+                super::visualiser::show(ui, rect, &self.id, title, heard);
             }
             Some(tex) => {
                 let shown = draw_fitted(ui, &tex, area);

@@ -3721,8 +3721,8 @@ impl Gui {
         let ctx = ui.ctx().clone();
         if self.find_stream(id).is_some_and(|(_, s)| s.sound_only()) {
             let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
-            let heard = remote::stream_bands(self.media.as_deref(), id);
-            return visualiser::show(ui, rect, id, name, &heard);
+            let heard = || remote::stream_bands(self.media.as_deref(), id);
+            return visualiser::show(ui, rect, id, name, heard);
         }
         match self.stream_texture(&ctx, id) {
             Some(tex) => {
@@ -4259,8 +4259,9 @@ impl Gui {
             let title = s.name.clone().unwrap_or_default();
             let id = s.id.clone();
             let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
-            let heard = self.media.as_ref().map(|m| m.sent_bands(slot));
-            return visualiser::show(ui, rect, &id, &title, &heard.unwrap_or_default());
+            let media = self.media.as_deref();
+            let heard = || media.map(|m| m.sent_bands(slot)).unwrap_or_default();
+            return visualiser::show(ui, rect, &id, &title, heard);
         }
         let Some(preview) = self.media.as_ref().and_then(|m| m.preview(slot)) else {
             return;
