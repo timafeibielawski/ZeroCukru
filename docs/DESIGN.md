@@ -217,7 +217,8 @@ Versions before 1.2.6 receive only the first stream of each person.
 The sound of a window or screen can also be shared without its picture, for
 example to listen to music together. It is then sent at up to 192 kbit/s and
 continues while the program is minimized or in the tray, until the program
-closes.
+closes. In place of the picture, a scene animated by the spectrum of the
+sound is drawn at a resolution of 180 lines.
 
 ### 6.4 Presentation
 
