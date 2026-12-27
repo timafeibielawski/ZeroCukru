@@ -380,6 +380,8 @@ pub struct Gui {
     tray: Option<zc_platform::tray::Tray>,
     /// Our own window, found once it exists.
     app_window: Option<zc_platform::tray::WindowId>,
+    /// The smallest size the window was last told.
+    least_size: Vec2,
     /// Said once per run that the app went on running in the tray.
     told_tray: bool,
     /// Windows refused the tray icon; don't keep asking.
@@ -639,6 +641,7 @@ impl Gui {
             close_to_tray,
             tray: None,
             app_window: None,
+            least_size: MIN_SIZE.into(),
             told_tray: false,
             tray_failed: false,
             devices: None,
@@ -1004,6 +1007,19 @@ impl Gui {
                     self.tray_failed = true;
                     self.close_to_tray = false;
                 }
+            }
+        }
+        // Asked again each time, as it may be moved to another screen.
+        let shaped = ctx.input(|i| {
+            let v = i.viewport();
+            [v.maximized, v.minimized, v.fullscreen].contains(&Some(true))
+        });
+        // Setting it would end a maximized window's being so.
+        if !shaped && let Some((w, h)) = tray::room(window) {
+            let least = smallest(Vec2::new(w as f32, h as f32) / ctx.pixels_per_point());
+            if self.least_size != least {
+                self.least_size = least;
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
             }
         }
         // A click on a note opens the chat it was about.
@@ -4487,7 +4503,7 @@ impl Gui {
                         .color(theme::HEADING),
                 );
                 ui.label(
-                    RichText::new("Create a group for your friends, or join one with a ticket.")
+                    RichText::new("Create a group for your friends, or join one with a code.")
                         .color(theme::MUTED),
                 );
                 ui.add_space(18.0);
@@ -6352,11 +6368,25 @@ static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new
 pub(super) const CHAT_TEXT_MIN: f32 = 0.85;
 pub(super) const CHAT_TEXT_MAX: f32 = 1.8;
 
-/// How the window opens, where the screen has room for it.
-pub const OPEN_SIZE: [f32; 2] = [993.0, 998.0];
-/// The smallest the window can be made. A 1080p laptop at 150% has 1280 x 672
-/// to give, and at 175% 1097 x 569.
+/// How the window opens, where the screen has room for it: the player and
+/// the columns over it at their full height.
+pub const OPEN_SIZE: [f32; 2] = [960.0, 892.0];
+/// The smallest it can be made: the player still has its whole width, under
+/// the lowest columns. A 1080p laptop at 125% has just this height to give.
+const LOCK_SIZE: [f32; 2] = [960.0, 816.0];
+/// The smallest on screens without that much. A 1080p laptop at 150% has
+/// 1280 x 672 to give, and at 175% 1097 x 569.
 pub const MIN_SIZE: [f32; 2] = [960.0, 540.0];
+/// Heights of the columns over the player: usual, and where they'd squeeze it.
+const COLUMNS_H: f32 = 330.0;
+const COLUMNS_H_MIN: f32 = 254.0;
+
+/// The smallest the window can be made on a screen with this much room.
+fn smallest(room: Vec2) -> Vec2 {
+    Vec2::from(LOCK_SIZE)
+        .min(room.floor())
+        .max(Vec2::from(MIN_SIZE))
+}
 /// The three columns over the player need this much, however short the window.
 const COLUMNS_MIN: f32 = 640.0;
 
@@ -6394,8 +6424,12 @@ fn stage_rows(full: Rect) -> (Rect, Rect) {
     // The player is as tall as a 16:9 picture of the stage's width needs
     // (with its header and controls); the top row takes the rest.
     let player_h = (full.width() - 24.0) * 9.0 / 16.0 + 24.0 + 46.0 + 46.0;
+    // Below their usual height the columns give way before the picture does.
+    let picture_h = (full.width() - 24.0) * 9.0 / 16.0 + TV_CHROME_H + TV_CONTROLS_H;
+    let spare = (full.height() - picture_h - 12.0).clamp(COLUMNS_H_MIN, COLUMNS_H);
     let top_h = (full.height() - player_h - 12.0)
-        .clamp(330.0, (full.height() - 220.0).max(330.0))
+        .max(spare)
+        .min((full.height() - 220.0).max(COLUMNS_H_MIN))
         // A short window: half each, so both stay usable.
         .min((full.height() * 0.5).max(200.0));
     let bottom = Rect::from_min_max(egui::pos2(full.left(), full.top() + top_h + 12.0), full.max);
@@ -7694,6 +7728,29 @@ mod tests {
         assert_eq!(offers(&mut gui, &long(&me)), None);
         let theirs = long(&zc_core::Identity::generate().unwrap());
         assert_eq!(offers(&mut gui, &theirs), Some(theirs.clone()));
+    }
+
+    #[test]
+    fn the_smallest_window_fits_the_screen() {
+        let on = |w, h| smallest(Vec2::new(w, h));
+        assert_eq!(on(1920.0, 1032.0), Vec2::new(960.0, 816.0));
+        // 1080p laptops at 125, 150 and 175%.
+        assert_eq!(on(1536.0, 816.0), Vec2::new(960.0, 816.0));
+        assert_eq!(on(1280.0, 672.0), Vec2::new(960.0, 672.0));
+        assert_eq!(on(1097.1, 569.1), Vec2::new(960.0, 569.0));
+        assert_eq!(on(800.0, 400.0), Vec2::from(MIN_SIZE));
+        // At the lock the picture has the stage's whole width, and no less
+        // would do. 112 is the toolbar, the status bar and the margins.
+        let stage_w = LOCK_SIZE[0] - 12.0 - CHAT_MIN - STAGE_X;
+        let picture_w = |window_h: f32| {
+            let full = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(stage_w, window_h - 112.0));
+            let bottom = stage_rows(full).1;
+            (bottom.height() - TV_CHROME_H - TV_CONTROLS_H) * 16.0 / 9.0
+        };
+        let whole = stage_w - 24.0;
+        assert!(picture_w(LOCK_SIZE[1]) >= whole);
+        assert!(picture_w(LOCK_SIZE[1] - 1.0) < whole);
+        assert!(picture_w(OPEN_SIZE[1]) >= whole);
     }
 
     #[test]

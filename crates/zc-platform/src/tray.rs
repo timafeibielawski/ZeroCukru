@@ -207,6 +207,25 @@ mod imp {
         }
     }
 
+    /// Width and height of the free part of the window's screen, in pixels.
+    pub fn room(app: WindowId) -> Option<(i32, i32)> {
+        let mut screen = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Win32 calls on our own window, with valid out pointers.
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(app.0 as HWND, &mut r);
+            let monitor = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &mut screen) == 0 {
+                return None;
+            }
+        }
+        let free = screen.rcWork;
+        Some((free.right - free.left, free.bottom - free.top))
+    }
+
     /// Left, top, width and height of `r` cut down to `area` and moved in.
     pub(super) fn inside(
         r: (i32, i32, i32, i32),
@@ -639,6 +658,9 @@ mod imp {
     }
     pub fn centre(_: WindowId) {}
     pub fn fit(_: WindowId) {}
+    pub fn room(_: WindowId) -> Option<(i32, i32)> {
+        None
+    }
     pub fn show_running() -> bool {
         false
     }
@@ -688,6 +710,6 @@ fn a_window_is_made_to_fit_its_screen() {
 }
 
 pub use imp::{
-    Tray, centre, fit, hide, own_window, place, position, round, set_window_icons, show,
+    Tray, centre, fit, hide, own_window, place, position, room, round, set_window_icons, show,
     show_running, shown,
 };
