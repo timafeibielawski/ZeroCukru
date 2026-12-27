@@ -8,7 +8,7 @@
 //! prototype, to revisit before any wider release.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -965,25 +965,6 @@ struct Job {
     stats: Arc<ShareStats>,
 }
 
-/// Heights a share steps down through when this PC can't keep the frame
-/// rate up at full size, largest first.
-fn steps(max_height: u32) -> Vec<u32> {
-    let mut v: Vec<u32> = [max_height, 900, 720, 540]
-        .into_iter()
-        .filter(|h| *h <= max_height)
-        .collect();
-    v.dedup();
-    v
-}
-
-/// The fewest frames a second a share should send; below it the picture
-/// gets smaller instead.
-pub const MIN_FPS: f64 = 25.0;
-/// How long the frame rate must stay low before stepping down, and stay
-/// comfortable before stepping back up.
-const STEP_DOWN_AFTER: Duration = Duration::from_secs(2);
-const STEP_UP_AFTER: Duration = Duration::from_secs(15);
-
 /// A running average.
 fn ema(cell: &AtomicU64, us: u64) {
     let old = cell.load(Ordering::Relaxed);
@@ -1066,16 +1047,12 @@ fn capture_loop(
     };
     let _ = ready.send(Ok(()));
     let mailbox = Arc::new(Mailbox::default());
-    // The size the bitrate allows (an index into `steps`), set by the
-    // encoder thread.
-    let rate_step = Arc::new(AtomicUsize::new(0));
     let encoding = {
-        let (mailbox, keyframe, hold, stats, rate_step) = (
+        let (mailbox, keyframe, hold, stats) = (
             mailbox.clone(),
             keyframe.clone(),
             hold.clone(),
             stats.clone(),
-            rate_step.clone(),
         );
         std::thread::Builder::new()
             .name("zc-screen-encode".into())
@@ -1085,16 +1062,11 @@ fn capture_loop(
                     keyframe: &keyframe,
                     hold: &hold,
                     stats: &stats,
-                    rate_step: &rate_step,
                 };
                 encode_loop(q, encoder, shared, on_frame)
             })
     };
     let mut clock = Clock::new(q.fps);
-    let heights = steps(q.max_height);
-    let mut step = 0usize;
-    let mut low_since: Option<Instant> = None;
-    let mut fine_since = Instant::now();
     // The last captured picture: re-encoded as a keyframe when a viewer
     // joins while nothing on screen is changing.
     let mut last: Option<Arc<Planes>> = None;
@@ -1118,11 +1090,7 @@ fn capture_loop(
                         rgba: scale_to_rgba(&raw.data, raw.width, raw.height, pw, ph, raw.bgra),
                     });
                 }
-                // The smaller of what this PC and what the bitrate allow.
-                let at = step
-                    .max(rate_step.load(Ordering::Relaxed))
-                    .min(heights.len() - 1);
-                let (w, h) = target_size(raw.width, raw.height, heights[at]);
+                let (w, h) = target_size(raw.width, raw.height, q.max_height);
                 let t = Instant::now();
                 let planes = to_planes(&raw.data, raw.width, raw.height, w, h, raw.bgra);
                 ema(&stats.convert_us, t.elapsed().as_micros() as u64);
@@ -1154,37 +1122,6 @@ fn capture_loop(
                 break;
             }
         }
-        // Keep at least MIN_FPS: if either stage is too slow for it, send
-        // a smaller picture; go back up once there is plenty of room.
-        let busy = stats
-            .convert_us
-            .load(Ordering::Relaxed)
-            .max(stats.encode_us.load(Ordering::Relaxed)) as f64;
-        let can = if busy > 0.0 { 1e6 / busy } else { f64::MAX };
-        let want = (q.fps as f64).clamp(MIN_FPS + 2.0, 30.0);
-        if can < want {
-            fine_since = Instant::now();
-            let since = *low_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= STEP_DOWN_AFTER && step + 1 < heights.len() {
-                step += 1;
-                low_since = None;
-                tracing::info!(
-                    "screen share: this PC can't keep up, sending {}p",
-                    heights[step]
-                );
-            }
-        } else {
-            low_since = None;
-            // Room for the next size up too (it costs about (up/now)^2).
-            let up = heights.get(step.wrapping_sub(1)).copied();
-            if let Some(up) = up {
-                let grow = (up as f64 / heights[step] as f64).powi(2);
-                if can >= want * grow * 1.2 && fine_since.elapsed() >= STEP_UP_AFTER {
-                    step -= 1;
-                    fine_since = Instant::now();
-                }
-            }
-        }
     }
     mailbox.close();
     if let Ok(t) = encoding {
@@ -1204,15 +1141,30 @@ struct EncodeShared<'a> {
     keyframe: &'a AtomicBool,
     hold: &'a AtomicBool,
     stats: &'a ShareStats,
-    rate_step: &'a AtomicUsize,
 }
 
-/// A bitrate below this share of the full one, times the picture's share of
-/// the full pixel count, calls for the next size down: a smaller picture at
-/// a low bitrate looks sharper than a big one starved of bits.
-const BITS_PER_PIXEL_SHARE: f64 = 0.7;
-/// How long the bitrate must allow a bigger picture before it comes back.
-const SIZE_UP_AFTER: Duration = Duration::from_secs(4);
+/// The picture always keeps its full size. Below this share of the full
+/// bitrate (in thousandths) fewer frames go out instead, each still given
+/// the bits of this one: sharp and less smooth, not smooth and smeared.
+const SHARP_RATE: u32 = 500;
+
+/// Which frames to send at a low bitrate, evenly spread.
+#[derive(Default)]
+struct Thinner {
+    credit: u32,
+}
+
+impl Thinner {
+    fn send(&mut self, rate: u32) -> bool {
+        self.credit += rate.min(SHARP_RATE);
+        let go = self.credit >= SHARP_RATE;
+        if go {
+            self.credit -= SHARP_RATE;
+        }
+        go
+    }
+}
+
 /// Over this many times the bitrate asked for, for this long, the card's
 /// encoder is not following it and the CPU encoder takes over.
 const OVERSHOOT: f64 = 1.4;
@@ -1220,16 +1172,6 @@ const OVERSHOOT_FOR: Duration = Duration::from_secs(3);
 /// How long the full bitrate must hold before the card's encoder is tried
 /// again.
 const CARD_AGAIN_AFTER: Duration = Duration::from_secs(10);
-
-/// The size index (into `heights`) that a bitrate of `rate` thousandths
-/// allows.
-fn step_for_rate(rate: u32, heights: &[u32]) -> usize {
-    let max = heights[0] as f64;
-    heights
-        .iter()
-        .position(|h| (*h as f64 / max).powi(2) * BITS_PER_PIXEL_SHARE * 1000.0 <= rate as f64)
-        .unwrap_or(heights.len() - 1)
-}
 
 /// What an encoder actually produced lately, in bits a second.
 #[derive(Default)]
@@ -1278,10 +1220,8 @@ fn encode_loop(
         keyframe,
         hold,
         stats,
-        rate_step,
     } = shared;
-    let heights = steps(q.max_height);
-    let mut size_wish = (0usize, Instant::now());
+    let mut thinner = Thinner::default();
     let mut output = Output::default();
     // The card's encoder made far more than asked and was set aside.
     #[cfg(windows)]
@@ -1311,19 +1251,15 @@ fn encode_loop(
             stats.held.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        if !thinner.send(rate) && !keyframe.load(Ordering::Relaxed) {
+            stats.held.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         let (w, h) = (planes.width, planes.height);
         let bps = (q.bitrate as u64 * rate as u64 / 1000) as u32;
+        // For the frames that do go out.
+        let encoder_bps = (q.bitrate as u64 * rate.max(SHARP_RATE) as u64 / 1000) as u32;
         let now = Instant::now();
-        // The picture size for this bitrate: down at once, back up only
-        // once the bitrate has allowed it for a while.
-        let want = step_for_rate(rate, &heights);
-        let current = rate_step.load(Ordering::Relaxed);
-        if want != size_wish.0 {
-            size_wish = (want, now);
-        }
-        if want > current || (want < current && now - size_wish.1 >= SIZE_UP_AFTER) {
-            rate_step.store(want, Ordering::Relaxed);
-        }
         // An encoder that takes the bitrate and ignores it (some graphics
         // card drivers do) would keep the stream too big for the link: hand
         // over to the CPU encoder, which follows it, until the link is back
@@ -1374,7 +1310,7 @@ fn encode_loop(
             #[cfg(windows)]
             if gpu_ok && !card_set_aside {
                 gpu = None;
-                match hw::HwEncoder::new(w, h, q.fps, bps) {
+                match hw::HwEncoder::new(w, h, q.fps, encoder_bps) {
                     Ok(e) => {
                         tracing::info!("encoding on {}", e.name());
                         *stats
@@ -1397,9 +1333,9 @@ fn encode_loop(
             applied_rate = rate;
             #[cfg(windows)]
             if let Some(g) = gpu.as_mut() {
-                g.set_bitrate(bps);
+                g.set_bitrate(encoder_bps);
             }
-            set_encoder_bitrate(&mut encoder, bps);
+            set_encoder_bitrate(&mut encoder, encoder_bps);
         }
         let forced = keyframe.swap(false, Ordering::Relaxed);
         let started = Instant::now();
@@ -1726,14 +1662,13 @@ mod tests {
     }
 
     #[test]
-    fn size_follows_bitrate() {
-        let h = steps(1080);
-        assert_eq!(step_for_rate(1000, &h), 0);
-        assert_eq!(step_for_rate(700, &h), 0);
-        assert_eq!(h[step_for_rate(600, &h)], 900);
-        assert_eq!(h[step_for_rate(400, &h)], 720);
-        assert_eq!(h[step_for_rate(150, &h)], 540);
-        assert_eq!(step_for_rate(150, &steps(540)), 0);
+    fn a_slow_link_costs_frames_evenly() {
+        let sent = |rate| {
+            let mut t = Thinner::default();
+            (0..300).filter(|_| t.send(rate)).count()
+        };
+        assert_eq!((sent(1000), sent(600), sent(500)), (300, 300, 300));
+        assert_eq!((sent(250), sent(MIN_RATE)), (150, 90));
     }
 
     /// Shares the main screen for a few seconds at each quality and prints

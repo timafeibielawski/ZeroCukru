@@ -21,6 +21,7 @@ use zc_video::{Quality, Source};
 
 use crate::AppResult;
 use crate::archive::{self, ARCHIVE_AFTER_SECS};
+use crate::media::SOUND_ONLY;
 use crate::media::{Internal, Media, MediaShared, StreamId};
 use crate::store::{self, Unlocked};
 
@@ -300,6 +301,11 @@ enum Signal {
         slot: u8,
         on: bool,
     },
+    /// After `Voice`: I joined the call `secs` ago, so everyone is seated in
+    /// the order they came. Older versions ignore it.
+    VoiceSince {
+        secs: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -465,6 +471,8 @@ pub struct App {
     media: Media,
     /// Who is in voice, per group (us included). Not saved.
     voice: HashMap<GroupId, BTreeSet<PeerId>>,
+    /// When each of them joined, as near as we know.
+    voice_since: HashMap<(GroupId, PeerId), std::time::Instant>,
     /// When we last said that we are in the call.
     voice_beat: std::time::Instant,
     /// The call we left, and how many more times to say so.
@@ -575,6 +583,13 @@ pub struct StreamView {
     pub viewers: usize,
     /// When it started, as near as we know.
     pub since: std::time::Instant,
+}
+
+impl StreamView {
+    /// Whether it has no picture.
+    pub fn sound_only(&self) -> bool {
+        self.quality == SOUND_ONLY
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -831,6 +846,7 @@ impl App {
             my_name,
             media,
             voice: HashMap::new(),
+            voice_since: HashMap::new(),
             voice_beat: std::time::Instant::now(),
             voice_bye: None,
             #[cfg(test)]
@@ -1068,7 +1084,7 @@ impl App {
             id: StreamId { peer, slot: s.slot }.to_string(),
             slot: s.slot,
             name: Some(s.name),
-            quality: s.quality.label(),
+            quality: s.quality,
             viewers: s.viewers,
             since: s.since,
         };
@@ -1137,7 +1153,7 @@ impl App {
             && self.voice_beat.elapsed() >= VOICE_BEAT
         {
             self.voice_beat = std::time::Instant::now();
-            let _ = self.send_signal(g, &Signal::Voice { on: true }, None);
+            let _ = self.say_in_voice(g, None);
         }
         if let Some((g, left)) = self.voice_bye.take()
             && call != Some(g)
@@ -1502,6 +1518,22 @@ impl App {
     pub(crate) fn test_say_voice(&mut self, on: bool) {
         let g = self.current.unwrap();
         self.send_signal(g, &Signal::Voice { on }, None).unwrap();
+    }
+
+    /// For tests: says we have been in the call for `secs`.
+    #[cfg(test)]
+    pub(crate) fn test_say_voice_since(&mut self, secs: u64) {
+        let g = self.current.unwrap();
+        self.send_signal(g, &Signal::Voice { on: true }, None)
+            .unwrap();
+        self.send_signal(g, &Signal::VoiceSince { secs }, None)
+            .unwrap();
+    }
+
+    /// For tests: where `who` sits in the current group's call.
+    #[cfg(test)]
+    pub(crate) fn test_seat(&self, who: PeerId) -> Option<f32> {
+        self.media.shared.test_seat(self.current.unwrap(), who)
     }
 
     /// For tests: the next `voice_tick` says again that we are in the call.
@@ -2213,7 +2245,11 @@ impl App {
         }
         // Also when we aren't: they may think we still are.
         let on = self.media.call_group() == Some(g);
-        self.send_signal(g, &Signal::Voice { on }, Some(to))?;
+        if on {
+            self.say_in_voice(g, Some(to))?;
+        } else {
+            self.send_signal(g, &Signal::Voice { on }, Some(to))?;
+        }
         if self.media.sharing() == Some(g) {
             self.announce_streams(g, Some(to))?;
         }
@@ -3059,8 +3095,26 @@ impl App {
         Ok(vec![format!("Others now see you as \"{name}\".")])
     }
 
+    /// Says that we are in the call, and since when.
+    fn say_in_voice(&mut self, g: GroupId, to: Option<PeerId>) -> AppResult<()> {
+        self.send_signal(g, &Signal::Voice { on: true }, to)?;
+        if let Some(since) = self.voice_since.get(&(g, self.peer_id())) {
+            let secs = since.elapsed().as_secs();
+            self.send_signal(g, &Signal::VoiceSince { secs }, to)?;
+        }
+        Ok(())
+    }
+
     fn sync_voice_targets(&mut self, g: GroupId) {
         let me = self.peer_id();
+        let here = self.voice.get(&g).cloned().unwrap_or_default();
+        self.voice_since
+            .retain(|(vg, p), _| *vg != g || here.contains(p));
+        for p in &here {
+            self.voice_since
+                .entry((g, *p))
+                .or_insert_with(std::time::Instant::now);
+        }
         let peers: Vec<PeerId> = self
             .voice
             .get(&g)
@@ -3070,7 +3124,9 @@ impl App {
             let members = self.roster(g);
             self.media.shared.lan.sync(g, me, &members, &peers);
         }
-        self.media.set_voice_peers(g, peers);
+        let mut by_age = peers;
+        by_age.sort_by_key(|p| self.voice_since[&(g, *p)]);
+        self.media.set_voice_peers(g, by_age);
     }
 
     fn voice_on(&mut self) -> AppResult<Vec<String>> {
@@ -3115,11 +3171,15 @@ impl App {
         vec!["Left voice.".into()]
     }
 
-    /// `/share [screen <id> | window <id> | camera [<n>]]`: one more stream,
+    /// `/share [sound] [screen <id> | window <id> | camera [<n>]]`: one more stream,
     /// of the main screen when no source is given. Always 1080p 30 fps at
-    /// most, and only for people in the call.
+    /// most, and only for people in the call. `sound`: without the picture.
     fn share_on(&mut self, arg: &str) -> AppResult<Vec<String>> {
         let g = self.current()?;
+        let (only_sound, arg) = match arg.trim_start().strip_prefix("sound") {
+            Some(rest) if rest.is_empty() || rest.starts_with(' ') => (true, rest),
+            _ => (false, arg),
+        };
         let source = share_source(arg);
         let camera = matches!(source, Ok(Source::Camera(_)));
         if self.media.call_group() != Some(g) {
@@ -3128,12 +3188,15 @@ impl App {
         }
         let q = Quality::FULL_HD_30;
         let source = source?;
+        if only_sound && camera {
+            return Err("a camera has no sound to share".into());
+        }
         if camera && zc_video::cameras().is_empty() {
             return Err("no camera found".into());
         }
         let (slot, no_sound) = self
             .media
-            .start_share(g, source, q)
+            .start_share(g, source, (!only_sound).then_some(q))
             .map_err(|e| format!("can't share: {e}"))?;
         self.announce_streams(g, None)?;
         let what = self
@@ -3143,6 +3206,11 @@ impl App {
             .find(|s| s.slot == slot)
             .map(|s| s.name)
             .unwrap_or_default();
+        if only_sound {
+            return Ok(vec![format!(
+                "Sharing the sound of {what}. People in the call can listen."
+            )]);
+        }
         let mut lines = vec![format!(
             "Sharing {what} at {}. People in the call can watch.",
             q.label()
@@ -3182,7 +3250,7 @@ impl App {
         let shares = self.media.shares();
         let first = shares.iter().find(|s| s.slot == 0);
         let screen = Signal::Screen {
-            quality: first.map(|s| s.quality.label()),
+            quality: first.map(|s| s.quality.clone()),
             private: true,
             viewers: first.map_or(0, |s| s.viewers as u32),
         };
@@ -3196,7 +3264,7 @@ impl App {
             .map(|s| LiveInfo {
                 slot: s.slot,
                 name: s.name,
-                quality: s.quality.label(),
+                quality: s.quality,
                 viewers: s.viewers as u32,
                 secs: s.since.elapsed().as_secs(),
             })
@@ -3695,6 +3763,17 @@ impl App {
                     l.started(secs_ago(secs));
                 }
             }
+            Signal::VoiceSince { secs } => {
+                let at = secs_ago(secs);
+                // Each telling is a little off: the first stands unless it
+                // was plainly wrong, so nobody changes seats for nothing.
+                if let Some(since) = self.voice_since.get_mut(&(g, sender))
+                    && at.max(*since) - at.min(*since) > std::time::Duration::from_secs(5)
+                {
+                    *since = at;
+                    self.sync_voice_targets(g);
+                }
+            }
             Signal::Voice { on } => {
                 let set = self.voice.entry(g).or_default();
                 let changed = if on {
@@ -3717,7 +3796,7 @@ impl App {
                     }
                     // A newcomer learns that we are here too.
                     if on && self.media.call_group() == Some(g) {
-                        self.send_signal(g, &Signal::Voice { on: true }, Some(sender))?;
+                        self.say_in_voice(g, Some(sender))?;
                     }
                 }
             }
@@ -3890,7 +3969,7 @@ Commands:
   /download <id>      fetch a shared file; /save <id> writes it to Downloads
   /name <name>        set the name others see
   /voice [off]        join (or leave) voice in the current group
-  /share [screen <id> | window <id> | camera [<n>]]
+  /share [sound] [screen <id> | window <id> | camera [<n>]]
                       share one more thing with the call (up to 3 at once)
   /unshare [<n>]      stop one of your streams (counted from 0), or all
   /watch <member id>[/<n>]              watch a member's stream (up to 4 at once)
@@ -3944,7 +4023,7 @@ fn decode_saved(plain: &[u8]) -> AppResult<Saved> {
 
 /// What `/share`'s arguments ask for.
 fn share_source(arg: &str) -> Result<Source, &'static str> {
-    let usage = "usage: /share [screen <id> | window <id> | camera [<n>]]";
+    let usage = "usage: /share [sound] [screen <id> | window <id> | camera [<n>]]";
     let mut source = Source::MainScreen;
     let mut words = arg.split_whitespace().peekable();
     while let Some(w) = words.next() {

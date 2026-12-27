@@ -26,6 +26,8 @@ struct Track {
     jitter: JitterBuffer,
     level: f32,
     last_packet: Instant,
+    /// The last 20 ms played, mixed to one channel; streams only.
+    wave: Vec<f32>,
 }
 
 /// Tracks with no packets for this long are dropped.
@@ -151,34 +153,20 @@ impl Default for Mixer {
     }
 }
 
-/// How far a voice may sit off centre, on a -10..10 scale (10 is one
-/// speaker only): a little, so it feels like a room, not a headset trick.
-pub const PAN_MIN: f32 = 2.0;
-pub const PAN_MAX: f32 = 3.0;
+/// Seats for the people in a call around you, in the order they came, on the
+/// -10..10 pan scale (10 is one speaker only): a little off centre, so it
+/// feels like a room, not a headset trick. After the first three each takes
+/// the next free step from -2 to 3, so up to six are evenly spaced; then the
+/// gaps between fill up, from the middle outwards.
+const SEATS: [f32; 11] = [2.0, -1.0, 0.0, 1.0, 3.0, -2.0, 0.5, 1.5, -0.5, 2.5, -1.5];
 
-/// Seats everyone in a call around you, on the -10..10 pan scale: the
-/// first on the left, the second on the right, and so on, so the two sides
-/// stay even. Each side spreads its people evenly from 2 to 3; one person
-/// on a side sits at 2. Nobody sits in the middle.
+/// Where everyone sits when `count` people are around you.
 pub fn seats(count: usize) -> Vec<f32> {
-    let left = count.div_ceil(2);
-    let right = count / 2;
-    let spot = |i: usize, n: usize| {
-        if n <= 1 {
-            PAN_MIN
-        } else {
-            PAN_MIN + (PAN_MAX - PAN_MIN) * i as f32 / (n - 1) as f32
-        }
-    };
-    (0..count)
-        .map(|k| {
-            if k % 2 == 0 {
-                -spot(k / 2, left)
-            } else {
-                spot(k / 2, right)
-            }
-        })
-        .collect()
+    match count {
+        // One to one: straight ahead.
+        1 => vec![0.0],
+        n => SEATS.iter().copied().cycle().take(n).collect(),
+    }
 }
 
 /// Left and right gains for a pan on the -10..10 scale, equal power so a
@@ -203,6 +191,7 @@ impl Mixer {
                 Ok(jitter) => e.insert(Track {
                     jitter,
                     level: 0.0,
+                    wave: vec![],
                     last_packet: Instant::now(),
                 }),
                 Err(_) => return,
@@ -229,7 +218,12 @@ impl Mixer {
         for (key, t) in self.tracks.iter_mut() {
             match t.jitter.pull() {
                 Some(pcm) => {
-                    t.level = crate::rms(&pcm).max(t.level * 0.8);
+                    t.level = crate::rms(&pcm).max(t.level * 0.6);
+                    if matches!(key.kind, TrackKind::Screen(_)) {
+                        t.wave.clear();
+                        t.wave
+                            .extend(pcm.as_chunks::<2>().0.iter().map(|[l, r]| (l + r) / 2.0));
+                    }
                     let (gain, bus, silent) = match key.kind {
                         TrackKind::Voice => (
                             voice_gain(voice_volume, peer_voice_volume, &key.peer),
@@ -261,7 +255,10 @@ impl Mixer {
                         }
                     }
                 }
-                None => t.level *= 0.6,
+                None => {
+                    t.level *= 0.6;
+                    t.wave.clear();
+                }
             }
         }
         for (o, v) in out.iter_mut().zip(voices) {
@@ -326,6 +323,11 @@ impl Mixer {
         self.tracks.iter().map(|(k, t)| (*k, t.level)).collect()
     }
 
+    /// The last 20 ms of a stream's sound, mono (empty when silent).
+    pub fn wave(&self, key: &TrackKey) -> Vec<f32> {
+        self.tracks.get(key).map_or(vec![], |t| t.wave.clone())
+    }
+
     /// Plays a cue (interleaved stereo, 48 kHz) once, unless deafened.
     pub fn chime(&mut self, cue: std::sync::Arc<Vec<f32>>) {
         // A burst of joins is one cue, not a stutter.
@@ -348,17 +350,24 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn seats_spread_evenly_on_both_sides() {
-        assert_eq!(super::seats(1), vec![-2.0]);
-        assert_eq!(super::seats(2), vec![-2.0, 2.0]);
-        assert_eq!(super::seats(3), vec![-2.0, 2.0, -3.0]);
-        let six = super::seats(6);
-        let mut left: Vec<f32> = six.iter().copied().filter(|p| *p < 0.0).collect();
-        let mut right: Vec<f32> = six.iter().copied().filter(|p| *p > 0.0).collect();
-        left.sort_by(f32::total_cmp);
-        right.sort_by(f32::total_cmp);
-        assert_eq!(left, vec![-3.0, -2.5, -2.0]);
-        assert_eq!(right, vec![2.0, 2.5, 3.0]);
+    fn seats_go_by_who_came_first() {
+        use super::seats;
+        assert!(seats(0).is_empty());
+        assert_eq!(seats(1), [0.0]);
+        assert_eq!(seats(2), [2.0, -1.0]);
+        assert_eq!(seats(3), [2.0, -1.0, 0.0]);
+        // Up to six: evenly spaced, whole steps apart.
+        for n in 3..=6 {
+            let mut s = seats(n);
+            s.sort_by(f32::total_cmp);
+            assert!(n == 3 || s.windows(2).all(|w| w[1] - w[0] == 1.0), "{s:?}");
+        }
+        // Nobody shares a seat up to eleven, nor sits outside -2..3.
+        let mut all = seats(11);
+        all.sort_by(f32::total_cmp);
+        all.dedup();
+        assert_eq!((all.len(), all[0], all[10]), (11, -2.0, 3.0));
+        assert_eq!(seats(24).len(), 24);
     }
 
     #[test]

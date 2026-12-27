@@ -339,9 +339,14 @@ impl Default for VoiceFocus {
 }
 
 impl VoiceFocus {
-    pub fn process(&mut self, frame: &mut [f32]) {
+    /// The change of tone alone.
+    pub(crate) fn tone(&mut self, frame: &mut [f32]) {
         self.boxy.process(frame);
         self.presence.process(frame);
+    }
+
+    pub fn process(&mut self, frame: &mut [f32]) {
+        self.tone(frame);
         self.deess.process(frame);
         let attack = (-1.0 / (0.005 * RATE)).exp();
         let release = (-1.0 / (0.120 * RATE)).exp();

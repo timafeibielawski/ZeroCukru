@@ -31,8 +31,9 @@ use windows::core::{HRESULT, IUnknown, Interface, Ref, implement};
 use crate::opus::{Encoder, FRAME, Mode};
 use crate::{Error, Result};
 
-/// Screen sound is music, films and games: wider than voice.
-pub const SCREEN_AUDIO_BITRATE: i32 = 96_000;
+/// Screen sound is music, films and games: wider than voice. What it starts
+/// with.
+pub const SCREEN_AUDIO_BITRATE: i32 = crate::tune::STEREO;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const CHANNELS: usize = 2;
 /// Quieter than this the frame is not sent (a still screen costs nothing).
@@ -53,11 +54,13 @@ pub struct SystemAudio {
 }
 
 impl SystemAudio {
-    /// `on_packet` gets every 20 ms Opus packet with its sequence number;
-    /// silent stretches send nothing (the numbers still advance).
+    /// `on_packet` gets every 20 ms Opus packet with its sequence number and samples;
+    /// silent stretches send nothing (the numbers still advance). `bitrate`
+    /// is asked twice a second.
     pub fn start(
         target: Target,
-        mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
+        bitrate: impl Fn() -> i32 + Send + 'static,
+        mut on_packet: impl FnMut(u32, Vec<u8>, &[f32]) + Send + 'static,
     ) -> Result<SystemAudio> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -73,7 +76,8 @@ impl SystemAudio {
                     match open(target) {
                         Ok((client, capture)) => {
                             let _ = ready_tx.send(Ok(()));
-                            if let Err(e) = run(&client, &capture, &stop, &mut on_packet) {
+                            if let Err(e) = run(&client, &capture, &stop, &bitrate, &mut on_packet)
+                            {
                                 tracing::warn!("screen audio stopped: {e}");
                             }
                             // SAFETY: the client is ours and alive.
@@ -221,7 +225,8 @@ fn run(
     _client: &IAudioClient,
     capture: &IAudioCaptureClient,
     stop: &AtomicBool,
-    on_packet: &mut impl FnMut(u32, Vec<u8>),
+    bitrate: &impl Fn() -> i32,
+    on_packet: &mut impl FnMut(u32, Vec<u8>, &[f32]),
 ) -> Result<()> {
     let mut encoder = Encoder::new(Mode::Music, CHANNELS, SCREEN_AUDIO_BITRATE)?;
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME * CHANNELS * 4);
@@ -265,10 +270,13 @@ fn run(
                 f
             };
             seq = seq.wrapping_add(1);
+            if frames % 25 == 1 {
+                encoder.set_bitrate(bitrate());
+            }
             if crate::rms(&frame) < SILENT {
                 continue;
             }
-            on_packet(seq, encoder.encode(&frame)?);
+            on_packet(seq, encoder.encode(&frame)?, &frame);
         }
         // Never build up more than 100 ms of backlog.
         if pending.len() > FRAME * CHANNELS * 5 {
@@ -289,7 +297,8 @@ mod tests {
     #[test]
     #[ignore]
     fn system_audio_opens() {
-        let a = SystemAudio::start(Target::AllButUs, |_, _| {}).expect("start");
+        let a = SystemAudio::start(Target::AllButUs, || SCREEN_AUDIO_BITRATE, |_, _, _| {})
+            .expect("start");
         std::thread::sleep(Duration::from_millis(300));
         drop(a);
     }
@@ -325,11 +334,15 @@ mod tests {
         tone.play().unwrap();
         let heard = Arc::new(Mutex::new(Vec::new()));
         let h = heard.clone();
-        let a = SystemAudio::start(Target::App(std::process::id()), move |seq, p| {
-            h.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((seq, p.len()))
-        })
+        let a = SystemAudio::start(
+            Target::App(std::process::id()),
+            || SCREEN_AUDIO_BITRATE,
+            move |seq, p, _| {
+                h.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((seq, p.len()))
+            },
+        )
         .expect("start");
         std::thread::sleep(Duration::from_millis(1000));
         drop(a);

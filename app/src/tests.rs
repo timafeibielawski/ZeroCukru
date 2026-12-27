@@ -1436,6 +1436,37 @@ async fn others_hear_joins_and_leaves() {
     assert!(heard(&carol).await.is_empty());
 }
 
+/// Voices are placed by who joined the call first, also for someone who hears
+/// of them in another order.
+#[tokio::test(flavor = "multi_thread")]
+async fn voices_sit_in_the_order_people_came() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    let carol = peer().await;
+    alice.cmd("/create talk").await;
+    for p in [&bob, &carol] {
+        let t = ticket(&alice.cmd("/invite").await);
+        p.cmd(&format!("/join {t}")).await;
+        alice.expect("joined \"talk\"").await;
+    }
+    let bob_id = bob.app.lock().await.peer_id();
+    let carol_id = carol.app.lock().await.peer_id();
+    bob.app.lock().await.test_say_voice_since(30);
+    alice.expect("joined voice").await;
+    assert_eq!(alice.app.lock().await.test_seat(bob_id), Some(0.0));
+    carol.app.lock().await.test_say_voice_since(600);
+    alice.expect("joined voice").await;
+    for _ in 0..100 {
+        let a = alice.app.lock().await;
+        if (a.test_seat(carol_id), a.test_seat(bob_id)) == (Some(2.0), Some(-1.0)) {
+            return;
+        }
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("carol came first");
+}
+
 /// Missing the moment someone is added no longer cuts a member off until
 /// they restart: they ask for the keys when they can't read a message.
 #[tokio::test(flavor = "multi_thread")]

@@ -15,7 +15,7 @@ requirements:
   encrypted.
 - Speech quality: intelligible speech at a low bitrate, including under packet
   loss.
-- Video continuity: a stable frame rate takes priority over resolution.
+- Video clarity: resolution takes priority over frame rate.
 - File safety: a received file cannot be executed by accident.
 - Low overhead: a native program without an embedded web browser.
 
@@ -153,9 +153,20 @@ Stages 2 to 5 can be disabled individually.
 ### 5.2 Coding and loss recovery
 
 Speech is coded with [Opus](https://opus-codec.org/)
-([RFC 6716](https://www.rfc-editor.org/rfc/rfc6716)), version 1.6, at about
-40 kbit/s. Packets are not retransmitted, because a late packet has no value
-in a conversation. Instead, losses are handled in this order:
+([RFC 6716](https://www.rfc-editor.org/rfc/rfc6716)), version 1.6. The bitrate
+follows the worst connection in the call:
+
+| Sound | Good connection | Usual | Bad connection |
+|-------|-----------------|-------|----------------|
+| Speech | 64 kbit/s | 40 kbit/s | 32 kbit/s |
+| Streams and shared music (stereo) | 96 kbit/s | 96 kbit/s | 64 kbit/s |
+| Sound-only streams (stereo) | 192 kbit/s | 96 kbit/s | 64 kbit/s |
+
+The highest rate for speech is used in calls with up to four listeners, after
+ten seconds without loss or long delays.
+
+Packets are not retransmitted, because a late packet has no value in a
+conversation. Instead, losses are handled in this order:
 
 - A jitter buffer of 60 to 240 ms, adapted to each speaker, absorbs delay
   variation.
@@ -168,9 +179,10 @@ redundancy levels according to the worst connection in the call.
 
 ### 5.3 Playback
 
-Each speaker has an individual volume. Voices are placed alternately left and
-right of the centre so that they are easier to tell apart, and a look-ahead
-limiter prevents clipping of the sum.
+Each speaker has an individual volume. Voices are placed slightly left
+and right of the centre, in the order in which people joined the call, so that
+they are easier to tell apart; a single other voice stays in the centre. A
+look-ahead limiter prevents clipping of the sum.
 
 
 ## 6. Video
@@ -187,10 +199,11 @@ runs on the graphics card, or on the processor with
 
 ### 6.2 Adaptation
 
-When bandwidth or computing time is insufficient, the resolution is reduced in
-steps (1080p, 900p, 720p, 540p) while the frame rate is maintained. If frames
-accumulate in the send queue, the sending rate drops to 60% until the queue is
-empty.
+The resolution stays at 1080p (or that of a smaller source). When bandwidth is
+insufficient, the bitrate falls to half of its full value first; below that,
+fewer frames are sent, down to about 9 per second, so that text remains
+readable. If frames accumulate in the send queue, the sending rate drops to
+60% until the queue is empty.
 
 ### 6.3 Streams and access
 
@@ -200,6 +213,11 @@ the shared program, not the window title, which may contain private
 information. A shared window carries only the sound of its own program, and a
 shared screen carries all sound except that of ZeroCukru, which prevents echo.
 Versions before 1.2.6 receive only the first stream of each person.
+
+The sound of a window or screen can also be shared without its picture, for
+example to listen to music together. It is then sent at up to 192 kbit/s and
+continues while the program is minimized or in the tray, until the program
+closes.
 
 ### 6.4 Presentation
 
@@ -282,7 +300,7 @@ benchmarks.
 
 | Observation | Result and decision |
 |-------------|---------------------|
-| The NVIDIA encoder, used through Media Foundation, ignored bitrate settings and did not go below about 4.5 Mbit/s | Resolution is reduced instead. On a simulated 4 Mbit/s link the frame rate rose from about 15 to 26–30 frames per second |
+| The NVIDIA encoder, used through Media Foundation, ignored bitrate settings and did not go below about 4.5 Mbit/s | The processor takes over the encoding when the graphics card exceeds the bitrate asked for |
 | [BBR](https://datatracker.ietf.org/doc/draft-ietf-ccwg-bbr/) outperformed CUBIC in simulation but lost more packets on real home connections | CUBIC was restored in version 1.1.1 |
 | The error correction built into Opus and DRED compete for the same bits | DRED is used alone. At 8% bursty loss the concealed share of audio fell from 8.7% to 3.4%, at a cost of about 4 kbit/s |
 | Audible clicks occurred at the start and end of speech | Abrupt signal edges were the cause; short fades removed them |

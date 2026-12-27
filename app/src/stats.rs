@@ -57,6 +57,9 @@ pub struct MyVoice {
 #[derive(Clone, Debug, Default)]
 pub struct StreamOut {
     pub name: String,
+    pub sound_only: bool,
+    /// The bitrate of its sound, 0 without any.
+    pub sound_kbps: u32,
     pub height: u64,
     pub fps: f64,
     pub bitrate_mbit: f64,
@@ -225,13 +228,22 @@ impl Stats {
             );
         }
         for s in &self.streams_out {
+            if s.sound_only {
+                let _ = writeln!(
+                    o,
+                    "my stream ({}): sound only, {} kbit/s, {} listeners",
+                    s.name, s.sound_kbps, s.viewers
+                );
+                continue;
+            }
             let _ = writeln!(
                 o,
-                "my stream ({}): {}p {:.0} fps {:.1} Mbit/s, {}, {:.0} dropped/s, {} late, {}, {} viewers",
+                "my stream ({}): {}p {:.0} fps {:.1} Mbit/s, sound {} kbit/s, {}, {:.0} dropped/s, {} late, {}, {} viewers",
                 s.name,
                 s.height,
                 s.fps,
                 s.bitrate_mbit,
+                s.sound_kbps,
                 s.encoder,
                 s.dropped_per_s,
                 s.late_frames,

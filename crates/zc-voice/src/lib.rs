@@ -17,6 +17,7 @@ pub mod opus;
 pub mod resample;
 #[doc(hidden)]
 pub mod sim;
+pub mod spectrum;
 pub mod tune;
 pub mod wav;
 

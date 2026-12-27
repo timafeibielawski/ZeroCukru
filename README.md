@@ -11,7 +11,7 @@ The name is Polish for "zero sugar". Groups of up to about 25 people are the
 design target.
 
 
-## Problem statement
+## Why it exists
 
 Conventional communication platforms route messages and calls through
 servers controlled by their operator. This creates a dependency on that
@@ -32,7 +32,7 @@ bitrate, and video up to 1080p.
 | Chat | Text channels, editing and deletion, inline images, clickable links, pasting of files and screenshots, notifications |
 | Offline delivery | Missed messages are supplied by any member who is online |
 | Voice | Echo and noise reduction, automatic gain, loss concealment, per-person volume, stereo placement |
-| Screen sharing | Up to three simultaneous sources per person (screens, windows, cameras), up to four streams watched at once, pop-out windows |
+| Screen sharing | Up to three simultaneous sources per person (screens, windows, cameras), or only their sound, up to four streams watched at once, pop-out windows |
 | Files | Transfers of up to 8 GB from several members at once, resumable, with encrypted storage |
 | LAN games | A virtual local network between the members of a call |
 | Radio | Synchronised playback of a linked song, started with `/radio <link>` in the chat |

@@ -1017,7 +1017,7 @@ pub fn person_color(name: &str) -> Color32 {
 /// A round picture with the first letter of the name, cut out like a
 /// sticker; a green ring while they talk.
 pub fn avatar(ui: &mut Ui, name: &str, size: f32, talking: bool) -> Response {
-    avatar_of(ui, name, None, size, talking)
+    avatar_of(ui, name, None, size, f32::from(u8::from(talking)))
 }
 
 /// Pictures people chose, as textures by member id (set by the window).
@@ -1040,14 +1040,40 @@ fn face_of(id: &str) -> Option<egui::TextureId> {
 
 /// A member's avatar: their picture when they have one (`id` is their
 /// full id), else the coloured letter.
-pub fn avatar_of(ui: &mut Ui, name: &str, id: Option<&str>, size: f32, talking: bool) -> Response {
+/// `talking` is how loudly they talk, 0 (not at all) to 1: the ring round
+/// them grows and brightens with it.
+pub fn avatar_of(ui: &mut Ui, name: &str, id: Option<&str>, size: f32, talking: f32) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let p = ui.painter();
     paint_avatar(p, rect.center(), size, name, id, 1.0);
-    if talking {
-        p.circle_stroke(rect.center(), size / 2.0 + 2.0, Stroke::new(2.5, TALKING));
+    if talking > 0.0 {
+        let t = talking.min(1.0);
+        // From the avatar's edge outwards, a soft glow outside.
+        let wide = 1.5 + 2.0 * t;
+        let r = size / 2.0 + 0.5 + wide / 2.0;
+        let colour = TALKING.gamma_multiply((t * 6.0).min(1.0) * (0.6 + 0.4 * t));
+        p.circle_stroke(
+            rect.center(),
+            r + wide / 2.0 + 0.5,
+            Stroke::new(1.5, colour.gamma_multiply(0.35 * t)),
+        );
+        p.circle_stroke(rect.center(), r, Stroke::new(wide, colour));
     }
     resp
+}
+
+/// Speech from the quietest shown to loud, in dBFS.
+const TALK_DB: (f32, f32) = (-44.0, -16.0);
+/// Seconds the ring takes to die down once the voice stops.
+const TALK_FALL: f32 = 0.16;
+
+/// The ring's strength for a voice at `level` (rms), `dt` seconds after it
+/// was `was`: up at once, down softly, so it moves with the syllables
+/// without flicker.
+pub fn talk_ring(was: f32, level: f32, dt: f32) -> f32 {
+    let db = 20.0 * level.max(1e-6).log10();
+    let now = ((db - TALK_DB.0) / (TALK_DB.1 - TALK_DB.0)).clamp(0.0, 1.0);
+    now.max(was - dt / TALK_FALL)
 }
 
 /// Draws an avatar without allocating room for it; `opacity` fades it.

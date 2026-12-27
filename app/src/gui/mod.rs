@@ -11,6 +11,7 @@ mod pasted;
 mod remote;
 mod settings;
 pub mod theme;
+mod visualiser;
 mod when;
 
 use std::sync::Arc;
@@ -72,7 +73,8 @@ enum Dialog {
     /// What to stream: windows, screens and cameras, several at once.
     Share {
         sources: Vec<zc_video::SourceInfo>,
-        picked: Vec<zc_video::Source>,
+        /// With whether only its sound is wanted.
+        picked: Vec<(zc_video::Source, bool)>,
     },
     /// One name, sent as `command <name>` (new or renamed channel).
     Text {
@@ -105,7 +107,6 @@ enum MessageAction {
     PreviewVideoFile(String),
     StopAudio,
 }
-const TALK_LEVEL: f32 = 0.02;
 /// Room taken by the masthead's title, and spare room kept in the toolbar
 /// so measured widths that are a little off never end in an overlap.
 const TOOLBAR_TITLE_ROOM: f32 = 200.0;
@@ -1741,9 +1742,19 @@ impl Gui {
                             self.dialog = Some(share_dialog());
                         }
                         if live > 0 {
-                            let button = theme::stop_button(ui, live_label(live))
-                                .on_hover_text("What you stream now");
-                            self.live_menu(&button);
+                            let button = theme::stop_button(ui, live_label(live));
+                            if let [only] = &self.snapshot.sharing[..] {
+                                // Nothing to choose between: it just stops.
+                                let what = only.name.as_deref().unwrap_or("your stream");
+                                if button
+                                    .on_hover_text(format!("Stop sharing {what}"))
+                                    .clicked()
+                                {
+                                    self.command("/unshare");
+                                }
+                            } else {
+                                self.live_menu(&button.on_hover_text("What you stream now"));
+                            }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(self.side_pad);
@@ -2111,12 +2122,33 @@ impl Gui {
         for m in &in_voice {
             let slot = ui.painter().add(egui::Shape::Noop);
             let row = ui.horizontal(|ui| {
-                let talking = if m.me {
-                    self.snapshot.in_call && !muted && mic > TALK_LEVEL
+                let level = if !m.me {
+                    levels.get(&m.key).copied().unwrap_or(0.0)
+                } else if self.snapshot.in_call && !muted {
+                    self.media.as_ref().map_or(0.0, |x| x.talk_level())
                 } else {
-                    levels.get(&m.key).is_some_and(|l| *l > TALK_LEVEL)
+                    0.0
                 };
-                theme::avatar_of(ui, &m.name, Some(&m.id), 24.0, talking);
+                // ZC_SHOT_TALK: everyone talks, each louder than the last.
+                #[cfg(test)]
+                let level = match std::env::var("ZC_SHOT_TALK") {
+                    Ok(_) if m.me => 0.015,
+                    Ok(_) if m.name == "Cago" => 0.05,
+                    Ok(_) => 0.15,
+                    Err(_) => level,
+                };
+                let id = egui::Id::unique(("talk-ring", &m.id));
+                let now = ui.input(|i| i.time);
+                let (was, at) = ui.data(|d| d.get_temp(id)).unwrap_or((0.0f32, now));
+                let ring = theme::talk_ring(was, level, (now - at) as f32);
+                ui.data_mut(|d| d.insert_temp(id, (ring, now)));
+                let talking = ring > 0.0;
+                if talking {
+                    // Fluid while someone talks; the call's own pace is
+                    // enough to notice that they begin.
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
+                theme::avatar_of(ui, &m.name, Some(&m.id), 24.0, ring);
                 let name = RichText::new(&m.name);
                 let name = if talking {
                     name.color(theme::TALKING)
@@ -3311,7 +3343,7 @@ impl Gui {
                 r.multiply_opacity(0.55);
             }
             // Only the voice list lights up for talking.
-            let face = theme::avatar_of(&mut r, &m.name, Some(&m.id), 24.0, false);
+            let face = theme::avatar_of(&mut r, &m.name, Some(&m.id), 24.0, 0.0);
             if !m.streams.is_empty() {
                 theme::live_ring(r.painter(), face.rect);
             }
@@ -3609,6 +3641,11 @@ impl Gui {
 
     fn draw_stream(&mut self, ui: &mut egui::Ui, id: &str, name: &str, area: Vec2) {
         let ctx = ui.ctx().clone();
+        if self.find_stream(id).is_some_and(|(_, s)| s.sound_only()) {
+            let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
+            let heard = remote::stream_bands(self.media.as_deref(), id);
+            return visualiser::show(ui, rect, id, name, &heard);
+        }
         match self.stream_texture(&ctx, id) {
             Some(tex) => {
                 let shown = draw_fitted(ui, &tex, area);
@@ -4139,6 +4176,14 @@ impl Gui {
 
     /// One of our own streams. Frames are made only while the app has focus.
     fn draw_preview(&mut self, ui: &mut egui::Ui, slot: u8, area: Vec2) {
+        let own = self.snapshot.sharing.iter().find(|s| s.slot == slot);
+        if let Some(s) = own.filter(|s| s.sound_only()) {
+            let title = s.name.clone().unwrap_or_default();
+            let id = s.id.clone();
+            let (rect, _) = ui.allocate_exact_size(area, Sense::hover());
+            let heard = self.media.as_ref().map(|m| m.sent_bands(slot));
+            return visualiser::show(ui, rect, &id, &title, &heard.unwrap_or_default());
+        }
         let Some(preview) = self.media.as_ref().and_then(|m| m.preview(slot)) else {
             return;
         };
@@ -4537,7 +4582,7 @@ impl Gui {
                             if follow_up {
                                 ui.add_space(30.0 + ui.spacing().item_spacing.x);
                             } else {
-                                theme::avatar_of(ui, &m.author, Some(&m.author_id), 30.0, false);
+                                theme::avatar_of(ui, &m.author, Some(&m.author_id), 30.0, 0.0);
                             }
                         }
                         let fill = if m.mine {
@@ -5014,7 +5059,7 @@ impl Gui {
         };
         let mut close = false;
         let mut send: Option<ToBackend> = None;
-        let mut share: Vec<zc_video::Source> = vec![];
+        let mut share: Vec<(zc_video::Source, bool)> = vec![];
         let room = zerocukru::media::MAX_SHARES.saturating_sub(self.snapshot.sharing.len());
         let mut browse_export = false;
         let title = match dialog {
@@ -5260,7 +5305,7 @@ impl Gui {
                                         .clicked()
                                     {
                                         *sources = shareable();
-                                        picked.retain(|p| sources.iter().any(|s| s.source == *p));
+                                        picked.retain(|p| sources.iter().any(|s| s.source == p.0));
                                     }
                                     if ui.button("Cancel").clicked() {
                                         close = true;
@@ -5375,8 +5420,8 @@ impl Gui {
         if let Some(msg) = send {
             self.backend.send(msg);
         }
-        for source in share {
-            self.command(share_command(source));
+        for (source, sound) in share {
+            self.command(share_command(source, sound));
         }
         if close {
             self.dialog = None;
@@ -5478,7 +5523,10 @@ const CUE_VOLUME_MAX: f32 = 2.0;
 const SHARE: &str = "Share";
 
 fn live_label(n: usize) -> String {
-    theme::with_icon(icon::STOP, &format!("Live {n}"))
+    match n {
+        1 => theme::with_icon(icon::STOP, "Stop"),
+        n => theme::with_icon(icon::STOP, &format!("Live {n}")),
+    }
 }
 
 fn watching_count(n: usize) -> String {
@@ -5502,25 +5550,29 @@ fn share_dialog() -> Dialog {
     }
 }
 
-fn share_command(source: zc_video::Source) -> String {
+fn share_command(source: zc_video::Source, only_sound: bool) -> String {
+    let sound = if only_sound { " sound" } else { "" };
     match source {
-        zc_video::Source::MainScreen => "/share".into(),
-        zc_video::Source::Screen(id) => format!("/share screen {id}"),
-        zc_video::Source::Window(id) => format!("/share window {id}"),
+        zc_video::Source::MainScreen => format!("/share{sound}"),
+        zc_video::Source::Screen(id) => format!("/share{sound} screen {id}"),
+        zc_video::Source::Window(id) => format!("/share{sound} window {id}"),
         zc_video::Source::Camera(n) => format!("/share camera {n}"),
     }
 }
+
+/// Room for "Sound only" at the end of a ticked row.
+const SOUND_KEY: f32 = 118.0;
 
 /// Windows, screens and cameras to tick, at most `room` of them.
 fn share_picker(
     ui: &mut egui::Ui,
     sources: &[zc_video::SourceInfo],
-    picked: &mut Vec<zc_video::Source>,
+    picked: &mut Vec<(zc_video::Source, bool)>,
     room: usize,
 ) {
     use zc_video::Source::{Camera, MainScreen, Screen, Window};
     let mut row = |ui: &mut egui::Ui, glyph: char, src: &zc_video::SourceInfo| {
-        let at = picked.iter().position(|p| *p == src.source);
+        let at = picked.iter().position(|p| p.0 == src.source);
         let text = match src.source {
             Camera(_) => shorten(&src.title, 60),
             _ => format!(
@@ -5536,16 +5588,25 @@ fn share_picker(
             let free = on || picked.len() < room;
             ui.add_enabled_ui(free, |ui| {
                 let tick = ui.checkbox(&mut on, "").clicked();
+                // A ticked window or screen can go without its picture.
+                let choice = at.filter(|_| !matches!(src.source, Camera(_)));
+                let width = ui.available_width() - if choice.is_some() { SOUND_KEY } else { 0.0 };
                 let button = egui::Button::selectable(at.is_some(), theme::with_icon(glyph, &text))
-                    .min_size(Vec2::new(ui.available_width(), 28.0))
+                    .min_size(Vec2::new(width, 28.0))
                     .right_text("")
                     .truncate();
-                if ui.add(button).clicked() || tick {
+                let named = ui.add_sized([width, 28.0], button).clicked();
+                if let Some(i) = choice {
+                    let only = &mut picked[i].1;
+                    ui.toggle_value(only, theme::with_icon(icon::MUSIC, "Sound only"))
+                        .on_hover_text("Share the sound without the picture, at the best quality");
+                }
+                if named || tick {
                     match at {
                         Some(i) => {
                             picked.remove(i);
                         }
-                        None => picked.push(src.source),
+                        None => picked.push((src.source, false)),
                     }
                 }
             });
@@ -6141,7 +6202,7 @@ impl Gui {
                 let ctx = ui.ctx().clone();
                 // Talk lights and the mic meter move while in a call.
                 if self.snapshot.in_call {
-                    ctx.request_repaint_after(Duration::from_millis(80));
+                    ctx.request_repaint_after(Duration::from_millis(50));
                 }
                 self.sync_faces(&ctx);
                 // Away: not in front, and nothing of ours playing in it.
@@ -6582,6 +6643,14 @@ fn stats_body(ui: &mut egui::Ui, st: &zerocukru::stats::Stats) {
     }
     for s in &st.streams_out {
         stat_head(ui, &format!("My stream: {}", s.name));
+        // A camera has none.
+        if s.sound_kbps > 0 {
+            stat_line(ui, "Sound", format!("{} kbit/s", s.sound_kbps));
+        }
+        if s.sound_only {
+            stat_line(ui, "Listeners", s.viewers.to_string());
+            continue;
+        }
         stat_line(
             ui,
             "Picture",
@@ -7063,6 +7132,12 @@ mod tests {
                     sent_unix: zerocukru::app::now(),
                     archived: false,
                 };
+                // ZC_SHOT_TV=sound: Cago shares only the sound of a player.
+                let mut cago = member("Cago", false);
+                if self.tv.as_deref() == Some("sound") {
+                    cago.streams[0].quality = zerocukru::media::SOUND_ONLY.into();
+                    cago.streams[0].name = Some("Spotify".into());
+                }
                 let mut timmy = member("Timmy", true);
                 timmy.streams = vec![
                     stream("Timmy", 0, "Minecraft"),
@@ -7086,7 +7161,7 @@ mod tests {
                         },
                     ],
                     current: Some(0),
-                    members: vec![timmy, member("Cago", false), {
+                    members: vec![timmy, cago, {
                         let mut w = member("Walen", false);
                         w.streams.clear();
                         w
@@ -7128,7 +7203,7 @@ mod tests {
                     admin: true,
                     creator: true,
                     pictures: self.faces.clone(),
-                    watching: (self.tv.as_deref() == Some("stream"))
+                    watching: matches!(self.tv.as_deref(), Some("stream" | "sound"))
                         .then(|| ("Cago".to_string(), "Cago-id".to_string())),
                     ..Default::default()
                 };
@@ -7169,7 +7244,7 @@ mod tests {
                     }
                     self.gui.dialog = Some(Dialog::Share {
                         sources,
-                        picked: vec![Source::Window(1), Source::Camera(0)],
+                        picked: vec![(Source::Window(1), true), (Source::Screen(1), false)],
                     });
                 }
                 // ZC_SHOT_PASTE: a picture and a file pasted, not sent yet.

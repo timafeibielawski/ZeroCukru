@@ -26,7 +26,7 @@ use zc_voice::resample::Resampler;
 use zc_voice::{Encoder, FRAME, Mode, SAMPLE_RATE};
 
 /// Stereo music at 96 kbps (DESIGN §10).
-pub const MUSIC_BITRATE: i32 = 96_000;
+pub const MUSIC_BITRATE: i32 = zc_voice::tune::STEREO;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(90);
 /// Packets sent ahead of real time, to fill listeners' jitter buffers.
@@ -238,13 +238,15 @@ impl Player {
         on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
         on_end: impl FnOnce(Option<String>) + Send + 'static,
     ) -> Player {
-        Self::start_at(track, seq, on_packet, on_end, 0)
+        Self::start_at(track, seq, || MUSIC_BITRATE, on_packet, on_end, 0)
     }
 
-    /// Like `start`, from `start_ms` into the track.
+    /// Like `start`, from `start_ms` into the track. `bitrate` is asked twice
+    /// a second.
     pub fn start_at(
         track: Fetched,
         seq: Arc<AtomicU32>,
+        bitrate: impl Fn() -> i32 + Send + 'static,
         mut on_packet: impl FnMut(u32, Vec<u8>) + Send + 'static,
         on_end: impl FnOnce(Option<String>) + Send + 'static,
         start_ms: u64,
@@ -267,6 +269,7 @@ impl Player {
                         &stop,
                         &paused,
                         &seq,
+                        &bitrate,
                         &mut on_packet,
                         start_ms,
                         &progress,
@@ -334,11 +337,13 @@ fn dec_err(e: impl std::fmt::Display) -> Error {
     Error::Decode(e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream(
     track: Fetched,
     stop: &AtomicBool,
     paused: &AtomicBool,
     seq: &AtomicU32,
+    bitrate: &impl Fn() -> i32,
     on_packet: &mut impl FnMut(u32, Vec<u8>),
     start_ms: u64,
     progress: &(Arc<AtomicU64>, Arc<AtomicU64>),
@@ -437,6 +442,9 @@ fn stream(
                 return Ok(());
             }
             let frame: Vec<f32> = pending.drain(..FRAME * 2).collect();
+            if sent.is_multiple_of(25) {
+                encoder.set_bitrate(bitrate());
+            }
             let pkt = encoder.encode(&frame).map_err(dec_err)?;
             let due = start + Duration::from_millis(20 * sent.saturating_sub(LEAD_PACKETS));
             while let Some(wait) = due.checked_duration_since(Instant::now()) {
@@ -511,6 +519,7 @@ mod tests {
                 ext: Some("wav".into()),
             },
             Arc::new(AtomicU32::new(0)),
+            || MUSIC_BITRATE,
             move |seq, _| {
                 let _ = tx.send(seq);
             },

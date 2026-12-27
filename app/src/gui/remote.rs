@@ -182,6 +182,30 @@ fn remote_viewport() -> ViewportId {
     ViewportId::from_hash_of("zc-remote")
 }
 
+/// What a watched stream of only sound sounds like now.
+pub(super) fn stream_bands(media: Option<&MediaShared>, id: &str) -> super::visualiser::Bands {
+    // ZC_SHOT_TV=sound: something like music.
+    #[cfg(test)]
+    if std::env::var("ZC_SHOT_TV").as_deref() == Ok("sound") {
+        let t = std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .unwrap()
+            .as_secs_f64()
+            % 1000.0;
+        return std::array::from_fn(|i| {
+            let i = i as f64;
+            let beat = (1.0 - (t * 2.0).fract()) * (1.0 - i / 30.0);
+            (0.35 * beat
+                + 0.45 * (i * 0.8 + t * 3.0).sin().abs() * (0.5 + 0.5 * (t * 1.3 + i * 0.3).cos()))
+                as f32
+        });
+    }
+    media
+        .zip(id.parse().ok())
+        .map(|(m, id)| m.stream_bands(id))
+        .unwrap_or_default()
+}
+
 /// Uploads the newest frame of a watched stream, if it changed.
 pub(super) fn stream_texture(
     ctx: &egui::Context,
@@ -407,6 +431,8 @@ struct PipFace {
     id: String,
     /// The member it is of: id and name, for the watermark.
     who: (String, String),
+    /// Only sound: what it is of.
+    sound: Option<String>,
     /// The stream's own size: the window keeps its shape and never grows
     /// past it.
     full: Vec2,
@@ -472,6 +498,11 @@ impl PipFace {
         let area = ui.available_size();
         let rect = ui.max_rect();
         match self.picture(ui.ctx()) {
+            _ if self.sound.is_some() => {
+                let title = self.sound.as_deref().unwrap_or("");
+                let heard = stream_bands(self.media.as_deref(), &self.id);
+                super::visualiser::show(ui, rect, &self.id, title, &heard);
+            }
             Some(tex) => {
                 let shown = draw_fitted(ui, &tex, area);
                 paint_watermark(ui, shown, &self.who.0, &self.who.1);
@@ -899,6 +930,10 @@ impl Gui {
                 key: p.key,
                 id: p.id.clone(),
                 who: self.whose(Some((&name, &p.id))),
+                sound: self
+                    .find_stream(&p.id)
+                    .filter(|(_, s)| s.sound_only())
+                    .map(|_| name.clone()),
                 full,
                 marked: several && marked == Some(p.key),
                 osd: self

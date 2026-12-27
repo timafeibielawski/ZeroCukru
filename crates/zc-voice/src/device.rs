@@ -13,11 +13,10 @@ use crate::opus::{Encoder, FRAME, Mode, SAMPLE_RATE};
 use crate::resample::Resampler;
 use crate::{Error, Result};
 
-/// Voice bitrate: 40 kbps gives consonants a little more clarity and
-/// headroom while still leaving room for the redundancy that rebuilds
-/// lost packets (DESIGN §8). Opus decoders take any bitrate, so older
-/// peers are unaffected.
-pub const VOICE_BITRATE: i32 = 40_000;
+/// The voice bitrate a call starts with, until `tune` knows who listens and
+/// how their links do. Opus decoders take any bitrate, so older peers are
+/// unaffected.
+pub const VOICE_BITRATE: i32 = crate::tune::VOICE_USUAL;
 /// Keep sending this many frames after speech stops, so word endings and
 /// short pauses inside a sentence are not cut off.
 const HANGOVER_FRAMES: u32 = 30;
@@ -247,6 +246,10 @@ pub struct AudioSettings {
     /// ms), set by the app; the encoder follows it (see `tune`).
     pub net_loss: AtomicU32,
     pub net_rtt_ms: AtomicU32,
+    /// How many people get our voice, set by the app too.
+    pub listeners: AtomicU32,
+    /// How loud we are as others hear us, 0 while we don't talk.
+    talk_level: AtomicU32,
     /// What the encoder is set to now.
     pub tier: std::sync::atomic::AtomicU8,
     pub enc_bitrate: AtomicU32,
@@ -258,6 +261,10 @@ pub struct AudioSettings {
 }
 
 impl AudioSettings {
+    pub fn talk_level(&self) -> f32 {
+        f32::from_bits(self.talk_level.load(Ordering::Relaxed))
+    }
+
     pub fn mic_level(&self) -> f32 {
         f32::from_bits(self.mic_level.load(Ordering::Relaxed))
     }
@@ -633,9 +640,10 @@ fn encoder_loop(
     let mut floor = crate::dsp::NoiseFloor::default();
     let mut align = crate::aec::Aligner::default();
     let mut tuner = crate::tune::Tuner::new(std::time::Instant::now());
-    let mut applied = (crate::tune::Tier::Clean, u16::MAX);
+    let mut applied = None;
     let mut tune_frames = 0u32;
     let mut gate_ema = 0f32;
+    let mut speaking = false;
     raise_priority();
     let mut worst = 0u64;
     let mut worst_since = std::time::Instant::now();
@@ -652,12 +660,13 @@ fn encoder_loop(
                 tune_frames = 0;
                 let loss = settings.net_loss.load(Ordering::Relaxed).min(1000) as u16;
                 let rtt = settings.net_rtt_ms.load(Ordering::Relaxed) as f32;
-                let tier = tuner.update(std::time::Instant::now(), loss, rtt);
+                let now = std::time::Instant::now();
+                let tier = tuner.update(now, loss, rtt);
                 // Re-applied when the tier, or the loss it plans for, moves.
-                let plan = crate::tune::settings(tier, loss);
-                let key = (tier, plan.loss_percent as u16);
-                if key != applied {
-                    applied = key;
+                let listeners = settings.listeners.load(Ordering::Relaxed) as usize;
+                let plan = crate::tune::settings(tier, loss, tuner.best(now, listeners));
+                if applied != Some(plan) {
+                    applied = Some(plan);
                     encoder.apply(&plan);
                     settings.tier.store(tier.index(), Ordering::Relaxed);
                     settings
@@ -709,6 +718,7 @@ fn encoder_loop(
             let level = if muted { 0.0 } else { crate::rms(&frame) };
             settings.mic_level.store(level.to_bits(), Ordering::Relaxed);
             if muted {
+                settings.talk_level.store(0, Ordering::Relaxed);
                 gate.reset();
                 continue;
             }
@@ -741,6 +751,18 @@ fn encoder_loop(
                 focus.process(&mut frame);
             }
             crate::dsp::soft_limit(&mut frame);
+            // Taken before the gate, which holds the sound back a little.
+            // One frame alone may be a key press.
+            let was_speaking = speaking;
+            speaking = voice >= GATE.voice || level >= GATE.level;
+            let heard = if speaking && was_speaking {
+                crate::rms(&frame)
+            } else {
+                0.0
+            };
+            settings
+                .talk_level
+                .store(heard.to_bits(), Ordering::Relaxed);
             let Some((out, audible)) = gate.push(frame, voice, level) else {
                 continue;
             };
@@ -806,6 +828,134 @@ mod tests {
         let mut sent = vec![];
         encoder_loop(rx, SAMPLE_RATE, settings, |seq, p| sent.push((seq, p)));
         sent
+    }
+
+    /// How close `out` comes to `clean`, in dB, by ear-like bands (the
+    /// frequency-weighted segmental SNR of the literature: higher is clearer,
+    /// 35 at most). `out` may be late and at another volume.
+    fn clarity(clean: &[f32], out: &[f32]) -> f32 {
+        use realfft::num_complex::Complex;
+        // How late: the best match of a stretch of speech.
+        let from = clean.len() / 3;
+        let part = &clean[from..from + 24_000];
+        let late = (0..9_000)
+            .filter(|d| from + d + part.len() < out.len())
+            .map(|d| {
+                let o = &out[from + d..from + d + part.len()];
+                (d, part.iter().zip(o).map(|(a, b)| a * b).sum::<f32>())
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0;
+        const N: usize = 1_440;
+        let fft = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(N);
+        let mut edges = vec![100.0f32];
+        while edges[edges.len() - 1] < 14_000.0 {
+            let f = edges[edges.len() - 1];
+            edges.push(f + 60.0 + f * 0.13);
+        }
+        let bands = |x: &[f32]| -> Vec<f32> {
+            let mut t: Vec<f32> = (0..N)
+                .map(|i| {
+                    let w = (std::f32::consts::PI * i as f32 / N as f32).sin();
+                    x[i] * w * w
+                })
+                .collect();
+            let mut s = vec![Complex::default(); N / 2 + 1];
+            fft.process(&mut t, &mut s).unwrap();
+            edges
+                .windows(2)
+                .map(|e| {
+                    let k = |f: f32| (f * N as f32 / 48_000.0) as usize;
+                    let p: f32 = s[k(e[0])..k(e[1]).max(k(e[0]) + 1)]
+                        .iter()
+                        .map(|c| c.norm_sqr())
+                        .sum();
+                    p.sqrt()
+                })
+                .collect()
+        };
+        let peak = clean.chunks(FRAME).map(crate::rms).fold(0f32, f32::max);
+        let (mut sum, mut count) = (0.0, 0);
+        let mut at = 0;
+        while at + N + late < out.len().min(clean.len()) {
+            let c = &clean[at..at + N];
+            if crate::rms(c) > peak * 0.05 {
+                let (x, y) = (bands(c), bands(&out[at + late..at + late + N]));
+                let xy: f32 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+                let yy: f32 = y.iter().map(|b| b * b).sum::<f32>().max(1e-12);
+                let g = xy / yy;
+                let (mut s, mut w) = (0.0, 0.0);
+                for (a, b) in x.iter().zip(&y) {
+                    let k = a.powf(0.2);
+                    let d = (a - g * b).powi(2).max(1e-12);
+                    s += k * (10.0 * (a * a / d).max(1e-9).log10()).clamp(-10.0, 35.0);
+                    w += k;
+                }
+                sum += s / w;
+                count += 1;
+            }
+            at += N / 2;
+        }
+        sum / count as f32
+    }
+
+    /// What friends hear of us, against what we said.
+    fn heard(sent: &[(u32, Vec<u8>)], len: usize) -> Vec<f32> {
+        let mut out = vec![0f32; len + FRAME * 8];
+        let mut dec = crate::opus::Decoder::new().unwrap();
+        for (seq, p) in sent {
+            let at = (*seq as usize - 1) * FRAME;
+            if at + FRAME <= out.len() {
+                let pcm = dec.decode(Some(p), false);
+                for (o, v) in out[at..].iter_mut().zip(pcm.iter().step_by(2)) {
+                    *o = *v;
+                }
+            }
+        }
+        out
+    }
+
+    /// The voice's clarity in rooms from silent to noisy:
+    /// ZC_SPEECH_WAV=<wav>.
+    #[test]
+    #[ignore]
+    fn how_clear_we_are() {
+        let Ok(path) = std::env::var("ZC_SPEECH_WAV") else {
+            return;
+        };
+        let speech = read_wav(&path);
+        let speech = &speech[..speech.len().min(48_000 * 30)];
+        let plain = VoiceEffects {
+            noise: true,
+            echo: true,
+            auto_volume: false,
+            focus: false,
+        };
+        let raw = VoiceEffects {
+            noise: false,
+            ..plain
+        };
+        // Voice focus changes the tone on purpose: that is no loss.
+        let mut toned = speech.to_vec();
+        crate::dsp::VoiceFocus::default().tone(&mut toned);
+        let toned = &toned[..];
+        std::thread::scope(|s| {
+            for fan in [0.0003f32, 0.001, 0.004, 0.02, 0.06] {
+                s.spawn(move || {
+                    let of = |fx: VoiceEffects| {
+                        let like = if fx.focus { toned } else { speech };
+                        clarity(like, &heard(&send_speech(speech, fx, fan, 0.3), speech.len()))
+                    };
+                    println!(
+                        "fan {fan:<6}: {:.1} dB, {:.1} without noise removal, {:.1} with every effect",
+                        of(plain),
+                        of(raw),
+                        of(VoiceEffects::default())
+                    );
+                });
+            }
+        });
     }
 
     /// How the decoder conceals a talk spurt that ends in `floor` of noise
@@ -1268,6 +1418,51 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// The talking ring goes by this: on soon after a word starts, off in
+    /// the pause, and never for the other side's echo or while muted.
+    #[test]
+    fn talk_level_follows_the_words() {
+        let settings = Arc::new(AudioSettings::default());
+        settings.apply(VoiceEffects {
+            noise: false,
+            ..VoiceEffects::default()
+        });
+        let (tx, rx) = mpsc::sync_channel(1);
+        let enc = {
+            let settings = settings.clone();
+            std::thread::spawn(move || encoder_loop(rx, SAMPLE_RATE, settings, |_, _| {}))
+        };
+        // Without noise removal everything counts as voice, so the levels
+        // alone tell: 200 ms words with 300 ms between them.
+        let mut seen = vec![];
+        for i in 0..100 {
+            let amp = if i % 25 < 10 { 0.1 } else { 0.0 };
+            let pcm = (0..FRAME)
+                .map(|k| amp * (k as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin())
+                .collect();
+            tx.send(MicChunk { pcm, speaker: None }).unwrap();
+            // The next send only fits once this one was taken, so what is
+            // read here is at most a frame or two behind.
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            seen.push((i % 25, settings.talk_level()));
+        }
+        settings.muted.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            let pcm = vec![0.1; FRAME];
+            tx.send(MicChunk { pcm, speaker: None }).unwrap();
+        }
+        drop(tx);
+        enc.join().unwrap();
+        assert_eq!(settings.talk_level(), 0.0, "muted");
+        for (at, level) in seen.into_iter().skip(25) {
+            if (4..9).contains(&at) {
+                assert!(level > 0.03, "word, frame {at}: {level}");
+            } else if (14..24).contains(&at) {
+                assert!(level < 0.006, "pause, frame {at}: {level}");
+            }
+        }
     }
 
     /// The same without a recording, so it always runs.
