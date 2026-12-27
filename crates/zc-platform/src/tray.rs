@@ -168,6 +168,56 @@ mod imp {
         }
     }
 
+    /// Makes the window no bigger than the free part of its screen, and puts
+    /// it inside: a laptop at 125% or more has less than it opens with.
+    pub fn fit(app: WindowId) {
+        let hwnd = app.0 as HWND;
+        // SAFETY: Win32 calls on our own window, with valid out pointers.
+        unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r);
+            let mut screen = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut screen) == 0 {
+                return;
+            }
+            let (x, y, w, h) = inside(
+                (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                (
+                    screen.rcWork.left,
+                    screen.rcWork.top,
+                    screen.rcWork.right - screen.rcWork.left,
+                    screen.rcWork.bottom - screen.rcWork.top,
+                ),
+            );
+            if (x, y, w, h) == (r.left, r.top, r.right - r.left, r.bottom - r.top) {
+                return;
+            }
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Left, top, width and height of `r` cut down to `area` and moved in.
+    pub(super) fn inside(
+        r: (i32, i32, i32, i32),
+        area: (i32, i32, i32, i32),
+    ) -> (i32, i32, i32, i32) {
+        let (w, h) = (r.2.min(area.2), r.3.min(area.3));
+        let x = r.0.min(area.0 + area.2 - w).max(area.0);
+        let y = r.1.min(area.1 + area.3 - h).max(area.1);
+        (x, y, w, h)
+    }
+
     /// Cuts the window to a pill, fully round at its narrow ends, without
     /// the white line Windows keeps above a window with no frame. True if
     /// it already was.
@@ -588,6 +638,7 @@ mod imp {
         true
     }
     pub fn centre(_: WindowId) {}
+    pub fn fit(_: WindowId) {}
     pub fn show_running() -> bool {
         false
     }
@@ -620,7 +671,23 @@ mod imp {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn a_window_is_made_to_fit_its_screen() {
+    // A 1080p laptop at 125%, taskbar at the bottom.
+    let area = (0, 0, 1920, 1020);
+    assert_eq!(
+        imp::inside((300, 100, 1241, 1248), area),
+        (300, 0, 1241, 1020)
+    );
+    // One that fits stays where it is.
+    assert_eq!(imp::inside((300, 10, 993, 998), area), (300, 10, 993, 998));
+    // On a second screen to the left.
+    let left = (-1280, 0, 1280, 672);
+    assert_eq!(imp::inside((-200, 0, 993, 998), left), (-993, 0, 993, 672));
+}
+
 pub use imp::{
-    Tray, centre, hide, own_window, place, position, round, set_window_icons, show, show_running,
-    shown,
+    Tray, centre, fit, hide, own_window, place, position, round, set_window_icons, show,
+    show_running, shown,
 };

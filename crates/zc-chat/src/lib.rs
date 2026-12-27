@@ -44,7 +44,10 @@ pub enum Content {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
     pub channel: ChannelId,
-    /// Lamport clock: orders messages consistently even when PC clocks disagree.
+    /// Orders messages consistently even when PC clocks disagree: past
+    /// everything the author had seen, and since 1.3.3 no less than the time.
+    /// Before that it was a plain count, and a new member, who gets no older
+    /// messages, began at 1: far above everything on the others' screens.
     pub lamport: u64,
     pub sent_unix: u64,
     pub content: Content,
@@ -88,12 +91,18 @@ impl GroupPayload {
     }
 }
 
+/// Where a message goes among the others. The time puts right the ones from
+/// versions that only counted.
+fn place(body: &MessageBody) -> u64 {
+    body.lamport.max(body.sent_unix)
+}
+
 /// One channel's message history.
 #[derive(Default)]
 pub struct ChannelLog {
     channel: ChannelId,
     messages: HashMap<MessageId, Message>,
-    /// Display order: (lamport, author, id) is the same on every peer.
+    /// Display order: ([`place`], author, id) is the same on every peer.
     order: BTreeSet<(u64, PeerId, MessageId)>,
     lamport: u64,
     /// Texts their authors replaced. The signed message stays as it was.
@@ -118,7 +127,7 @@ impl ChannelLog {
     pub fn compose(&mut self, identity: &Identity, content: Content, now: u64) -> Result<Message> {
         let body = MessageBody {
             channel: self.channel,
-            lamport: self.lamport + 1,
+            lamport: self.lamport.saturating_add(1).max(now),
             sent_unix: now,
             content,
         };
@@ -148,8 +157,9 @@ impl ChannelLog {
         if self.messages.contains_key(&id) || self.deleted.contains(&id) {
             return Ok(false);
         }
-        self.lamport = self.lamport.max(body.lamport);
-        self.order.insert((body.lamport, msg.author, id));
+        let at = place(body);
+        self.lamport = self.lamport.max(at);
+        self.order.insert((at, msg.author, id));
         self.messages.insert(id, msg);
         Ok(true)
     }
@@ -188,7 +198,7 @@ impl ChannelLog {
         if m.author != *author {
             return false;
         }
-        self.order.remove(&(m.body.lamport, m.author, id));
+        self.order.remove(&(place(&m.body), m.author, id));
         self.messages.remove(&id);
         self.edits.remove(&id);
         self.deleted.insert(id);
@@ -212,7 +222,7 @@ impl ChannelLog {
     pub fn restore(&mut self, edits: Vec<(MessageId, String)>, deleted: Vec<MessageId>) {
         for id in deleted {
             if let Some(m) = self.messages.remove(&id) {
-                self.order.remove(&(m.body.lamport, m.author, id));
+                self.order.remove(&(place(&m.body), m.author, id));
             }
             self.deleted.insert(id);
         }
@@ -316,7 +326,40 @@ mod tests {
         };
         assert_eq!(order(&la), order(&lb));
         let reply = la.compose(&a, text("reply"), NOW).unwrap();
-        assert_eq!(reply.body.lamport, 2, "lamport moves past what we've seen");
+        assert_eq!(reply.body.lamport, NOW + 1, "moves past what we've seen");
+        // Also with a clock that is behind.
+        let late = lb.insert(reply, NOW).unwrap();
+        let m = lb.compose(&b, text("slow clock"), NOW - 60).unwrap();
+        assert!(late && lb.messages().last() == Some(&m));
+    }
+
+    /// A new member starts with an empty log, so their count said nothing.
+    #[test]
+    fn a_new_members_message_comes_last() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut old = ChannelLog::new(CH);
+        for i in 0..50 {
+            old.compose(&a, text("before"), NOW + i).unwrap();
+        }
+        let first = ChannelLog::new(CH)
+            .compose(&b, text("hi, I'm new"), NOW + 3600)
+            .unwrap();
+        old.insert(first.clone(), NOW + 3600).unwrap();
+        assert_eq!(old.messages().last(), Some(&first));
+        // The same from a version that began to count at 1.
+        let body = MessageBody {
+            channel: CH,
+            lamport: 1,
+            sent_unix: NOW + 7200,
+            content: text("me too"),
+        };
+        let counted = Signed::sign(&b, DOMAIN, body).unwrap();
+        old.insert(counted.clone(), NOW + 7200).unwrap();
+        assert_eq!(old.messages().last(), Some(&counted));
+        let reply = old.compose(&a, text("welcome"), NOW + 7201).unwrap();
+        assert_eq!(old.messages().last(), Some(&reply));
+        assert!(old.delete(message_id(&counted).unwrap(), &b.peer_id()));
+        assert_eq!(old.messages().count(), 52);
     }
 
     #[test]

@@ -79,7 +79,7 @@ fn main() {
         .with_title("ZeroCukru")
         // Our own title bar and edges (see gui::window_buttons).
         .with_decorations(false)
-        .with_inner_size(gui::MIN_SIZE)
+        .with_inner_size(gui::OPEN_SIZE)
         .with_min_inner_size(gui::MIN_SIZE)
         .with_drag_and_drop(true)
         .with_icon(egui::IconData {

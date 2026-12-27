@@ -2759,6 +2759,9 @@ impl App {
             for (from, bytes, tries) in std::mem::take(&mut self.pending) {
                 out.extend(self.process_mls(from, bytes, tries));
             }
+            // Some may have been given up on while the keys were missing.
+            let since = now().saturating_sub(ARCHIVE_AFTER_SECS);
+            let _ = self.sync_channels(g, since);
         }
         out
     }

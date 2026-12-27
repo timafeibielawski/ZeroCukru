@@ -923,6 +923,10 @@ impl Gui {
             if let Some(w) = self.app_window {
                 // The taskbar gets the exe's own icon at its own sizes.
                 tray::set_window_icons(w);
+                // One that starts in the tray gets this when it is there.
+                if self.start_hidden.is_none() {
+                    tray::fit(w);
+                }
             }
         }
         let Some(window) = self.app_window else {
@@ -988,6 +992,7 @@ impl Gui {
                     self.tray_failed = true;
                     self.close_to_tray = false;
                     tray::centre(window);
+                    tray::fit(window);
                     tray::show(window);
                     return;
                 }
@@ -1000,6 +1005,7 @@ impl Gui {
         let Some(t) = &self.tray else { return };
         tray::hide(window);
         tray::centre(window);
+        tray::fit(window);
         self.start_hidden = None;
         // Being in the tray is no news to someone who started it there.
         self.told_tray = true;
@@ -2117,7 +2123,18 @@ impl Gui {
                 } else {
                     name
                 };
-                ui.add(egui::Label::new(name).truncate());
+                // What follows the name keeps its room: a long name would
+                // push it past the column, over the mixer.
+                let after = match (m.me, muted) {
+                    (true, true) => 58.0,
+                    (true, false) => 34.0,
+                    _ => 24.0,
+                };
+                let room = (ui.available_width() - after).max(20.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    ui.add(egui::Label::new(name).truncate());
+                });
                 if !m.me
                     && let Some(link) = self.media.as_ref().and_then(|x| x.link(&m.key))
                 {
@@ -2227,9 +2244,20 @@ impl Gui {
     fn main_layout(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         self.toolbar(ui);
         self.status_bar(ui);
-        let gutter = ((ui.available_width() - CONTENT_MAX) / 2.0)
-            .max(0.0)
-            .floor();
+        let avail = ui.available_size();
+        let content = avail.x.min(CONTENT_MAX);
+        let chat = (content * CHAT_SHARE).clamp(CHAT_MIN, CHAT_MAX);
+        // In a short window the player is narrower, and so are the columns
+        // over it. What that frees goes outside, not between them and the
+        // chat.
+        let room = (content - 12.0 - chat).max(360.0);
+        let inside = Vec2::new(room - STAGE_X, avail.y - STAGE_Y);
+        let stage_w = stage_rows(Rect::from_min_size(egui::Pos2::ZERO, inside))
+            .0
+            .width()
+            .ceil()
+            + STAGE_X;
+        let gutter = ((avail.x - chat - stage_w - 12.0) / 2.0).max(0.0).floor();
         // The chat gets a right margin like the stage's left one, however
         // narrow the window.
         let right_pad = gutter.max(12.0);
@@ -2249,7 +2277,7 @@ impl Gui {
         if gutter > 0.0 {
             empty(ui, "gutter-left", false, gutter);
         }
-        let stage = self.stage(ui, ui.available_width() - right_pad);
+        let stage = self.stage(ui, stage_w);
         empty(ui, "gutter-right", true, right_pad);
         self.composer(ui);
         self.central(ui);
@@ -2329,9 +2357,7 @@ impl Gui {
     /// The left of the window: members, channels and voice, the art (with
     /// the call's mixer on it), and under them the stream player.
     /// Settings slide in over the top half.
-    fn stage(&mut self, ui: &mut egui::Ui, total: f32) -> egui::Rect {
-        let chat = (total * CHAT_SHARE).clamp(CHAT_MIN, CHAT_MAX);
-        let width = (total - chat).max(360.0);
+    fn stage(&mut self, ui: &mut egui::Ui, width: f32) -> egui::Rect {
         egui::Panel::left("stage")
             .show_separator_line(false)
             .resizable(false)
@@ -2344,24 +2370,9 @@ impl Gui {
             }))
             .show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
-                // The player is as tall as a 16:9 picture of the stage's
-                // width needs (with its header and controls); the top
-                // row takes the rest.
-                let player_h = (full.width() - 24.0) * 9.0 / 16.0 + 24.0 + 46.0 + 46.0;
-                let top_h = (full.height() - player_h - 12.0)
-                    .clamp(330.0, (full.height() - 220.0).max(330.0));
-                let bottom = Rect::from_min_max(
-                    egui::pos2(full.left(), full.top() + top_h + 12.0),
-                    full.max,
-                );
-                // The top row sits exactly over the TV frame, edge to edge.
-                let frame = tv_frame(bottom, TV_CONTROLS_H);
-                let top = Rect::from_min_size(
-                    egui::pos2(frame.left(), full.top()),
-                    Vec2::new(frame.width(), top_h),
-                );
+                let (top, bottom) = stage_rows(full);
                 // Members keep the width they have always had on this stage.
-                let old_col = (full.width() - (full.width() * 0.3).max(120.0) - 20.0) / 2.0;
+                let old_col = (top.width() - (top.width() * 0.3).max(120.0) - 20.0) / 2.0;
                 let mut cols = ui.new_child(egui::UiBuilder::new().max_rect(top));
                 self.stage_columns(&mut cols, top, old_col * 0.78);
                 let mut p = ui.new_child(egui::UiBuilder::new().max_rect(bottom));
@@ -2395,6 +2406,8 @@ impl Gui {
             return;
         }
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(chans));
+        // Whatever is in it, never over the mixer; only the shadow is.
+        c.set_clip_rect(chans.expand(8.0).intersect(ui.clip_rect()));
         theme::fizzy_pin(&mut c, |ui| {
             ui.set_min_size(chans.size() - Vec2::splat(26.0));
             ScrollArea::vertical()
@@ -3154,8 +3167,8 @@ impl Gui {
         theme::brackets(ui.painter(), video, 28.0, theme::PAPER.gamma_multiply(0.2));
         // The row under the picture spans exactly the picture's width.
         let bar = Rect::from_min_max(
-            egui::pos2(video.left(), video.bottom() + 6.0),
-            egui::pos2(video.right(), inner.bottom()),
+            egui::pos2(inner.left(), video.bottom() + 6.0),
+            egui::pos2(inner.right(), inner.bottom()),
         );
         let mut b = ui.new_child(egui::UiBuilder::new().max_rect(bar));
         b.set_clip_rect(bar.intersect(b.clip_rect()));
@@ -6173,8 +6186,13 @@ static MIC_MENU_AT: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new
 pub(super) const CHAT_TEXT_MIN: f32 = 0.85;
 pub(super) const CHAT_TEXT_MAX: f32 = 1.8;
 
-/// The smallest the window can be made, which is also how it opens.
-pub const MIN_SIZE: [f32; 2] = [993.0, 998.0];
+/// How the window opens, where the screen has room for it.
+pub const OPEN_SIZE: [f32; 2] = [993.0, 998.0];
+/// The smallest the window can be made. A 1080p laptop at 150% has 1280 x 672
+/// to give, and at 175% 1097 x 569.
+pub const MIN_SIZE: [f32; 2] = [960.0, 540.0];
+/// The three columns over the player need this much, however short the window.
+const COLUMNS_MIN: f32 = 640.0;
 
 /// Room kept under the picture for the control row, whatever is playing.
 const TV_CONTROLS_H: f32 = 40.0;
@@ -6185,7 +6203,8 @@ const TV_CHROME_H: f32 = 12.0 + 44.0 + 12.0;
 
 /// `rect` cut down to the frame that fits a 16:9 screen with the most width
 /// the room allows: width-limited keeps the full width and trims the
-/// height, height-limited trims the width and centres the frame.
+/// height, height-limited trims the width and centres the frame. Never
+/// narrower than the columns above it need: the picture is centred then.
 fn tv_frame(rect: Rect, controls_h: f32) -> Rect {
     let chrome_h = TV_CHROME_H + controls_h;
     let screen_w = (rect.width() - 24.0).min((rect.height() - chrome_h) * 16.0 / 9.0);
@@ -6193,10 +6212,33 @@ fn tv_frame(rect: Rect, controls_h: f32) -> Rect {
         return rect;
     }
     let size = Vec2::new(
-        (screen_w + 24.0).min(rect.width()),
+        (screen_w + 24.0).max(COLUMNS_MIN).min(rect.width()),
         (screen_w * 9.0 / 16.0 + chrome_h).min(rect.height()),
     );
     Rect::from_min_size(egui::pos2(rect.center().x - size.x / 2.0, rect.top()), size)
+}
+
+/// The stage's margins, both sides together.
+const STAGE_X: f32 = 12.0 + 6.0;
+const STAGE_Y: f32 = 12.0 + 8.0;
+
+/// The row of columns, exactly over the player's frame, and the room for
+/// the player.
+fn stage_rows(full: Rect) -> (Rect, Rect) {
+    // The player is as tall as a 16:9 picture of the stage's width needs
+    // (with its header and controls); the top row takes the rest.
+    let player_h = (full.width() - 24.0) * 9.0 / 16.0 + 24.0 + 46.0 + 46.0;
+    let top_h = (full.height() - player_h - 12.0)
+        .clamp(330.0, (full.height() - 220.0).max(330.0))
+        // A short window: half each, so both stay usable.
+        .min((full.height() * 0.5).max(200.0));
+    let bottom = Rect::from_min_max(egui::pos2(full.left(), full.top() + top_h + 12.0), full.max);
+    let frame = tv_frame(bottom, TV_CONTROLS_H);
+    let top = Rect::from_min_size(
+        egui::pos2(frame.left(), full.top()),
+        Vec2::new(frame.width(), top_h),
+    );
+    (top, bottom)
 }
 
 /// The person the mixer is on: their avatar in a trimmed frame.
@@ -6649,6 +6691,10 @@ mod tests {
             let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), Vec2::new(w, h));
             let f = tv_frame(rect, controls);
             assert!(rect.contains_rect(f), "{rect:?} {f:?}");
+            assert!(f.width() >= COLUMNS_MIN.min(w), "too narrow: {f:?}");
+            if f.width() <= COLUMNS_MIN {
+                continue;
+            }
             let screen_w = f.width() - 24.0;
             let screen_h = f.height() - TV_CHROME_H - controls;
             // At most a pixel off 16:9 when nothing clips it.
@@ -6936,6 +6982,23 @@ mod tests {
                 }
             }
             fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+                // ZC_SHOT_MIXER: a real (throwaway) account, as the mixer
+                // needs its sound settings; and long names.
+                let mixer = std::env::var("ZC_SHOT_MIXER").is_ok();
+                if mixer && self.gui.media.is_none() {
+                    if self.faces.is_empty() {
+                        self.faces.push(Default::default());
+                        self.gui.backend.send(ToBackend::Create {
+                            name: "shot".into(),
+                            passphrase: format!("{:?}", std::time::Instant::now()),
+                            hint: String::new(),
+                            remember: false,
+                        });
+                    }
+                    self.gui.logic(&ui.ctx().clone(), frame);
+                    ui.ctx().request_repaint();
+                    return;
+                }
                 let file = |name: &str, id: &str| {
                     Some(zerocukru::app::FileView {
                         id: id.into(),
@@ -7069,6 +7132,15 @@ mod tests {
                         .then(|| ("Cago".to_string(), "Cago-id".to_string())),
                     ..Default::default()
                 };
+                if mixer {
+                    let members = &mut self.gui.snapshot.members;
+                    members[0].name = "Kotomine Karen of the Lemetche".into();
+                    members[1].name = "Walenwave the First".into();
+                    for m in members {
+                        m.in_voice = true;
+                    }
+                    self.gui.mixer_pick = Some("Cago-id".into());
+                }
                 if self.tv.is_some() && self.frames == 0 {
                     self.gui.tv_off = false;
                 }
@@ -7176,14 +7248,19 @@ mod tests {
         } else {
             "main"
         };
-        let path = out.join(format!("design-{name}.png"));
+        let size = std::env::var("ZC_SHOT_SIZE").map_or(String::new(), |s| format!("-{s}"));
+        let path = out.join(format!("design-{name}{size}.png"));
         let options = eframe::NativeOptions {
             // ZC_SHOT_WIDE: wide enough for the toolbar's words.
             viewport: egui::ViewportBuilder::default().with_inner_size(
-                if std::env::var("ZC_SHOT_WIDE").is_ok() {
+                // ZC_SHOT_SIZE=1536x816: a window of that size.
+                if let Ok(s) = std::env::var("ZC_SHOT_SIZE") {
+                    let (w, h) = s.split_once('x').unwrap();
+                    [w.parse().unwrap(), h.parse().unwrap()]
+                } else if std::env::var("ZC_SHOT_WIDE").is_ok() {
                     [1184.0, 998.0]
                 } else {
-                    MIN_SIZE
+                    OPEN_SIZE
                 },
             ),
             event_loop_builder: Some(Box::new(|b| {
@@ -7912,7 +7989,9 @@ mod tests {
         let full = gui.player_keys["Full screen"];
         let power = gui.player_keys["Power"];
         assert!(full.top() > power.bottom() && full.top() < power.bottom() + 40.0);
-        assert!((full.right() - power.right()).abs() < 20.0);
+        // The picture is in the frame's middle when the window is short.
+        let middle = (gui.player_keys["Info"].left() + power.right()) / 2.0;
+        assert!(full.left() > middle + 100.0 && full.right() <= power.right());
         click(&mut gui, full.center());
         assert!(gui.fullscreen, "full screen did nothing");
         assert!(gui.pips.is_empty());

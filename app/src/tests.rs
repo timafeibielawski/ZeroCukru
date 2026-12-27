@@ -517,6 +517,8 @@ async fn invite_chat_and_catch_up() {
 
     assert!(carol.cmd(&format!("/join {t2}")).await[0].contains("with 3 members"));
     bob.expect("joined \"friends\"").await;
+    // The order goes by whole seconds, and these came within one.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     carol.cmd("hey both").await;
     alice.expect("hey both").await;
     bob.expect("hey both").await;
@@ -525,6 +527,15 @@ async fn invite_chat_and_catch_up() {
     let history = carol.cmd("/history").await.join("\n");
     assert!(!history.contains("hello alice"), "{history}");
     assert!(history.contains("hey both"));
+
+    // Carol began with an empty chat; hers still comes after the older ones.
+    let history = bob.cmd("/history").await.join("\n");
+    let at = |t: &str| {
+        history
+            .find(t)
+            .unwrap_or_else(|| panic!("no {t}: {history}"))
+    };
+    assert!(at("hello alice") < at("hi bob") && at("hi bob") < at("hey both"));
 
     // Bob goes offline, misses a message, and catches up on restart.
     bob.app.lock().await.shutdown().await;
