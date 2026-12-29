@@ -280,6 +280,24 @@ impl ChannelLog {
             .collect()
     }
 
+    /// What `author` changed about the messages in `have`: the edited texts
+    /// and the deletions, for someone who may have missed them. Whose the
+    /// deleted ones were is not known any more; the receiver checks.
+    pub fn changes_for(
+        &self,
+        have: &[MessageId],
+        author: &PeerId,
+    ) -> (Vec<(MessageId, String)>, Vec<MessageId>) {
+        let edits = self
+            .edits
+            .iter()
+            .filter(|(id, _)| self.messages.get(id).is_some_and(|m| m.author == *author))
+            .map(|(id, text)| (*id, text.clone()))
+            .collect();
+        let deleted = have.iter().filter(|id| self.deleted.contains(id));
+        (edits, deleted.copied().collect())
+    }
+
     /// Drops messages older than `max_age_secs`. Returns how many were removed.
     pub fn prune(&mut self, now: u64, max_age_secs: u64) -> usize {
         let cutoff = now.saturating_sub(max_age_secs);

@@ -14,7 +14,7 @@
 //! over the same connection, so the QUIC/TLS keys bound to their identities
 //! make it end-to-end encrypted. Voice and radio use unreliable datagrams.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::PoisonError;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -95,6 +95,15 @@ fn connect_err(e: impl std::fmt::Display) -> Error {
 }
 
 pub enum Event {
+    /// There is a new connection to this peer: they may have missed
+    /// something, and so may we.
+    Connected {
+        peer: PeerId,
+    },
+    /// The last connection to this peer is gone.
+    Disconnected {
+        peer: PeerId,
+    },
     Message {
         from: PeerId,
         data: Vec<u8>,
@@ -159,6 +168,13 @@ struct Shared {
     addrs: Mutex<HashMap<PeerId, EndpointAddr>>,
     /// Peers we are connecting to in the background.
     dialing: Mutex<HashSet<PeerId>>,
+    /// Held while connecting to a peer.
+    gates: Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Told of every new connection.
+    arrived: tokio::sync::Notify,
+    /// Messages on their way out, in order. A peer is in here for as long as
+    /// a task works through theirs.
+    outbox: Mutex<HashMap<PeerId, VecDeque<Vec<u8>>>>,
     /// Takes voice and video as they arrive, instead of the media queue.
     sink: RwLock<Option<Arc<dyn MediaSink>>>,
     /// Handed out instead of our real address (see [`Node::advertise_instead`]).
@@ -536,37 +552,73 @@ impl Node {
         {
             return Ok(c.clone());
         }
-        let addr = match addr {
-            Some(a) => {
-                self.shared
-                    .addrs
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(peer, a.clone());
-                a
-            }
-            None => self
-                .shared
+        if let Some(a) = addr {
+            self.shared
                 .addrs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(&peer)
-                .cloned()
-                .unwrap_or_else(|| {
-                    EndpointAddr::new(key_of(peer).expect("allowed peers have valid keys"))
-                }),
-        };
-        let conn = self
-            .router
-            .endpoint()
-            .connect(addr, MAIN_ALPN)
-            .await
-            .map_err(connect_err)?;
+                .insert(peer, a);
+        }
+        // One attempt at a time: whoever else has something for them waits
+        // for it instead of connecting once more.
+        let gate = self
+            .shared
+            .gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(peer)
+            .or_default()
+            .clone();
+        let _one = gate.lock().await;
+        if let Some(c) = self.open_connection(&peer) {
+            return Ok(c);
+        }
+        let addr = self
+            .shared
+            .addrs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&peer)
+            .cloned()
+            .unwrap_or_else(|| {
+                EndpointAddr::new(key_of(peer).expect("allowed peers have valid keys"))
+            });
+        let node = self.clone();
+        let mut dial = self.rt.spawn(async move {
+            let conn = node
+                .router
+                .endpoint()
+                .connect(addr, MAIN_ALPN)
+                .await
+                .map_err(connect_err)?;
+            node.adopt(peer, conn.clone());
+            Ok(conn)
+        });
+        loop {
+            let arrived = self.shared.arrived.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            // They may reach us first, while we still try an address they
+            // no longer have. Our attempt is left to finish: they may
+            // already be using it.
+            if let Some(c) = self.open_connection(&peer) {
+                return Ok(c);
+            }
+            tokio::select! {
+                r = &mut dial => return r.map_err(net)?,
+                () = arrived => {}
+            }
+        }
+    }
+
+    /// Takes a connection we made into use.
+    fn adopt(&self, peer: PeerId, conn: Connection) {
         self.shared
             .conns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(peer, conn.clone());
+        self.shared.arrived.notify_waiters();
         tokio::spawn(datagram_loop(
             conn.clone(),
             peer,
@@ -574,13 +626,12 @@ impl Node {
             self.shared.clone(),
         ));
         tokio::spawn(read_loop(
-            conn.clone(),
+            conn,
             peer,
             self.events.clone(),
             self.media.clone(),
             self.shared.clone(),
         ));
-        Ok(conn)
     }
 
     /// Remembers where a peer can be reached, for later connections.
@@ -597,6 +648,10 @@ impl Node {
     /// The network card's address we go around a VPN with, if we do.
     pub fn around(&self) -> Option<std::net::Ipv4Addr> {
         self.around
+    }
+
+    pub fn connected(&self, peer: &PeerId) -> bool {
+        self.open_connection(peer).is_some()
     }
 
     /// How we currently reach a peer, if connected.
@@ -784,6 +839,64 @@ impl Node {
         self.send_via(peer, None, data).await
     }
 
+    /// Sends a message in the background, after the ones posted before it.
+    /// When the peer can't be reached it is dropped, with those behind it:
+    /// [`Event::Connected`] is the moment to ask what was missed.
+    pub fn post(&self, peer: PeerId, data: Vec<u8>) {
+        /// Far more than ever waits for someone we can reach.
+        const MOST: usize = 4096;
+        if data.len() > MAX_MESSAGE || !self.is_allowed(&peer) {
+            return;
+        }
+        let mut outbox = self
+            .shared
+            .outbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiting) = outbox.get_mut(&peer) {
+            if waiting.len() < MOST {
+                waiting.push_back(data);
+            }
+            return;
+        }
+        outbox.insert(peer, VecDeque::from([data]));
+        drop(outbox);
+        let node = self.clone();
+        self.rt.spawn(async move { node.empty_outbox(peer).await });
+    }
+
+    async fn empty_outbox(&self, peer: PeerId) {
+        let outbox = || {
+            self.shared
+                .outbox
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        loop {
+            let data = {
+                let mut all = outbox();
+                match all.get_mut(&peer).and_then(VecDeque::pop_front) {
+                    Some(d) => d,
+                    None => {
+                        all.remove(&peer);
+                        return;
+                    }
+                }
+            };
+            // Again once, if the connection ended under it.
+            for again in [true, false] {
+                if self.connection(peer, None).await.is_err() {
+                    outbox().remove(&peer);
+                    return;
+                }
+                let sent = self.send_stream(peer, StreamKind::Message, &data).await;
+                if sent.is_ok() || !again {
+                    break;
+                }
+            }
+        }
+    }
+
     pub async fn send_via(&self, peer: PeerId, addr: Option<&[u8]>, data: &[u8]) -> Result<()> {
         if data.len() > MAX_MESSAGE {
             return Err(Error::Net("message too large".into()));
@@ -813,6 +926,19 @@ impl Node {
         tokio::time::timeout(JOIN_TIMEOUT, fut)
             .await
             .map_err(|_| Error::Net("join timed out".into()))?
+    }
+
+    /// For tests: closes every connection, as a lost network would.
+    #[doc(hidden)]
+    pub fn drop_links(&self) {
+        let conns = self
+            .shared
+            .conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for c in conns.values() {
+            c.close(3u32.into(), b"test");
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -869,6 +995,7 @@ async fn read_loop(
     media: mpsc::Sender<Media>,
     shared: Arc<Shared>,
 ) {
+    let _ = events.send(Event::Connected { peer }).await;
     while let Ok(mut recv) = conn.accept_uni().await {
         let events = events.clone();
         let media = media.clone();
@@ -907,6 +1034,15 @@ async fn read_loop(
             }
         });
     }
+    let gone = shared
+        .conns
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&peer)
+        .is_none_or(|c| c.close_reason().is_some());
+    if gone {
+        let _ = events.send(Event::Disconnected { peer }).await;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -940,6 +1076,7 @@ impl ProtocolHandler for MainProtocol {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(peer, conn.clone());
+        self.shared.arrived.notify_waiters();
         tokio::spawn(datagram_loop(
             conn.clone(),
             peer,
@@ -1154,6 +1291,48 @@ mod tests {
         found(true).await;
     }
 
+    /// The next event that isn't about the connection itself.
+    async fn message(rx: &mut mpsc::Receiver<Event>) -> Option<Event> {
+        loop {
+            match rx.recv().await {
+                Some(Event::Connected { .. } | Event::Disconnected { .. }) => {}
+                e => return e,
+            }
+        }
+    }
+
+    /// What is posted at once arrives in order over one connection, also
+    /// when there was none yet; an ended one is noticed.
+    #[tokio::test]
+    async fn posted_messages_share_one_connection() {
+        let (_, a, mut arx) = node().await;
+        let (_, b, mut brx) = node().await;
+        a.allow(b.peer_id());
+        b.allow(a.peer_id());
+        a.remember_addr(b.peer_id(), &b.addr_bytes());
+        for i in 0..50u8 {
+            a.post(b.peer_id(), vec![i]);
+        }
+        let (mut connected, mut got) = (0, vec![]);
+        while got.len() < 50 {
+            match brx.recv().await.unwrap() {
+                Event::Connected { .. } => connected += 1,
+                Event::Message { data, .. } => got.push(data[0]),
+                _ => panic!(),
+            }
+        }
+        // Streams are read side by side, so neighbours may swap here.
+        got.sort_unstable();
+        assert_eq!(got, (0..50).collect::<Vec<u8>>());
+        assert_eq!(connected, 1);
+        assert!(matches!(arx.recv().await, Some(Event::Connected { .. })));
+        b.drop_links();
+        let gone = tokio::time::timeout(Duration::from_secs(5), arx.recv()).await;
+        assert!(matches!(gone, Ok(Some(Event::Disconnected { .. }))));
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
     async fn found(around_vpn: bool) {
         let spawn = || async {
             let id = Identity::generate().unwrap();
@@ -1188,7 +1367,7 @@ mod tests {
         }
         assert!(sent, "never found B");
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(10), brx.recv()).await,
+            tokio::time::timeout(Duration::from_secs(10), message(&mut brx)).await,
             Ok(Some(Event::Message { .. }))
         ));
         println!("found and reached in {:.1}s", t.elapsed().as_secs_f64());
@@ -1254,7 +1433,10 @@ mod tests {
         a.send_via(b.peer_id(), Some(&b.addr_bytes()), b"hi")
             .await
             .unwrap();
-        assert!(matches!(brx.recv().await, Some(Event::Message { .. })));
+        assert!(matches!(
+            message(&mut brx).await,
+            Some(Event::Message { .. })
+        ));
 
         // Only the arrival matters here, not the delivery report.
         drop(a.send_frame(b.peer_id(), &[7u8; 200_000]).await.unwrap());
@@ -1302,7 +1484,7 @@ mod tests {
             .unwrap();
         a.send(b.peer_id(), b"again").await.unwrap();
         for expected in [&b"hello"[..], b"again"] {
-            let Some(Event::Message { from, data }) = brx.recv().await else {
+            let Some(Event::Message { from, data }) = message(&mut brx).await else {
                 panic!()
             };
             assert_eq!(from, a.peer_id());

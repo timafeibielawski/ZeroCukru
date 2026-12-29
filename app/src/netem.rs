@@ -160,6 +160,8 @@ pub struct Link {
     pub to_b: SocketAddr,
     pub a_to_b: Arc<Counters>,
     pub b_to_a: Arc<Counters>,
+    /// While set, nothing gets through either way.
+    pub cut: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -184,6 +186,7 @@ impl Link {
         let stop = Arc::new(AtomicBool::new(false));
         let (ab, ab_counters) = Pipe::new(a_to_b, 0x9E37_79B9_7F4A_7C15);
         let (ba, ba_counters) = Pipe::new(b_to_a, 0xD1B5_4A32_D192_ED03);
+        let cut = Arc::new(AtomicBool::new(false));
         // What arrives from A goes on, shaped, to B from the socket B knows
         // as A, and the other way round: each peer sees the address it
         // dialled, as behind a NAT.
@@ -192,14 +195,16 @@ impl Link {
             (face_b.clone(), ba.clone(), face_a.clone(), a),
         ];
         for (from, pipe, out, dest) in routes {
-            let stop = stop.clone();
+            let (stop, cut) = (stop.clone(), cut.clone());
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 4096];
                 while !stop.load(Ordering::Relaxed) {
                     let Ok((n, _)) = from.recv_from(&mut buf) else {
                         continue;
                     };
-                    pipe.push(out.clone(), dest, buf[..n].to_vec());
+                    if !cut.load(Ordering::Relaxed) {
+                        pipe.push(out.clone(), dest, buf[..n].to_vec());
+                    }
                 }
             });
         }
@@ -212,6 +217,7 @@ impl Link {
             to_b: face_a.local_addr().unwrap(),
             a_to_b: ab_counters,
             b_to_a: ba_counters,
+            cut,
             stop,
         }
     }

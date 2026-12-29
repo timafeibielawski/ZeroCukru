@@ -1569,6 +1569,155 @@ async fn missed_keys_are_asked_for() {
     bob.until("bob knows carol", |s| s.members.len() == 3).await;
 }
 
+/// Two peers in one group whose only way to each other is a link like `spec`.
+async fn linked(spec: &str) -> (Peer, Peer, crate::netem::Link) {
+    use crate::netem::{Link, Shape};
+    let mut alice = peer_on(Some("[::1]:0".parse().unwrap())).await;
+    let bob = peer_on(Some("127.0.0.1:0".parse().unwrap())).await;
+    let (an, bn) = (
+        alice.app.lock().await.test_parts().1,
+        bob.app.lock().await.test_parts().1,
+    );
+    let shape = Shape::parse(spec);
+    let link = Link::start(an.bound()[0], bn.bound()[0], shape, shape);
+    an.advertise_instead(Some(zc_net::direct_addr(an.peer_id(), link.to_a)));
+    bn.advertise_instead(Some(zc_net::direct_addr(bn.peer_id(), link.to_b)));
+    alice.cmd("/create talk").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"talk\"").await;
+    (alice, bob, link)
+}
+
+/// A few packets lost on the way delay some messages past others; all of
+/// them can still be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_over_a_bad_line_arrives_whole() {
+    let (alice, bob, _link) = linked("0,25,8").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for i in 0..60 {
+        alice
+            .app
+            .lock()
+            .await
+            .send_text(&format!("line {i}"))
+            .unwrap();
+    }
+    bob.until("bob has all sixty", |s| s.messages.len() == 60)
+        .await;
+}
+
+/// After a lost connection people find each other again by themselves, and
+/// hear what they missed: messages, edits and deletions.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_missed_comes_with_the_connection() {
+    let mut alice = peer().await;
+    let bob = peer().await;
+    alice.cmd("/create talk").await;
+    let t = ticket(&alice.cmd("/invite").await);
+    bob.cmd(&format!("/join {t}")).await;
+    alice.expect("joined \"talk\"").await;
+    // A message from the second someone joined is not for them.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    for text in ["first", "second"] {
+        alice.app.lock().await.send_text(text).unwrap();
+    }
+    bob.until("bob has two", |s| s.messages.len() == 2).await;
+    let id = |s: &crate::app::Snapshot, text: &str| {
+        let m = s.messages.iter().find(|m| m.text == text);
+        m.expect("the message").id.clone()
+    };
+    let (first, second) = {
+        let s = alice.app.lock().await.snapshot();
+        (id(&s, "first"), id(&s, "second"))
+    };
+    bob.app.lock().await.deaf = true;
+    alice.cmd(&format!("/edit {first} changed")).await;
+    alice.cmd(&format!("/delete {second}")).await;
+    alice.app.lock().await.send_text("third").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let node = bob.app.lock().await.test_parts().1;
+    node.drop_links();
+    bob.app.lock().await.deaf = false;
+    bob.until("bob has caught up", |s| {
+        let texts: Vec<_> = s.messages.iter().map(|m| m.text.as_str()).collect();
+        texts == ["changed", "third"]
+    })
+    .await;
+}
+
+/// Someone who won't let us in is tried now and then, not over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_door_is_not_hammered() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (alice, bob, link) = linked("0,1,0").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let alice_id = alice.app.lock().await.peer_id();
+    let node = bob.app.lock().await.test_parts().1;
+    node.disallow(alice_id);
+    let before = link.a_to_b.packets.load(Relaxed);
+    for _ in 0..8 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        alice.app.lock().await.voice_tick();
+    }
+    let sent = link.a_to_b.packets.load(Relaxed) - before;
+    assert!(sent < 200, "{sent} packets in 4 seconds");
+}
+
+/// How long others wait for what we do.
+/// `cargo test -p zerocukru --lib sync_times -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn sync_times() {
+    use std::sync::atomic::Ordering::Relaxed;
+    async fn wait(p: &Peer, ok: impl Fn(&crate::app::Snapshot) -> bool) -> Option<Duration> {
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_secs(45) {
+            if ok(&p.app.lock().await.snapshot()) {
+                return Some(t.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        None
+    }
+    let (alice, bob, link) = linked("0,20,0").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let alice_id = alice.app.lock().await.peer_id();
+    alice.app.lock().await.send_text("one").unwrap();
+    println!(
+        "text: {:?}",
+        wait(&bob, |s| s.messages.iter().any(|m| m.text == "one")).await
+    );
+    let sees =
+        move |s: &crate::app::Snapshot| s.members.iter().any(|m| m.key == alice_id.0 && m.in_voice);
+    // The command on this task, as in the app: what it sends goes out on
+    // other threads while it is still busy.
+    let bob = Arc::new(bob);
+    for (cmd, on) in [("/voice", true), ("/voice off", false)] {
+        let b = bob.clone();
+        let seen = tokio::spawn(async move { wait(&b, |s| sees(s) == on).await });
+        let t = std::time::Instant::now();
+        let r = alice.app.lock().await.command(cmd).await.is_ok();
+        let took = t.elapsed();
+        println!(
+            "{cmd}: ok {r}, seen after {:?}, itself took {took:?}",
+            seen.await.unwrap()
+        );
+    }
+    link.cut.store(true, Relaxed);
+    alice.app.lock().await.send_text("two").unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        alice.app.lock().await.voice_tick();
+        bob.app.lock().await.voice_tick();
+    }
+    link.cut.store(false, Relaxed);
+    println!(
+        "text after a 15 s outage: {:?}",
+        wait(&bob, |s| s.messages.iter().any(|m| m.text == "two")).await
+    );
+}
+
 /// LAN play between three PCs, with pipes in place of the network cards.
 #[tokio::test(flavor = "multi_thread")]
 async fn lan_packets_reach_the_call_and_nobody_else() {

@@ -37,7 +37,7 @@ const MAX_PENDING: usize = 256;
 const MAX_RETRIES: u8 = 5;
 /// While in a call, we say so this often: anyone who missed it, or us
 /// them, is right again after one round.
-const VOICE_BEAT: std::time::Duration = std::time::Duration::from_secs(10);
+const VOICE_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How many more times we say that we left.
 const VOICE_BYES: u8 = 3;
 /// Someone in a call whose connection is gone for this long isn't in it.
@@ -45,6 +45,18 @@ const VOICE_LOST: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(300)
 } else {
     std::time::Duration::from_secs(20)
+};
+/// How long to wait before each further attempt to reach a member we have no
+/// connection to. Whoever comes online connects by themselves; this is for
+/// when both sides lost it, or both started at once. The last one repeats:
+/// rarely, because every attempt asks the lookup services.
+const REDIAL_SECS: [u64; 5] = [5, 10, 30, 120, 600];
+/// A member is asked for everything at most this often, however often the
+/// connection comes and goes; the next time waits for its turn.
+const ASK_EVERY: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
 };
 /// At most one request for missing keys per member in this time.
 const KEYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -521,6 +533,11 @@ pub struct App {
     voice_lost: HashMap<PeerId, std::time::Instant>,
     /// When we last asked a member for keys we miss.
     keys_asked: HashMap<PeerId, std::time::Instant>,
+    /// Members we have no connection to: how often we tried, and when next.
+    redials: HashMap<PeerId, (usize, std::time::Instant)>,
+    /// When we last asked a member for everything, and whether they are due
+    /// again since.
+    asked: HashMap<PeerId, (std::time::Instant, bool)>,
     /// Who shares a screen, per group: quality, and whether only people in
     /// Who streams what, per group: each member's streams by number.
     screens: HashMap<GroupId, BTreeMap<PeerId, BTreeMap<u8, Live>>>,
@@ -893,6 +910,8 @@ impl App {
             deaf: false,
             voice_lost: HashMap::new(),
             keys_asked: HashMap::new(),
+            redials: HashMap::new(),
+            asked: HashMap::new(),
             screens: HashMap::new(),
             listening: Default::default(),
             departed: Default::default(),
@@ -1190,6 +1209,16 @@ impl App {
     /// A message can get lost, so being in a call is said again and again,
     /// and members whose connection is gone are taken out of it.
     pub fn voice_tick(&mut self) -> Vec<String> {
+        self.redial();
+        let due: Vec<PeerId> = self
+            .asked
+            .iter()
+            .filter(|(p, (_, due))| *due && self.node.connected(p))
+            .map(|(p, _)| *p)
+            .collect();
+        for p in due {
+            let _ = self.greet(p);
+        }
         let call = self.media.call_group();
         if let Some(g) = call
             && self.voice_beat.elapsed() >= VOICE_BEAT
@@ -1232,21 +1261,73 @@ impl App {
         out
     }
 
+    /// Tries again to reach the members we lost.
+    fn redial(&mut self) {
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        let everyone: BTreeSet<PeerId> = groups.iter().flat_map(|g| self.others(*g)).collect();
+        self.redials.retain(|p, _| everyone.contains(p));
+        for p in everyone {
+            // Who said goodbye comes back by themselves.
+            if self.node.connected(&p) || self.departed.contains(&p) {
+                self.redials.remove(&p);
+                continue;
+            }
+            self.dial(p);
+        }
+    }
+
+    /// Tries to reach a member, unless we did a moment ago.
+    fn dial(&mut self, p: PeerId) {
+        let now = std::time::Instant::now();
+        let (tries, next) = self.redials.get(&p).copied().unwrap_or((0, now));
+        if now < next {
+            return;
+        }
+        self.node.warm_up(p);
+        let wait = REDIAL_SECS[tries.min(REDIAL_SECS.len() - 1)];
+        let next = now + std::time::Duration::from_secs(wait);
+        self.redials.insert(p, (tries + 1, next));
+    }
+
+    /// There is a new connection to `p`. Asking uses it, or makes another if
+    /// they closed it at once, so without a limit that would go in circles.
+    fn greet(&mut self, p: PeerId) -> AppResult<()> {
+        if let Some((at, due)) = self.asked.get_mut(&p)
+            && at.elapsed() < ASK_EVERY
+        {
+            *due = true;
+            return Ok(());
+        }
+        self.asked.insert(p, (std::time::Instant::now(), false));
+        self.ask_everything(p)
+    }
+
+    /// Asks one member for all we may have missed: what they are doing, key
+    /// changes, messages.
+    fn ask_everything(&mut self, p: PeerId) -> AppResult<()> {
+        let since = now().saturating_sub(ARCHIVE_AFTER_SECS);
+        let groups: Vec<_> = self.groups.keys().copied().collect();
+        for g in groups {
+            if !self.others(g).contains(&p) {
+                continue;
+            }
+            let epoch = self.mls.epoch(g)?;
+            self.send_wire(g, p, &Wire::CatchUp { group: g, epoch });
+            self.send_signal(g, &Signal::StateQuery, Some(p))?;
+            self.sync_channels(g, since, Some(p))?;
+        }
+        Ok(())
+    }
+
     /// `from` wrote something we can't read, so we may have missed a change
-    /// of the group's keys: ask them for it.
+    /// of the group's keys: ask them for it, and for what it said.
     fn ask_keys(&mut self, from: PeerId) {
         let asked = self.keys_asked.get(&from);
         if asked.is_some_and(|t| t.elapsed() < KEYS_EVERY) {
             return;
         }
         self.keys_asked.insert(from, std::time::Instant::now());
-        for g in self.groups.keys().copied() {
-            if self.mls.members(g).unwrap_or_default().contains(&from)
-                && let Ok(epoch) = self.mls.epoch(g)
-            {
-                self.send_wire(g, from, &Wire::CatchUp { group: g, epoch });
-            }
-        }
+        let _ = self.ask_everything(from);
     }
 
     /// Tells every group we are closing.
@@ -1745,7 +1826,7 @@ impl App {
             .collect()
     }
 
-    /// Fire-and-forget: a peer that is offline catches up later via sync.
+    /// Fire-and-forget: a peer that is offline catches up once connected.
     fn send_wire(&self, g: GroupId, to: PeerId, wire: &Wire) {
         let Ok(bytes) = postcard::to_allocvec(wire) else {
             return;
@@ -1756,10 +1837,10 @@ impl App {
             .and_then(|st| st.addrs.get(&to))
             .or_else(|| self.gone.get(&g).and_then(|x| x.addrs.get(&to)))
             .cloned();
-        let node = self.node.clone();
-        tokio::spawn(async move {
-            let _ = node.send_via(to, addr.as_deref(), &bytes).await;
-        });
+        if let Some(a) = addr {
+            self.node.remember_addr(to, &a);
+        }
+        self.node.post(to, bytes);
     }
 
     fn broadcast_wire(&self, g: GroupId, wire: &Wire, except: Option<PeerId>) {
@@ -1814,19 +1895,21 @@ impl App {
                         self.node.remember_addr(p, a);
                     }
                 }
+                // The rest is asked of everyone as they connect.
                 self.send_profile(g, None, false)?;
-            } else {
-                self.send_signal(g, &Signal::StateQuery, None)?;
+                continue;
             }
+            self.send_signal(g, &Signal::StateQuery, None)?;
             let epoch = self.mls.epoch(g)?;
             self.broadcast_wire(g, &Wire::CatchUp { group: g, epoch }, None);
-            self.sync_channels(g, since)?;
+            self.sync_channels(g, since, None)?;
         }
         Ok(())
     }
 
-    /// Asks the group for messages we miss, channel by channel.
-    fn sync_channels(&mut self, g: GroupId, since: u64) -> AppResult<()> {
+    /// Asks the group (or one of them) for messages we miss, channel by
+    /// channel.
+    fn sync_channels(&mut self, g: GroupId, since: u64, to: Option<PeerId>) -> AppResult<()> {
         let reqs: Vec<GroupPayload> = self
             .logs
             .iter()
@@ -1834,7 +1917,7 @@ impl App {
             .map(|(_, log)| log.sync_request(since))
             .collect();
         for req in reqs {
-            self.send_payload(g, &req, None)?;
+            self.send_payload(g, &req, to)?;
         }
         Ok(())
     }
@@ -2689,7 +2772,7 @@ impl App {
         for (p, a) in &self.groups[&g].addrs {
             self.node.remember_addr(*p, a);
         }
-        self.sync_channels(g, 0)?;
+        self.sync_channels(g, 0, None)?;
         self.send_profile(g, None, false)?;
         Ok(vec![format!(
             "Joined \"{name}\" with {} members.",
@@ -2716,6 +2799,18 @@ impl App {
                 };
                 let _ = reply.send(postcard::to_allocvec(&resp)?);
                 vec![line]
+            }
+            Event::Connected { peer } => {
+                self.greet(peer)?;
+                vec![]
+            }
+            Event::Disconnected { peer } => {
+                // At once: in a call every second counts.
+                let ours = self.groups.keys().any(|g| self.others(*g).contains(&peer));
+                if ours && !self.departed.contains(&peer) {
+                    self.dial(peer);
+                }
+                vec![]
             }
             Event::Message { from, data } => {
                 self.refresh_addr(from);
@@ -2837,10 +2932,18 @@ impl App {
         g: GroupId,
         deleted: Option<(Proposal, Vec<Vote>)>,
     ) -> AppResult<Vec<String>> {
-        if !self.groups.contains_key(&g) || !self.mls.members(g)?.contains(&from) {
+        let Some(st) = self.groups.get(&g) else {
+            return Ok(vec![]);
+        };
+        // Someone who left may be out of the group here already: their
+        // goodbye can come first. Someone who was removed has no say.
+        let removed = |p: &Proposal| matches!(p.body.action, Action::Kick { peer } if peer == from);
+        let member = self.mls.members(g)?.contains(&from);
+        if !member && st.proposals.iter().any(removed) {
             return Ok(vec![]);
         }
         if let Some((p, votes)) = deleted
+            && member
             && p.body.group == g
             && matches!(p.body.action, Action::DeleteGroup)
         {
@@ -2935,7 +3038,7 @@ impl App {
             }
             // Some may have been given up on while the keys were missing.
             let since = now().saturating_sub(ARCHIVE_AFTER_SECS);
-            let _ = self.sync_channels(g, since);
+            let _ = self.sync_channels(g, since, None);
         }
         out
     }
@@ -3056,6 +3159,7 @@ impl App {
                         .copied()
                         .unwrap_or(u64::MAX);
                     let missing = log.missing_for(since_unix, &have, visible_from);
+                    let (edits, deleted) = log.changes_for(&have, &self.identity.peer_id());
                     for chunk in missing.chunks(SYNC_CHUNK) {
                         self.send_payload(
                             g,
@@ -3064,6 +3168,13 @@ impl App {
                             },
                             Some(sender),
                         )?;
+                    }
+                    for (id, text) in edits {
+                        let edit = Signal::EditMessage { id: id.0, text };
+                        self.send_signal(g, &edit, Some(sender))?;
+                    }
+                    for id in deleted {
+                        self.send_signal(g, &Signal::DeleteMessage { id: id.0 }, Some(sender))?;
                     }
                 }
             }
@@ -3276,15 +3387,17 @@ impl App {
         let me = self.peer_id();
         self.voice.entry(g).or_default().insert(me);
         self.sync_voice_targets(g);
+        // Said first: opening the sound devices can take a while.
+        self.send_signal(g, &Signal::Voice { on: true }, None)?;
         if let Err(e) = self.media.join_call(g) {
             self.voice.entry(g).or_default().remove(&me);
+            let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
             return Err(format!("can't start voice: {e}").into());
         }
         self.sync_voice_targets(g);
         self.media.shared.chime(true);
         self.voice_bye = self.voice_bye.filter(|(left, _)| *left != g);
         self.voice_beat = std::time::Instant::now();
-        self.send_signal(g, &Signal::Voice { on: true }, None)?;
         Ok(vec![format!(
             "Joined voice in \"{}\".",
             self.group_label(g)
@@ -3295,6 +3408,8 @@ impl App {
         let Some(g) = self.media.call_group() else {
             return vec![];
         };
+        // Said first: closing streams and sound devices can take a while.
+        let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
         // Streams are for people in the call: leaving ends mine and what I watch.
         self.share_off(None);
         let _ = self.unwatch("");
@@ -3304,7 +3419,6 @@ impl App {
         if let Some(v) = self.voice.get_mut(&g) {
             v.remove(&me);
         }
-        let _ = self.send_signal(g, &Signal::Voice { on: false }, None);
         self.voice_bye = Some((g, VOICE_BYES));
         vec!["Left voice.".into()]
     }

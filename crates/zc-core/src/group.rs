@@ -9,7 +9,7 @@ use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::{
     BasicCredential, Ciphersuite, CredentialWithKey, GroupId as MlsGroupId, KeyPackage, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    ProcessedMessageContent, ProtocolVersion, Sender, StagedWelcome,
+    ProcessedMessageContent, ProtocolVersion, Sender, SenderRatchetConfiguration, StagedWelcome,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::{MemoryStorage, RustCrypto};
@@ -22,6 +22,12 @@ use crate::{Error, Identity, PeerId, Result};
 /// Messages from a few epochs back still decrypt, so a message that arrives
 /// just after a membership change isn't lost. Older keys are deleted.
 const MAX_PAST_EPOCHS: usize = 3;
+
+/// How far a message may fall behind later ones and still be read. Each
+/// travels on its own, so one lost packet lets dozens past; OpenMLS allows 5.
+/// The keys of the ones still missing are kept that long.
+const MAX_BEHIND: u32 = 256;
+const MAX_AHEAD: u32 = 1000;
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
 
@@ -99,6 +105,7 @@ fn create_config() -> MlsGroupCreateConfig {
         .ciphersuite(CIPHERSUITE)
         .use_ratchet_tree_extension(true)
         .max_past_epochs(MAX_PAST_EPOCHS)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(MAX_BEHIND, MAX_AHEAD))
         .build()
 }
 
@@ -106,6 +113,7 @@ fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
         .use_ratchet_tree_extension(true)
         .max_past_epochs(MAX_PAST_EPOCHS)
+        .sender_ratchet_configuration(SenderRatchetConfiguration::new(MAX_BEHIND, MAX_AHEAD))
         .build()
 }
 
@@ -390,9 +398,13 @@ impl MlsClient {
         *storage.values.write().map_err(mls_err)? = snapshot.values.into_iter().collect();
         let mut client = Self::with_storage(identity, storage)?;
         for id in snapshot.groups {
-            if let Some(group) =
+            if let Some(mut group) =
                 MlsGroup::load(client.provider.storage(), &id.to_mls()).map_err(mls_err)?
             {
+                // Saved with the settings of the version that made it.
+                group
+                    .set_configuration(client.provider.storage(), &join_config())
+                    .map_err(mls_err)?;
                 client.groups.insert(id, group);
             }
         }

@@ -41,7 +41,10 @@ async fn main() {
     an.send_via(bn.peer_id(), Some(&bn.addr_bytes()), b"hi")
         .await
         .unwrap();
-    assert!(matches!(b_events.recv().await, Some(Event::Message { .. })));
+    while !matches!(
+        b_events.recv().await.expect("a message"),
+        Event::Message { .. }
+    ) {}
 
     // B echoes datagrams and stamps frames' arrival.
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, usize)>();

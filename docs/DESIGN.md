@@ -140,9 +140,17 @@ the code is used.
 ### 4.4 Message delivery
 
 Each channel is a signed, append-only log. A returning member obtains the
-missing entries from any member who is online. Messages older than 90 days are
-moved to an encrypted archive, and shared files expire after 30 days. Links are
-not fetched for previews, since this would disclose the reader's IP address.
+missing entries from any member who is online. The same exchange, together with
+missed key changes, edits, deletions and the current state of the call, takes
+place whenever two members connect, so an interrupted connection leaves no gaps.
+A lost connection is restored automatically, with increasing intervals between
+attempts. Messages to a member are sent in order. Because packet loss can still
+let later messages overtake earlier ones, the keys of up to 256 outstanding
+messages per sender are retained for this purpose.
+
+Messages older than 90 days are moved to an encrypted archive, and shared files
+expire after 30 days. Links are not fetched for previews, since this would
+disclose the reader's IP address.
 
 
 ## 5. Voice
