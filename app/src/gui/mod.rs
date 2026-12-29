@@ -444,6 +444,12 @@ const TRAY_PATIENCE: Duration = Duration::from_secs(60);
 /// Window choices kept per PC (not per account), in the data folder.
 const WINDOW_PREFS: &str = "window.prefs";
 
+/// Whether LAN games are on. Off unless turned on, also for those who update:
+/// "lan=on" was written for everyone up to 1.3.3, so it says nothing.
+fn lan_wanted(prefs: &str) -> bool {
+    prefs.lines().any(|l| l == "langames=on")
+}
+
 /// Whether to go around a VPN. Off unless turned on: friends and relays then
 /// see the real address the VPN hides.
 fn around_vpn(data: &std::path::Path) -> bool {
@@ -519,7 +525,7 @@ impl Gui {
         let close_to_tray = !prefs.contains("tray=off");
         let notify = !prefs.contains("notify=off");
         let background = !prefs.contains("background=off");
-        let lan = !prefs.contains("lan=off");
+        let lan = lan_wanted(&prefs);
         let around = prefs.contains("around=on");
         let invite_offered = prefs
             .lines()
@@ -732,7 +738,7 @@ impl Gui {
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\ninvite={}\naround={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlangames={}\ninvite={}\naround={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
@@ -7704,6 +7710,29 @@ mod tests {
 
     /// A GIF goes inline in the chat (its frames are asked for), never to
     /// the player, which takes only music and video.
+    /// Off for new accounts and after an update; a choice made since stays.
+    #[test]
+    fn lan_games_start_switched_off() {
+        assert!(!lan_wanted(""));
+        assert!(!lan_wanted("tray=on\nlan=on\ninvite=0\n"));
+        assert!(!lan_wanted("langames=off\n"));
+        let dir = tempfile::tempdir().unwrap();
+        let args = Args {
+            data: dir.path().to_path_buf(),
+            local: true,
+            restore: None,
+            replace: None,
+            tray: false,
+        };
+        let mut gui = Gui::new(egui::Context::default(), args);
+        assert!(!gui.lan);
+        for on in [true, false] {
+            gui.set_lan(on);
+            let saved = std::fs::read_to_string(gui.data_dir.join(WINDOW_PREFS)).unwrap();
+            assert_eq!(lan_wanted(&saved), on);
+        }
+    }
+
     #[test]
     fn a_seek_restarts_the_decoder_at_that_offset() {
         use std::sync::atomic::Ordering::Relaxed;

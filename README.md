@@ -58,7 +58,8 @@ audio file require [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ### LAN games
 
-Windows requests administrator permission once, when the virtual network is
+LAN games are off by default. Each player turns on "LAN games with people in my
+call" in the settings. Windows requests administrator permission once, when the virtual network is
 set up. If other members cannot join a game, the hosting program has to be
 allowed in Windows Firewall on the host's computer. Some games host through a
 separate executable, for example `TerrariaServer.exe`. Compatibility has so far

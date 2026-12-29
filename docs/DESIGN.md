@@ -275,7 +275,7 @@ Control is currently limited to the commands `/radio`, `/skip` and
 
 ### 7.3 LAN games
 
-Many games discover other players only within a local network. During a call,
+This function is off by default and enabled in the settings. Many games discover other players only within a local network. During a call,
 `zc-lan` provides a virtual network adapter based on
 [Wintun](https://www.wintun.net/), and the captured packets are carried over
 the existing encrypted connections. Broadcast packets, which games use for
