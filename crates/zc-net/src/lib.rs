@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use bytes::Bytes;
+pub mod around;
+
 use iroh::address_lookup::pkarr::{
     N0_DNS_PKARR_RELAY_PROD, PkarrPublisher, PkarrRelayClient, PkarrResolver,
 };
@@ -128,6 +130,9 @@ pub struct Config {
     /// UDP port to listen on, so friends who remember our address still
     /// find us after a restart; a random one if taken or `None`.
     pub port: Option<u16>,
+    /// Send everything past a VPN, straight through the network card
+    /// (see [`around`]).
+    pub around_vpn: bool,
     /// For tests: listen on this one address only, so two nodes bound to
     /// different address families can reach each other only through a link
     /// emulator in between.
@@ -140,6 +145,7 @@ impl Default for Config {
         Self {
             use_relays: true,
             port: None,
+            around_vpn: false,
             bind_only: None,
         }
     }
@@ -171,6 +177,7 @@ pub struct Node {
     router: Router,
     /// Whether the public lookup services may be used.
     lookups: bool,
+    around: Option<std::net::Ipv4Addr>,
     shared: Arc<Shared>,
     events: mpsc::Sender<Event>,
     media: mpsc::Sender<Media>,
@@ -249,6 +256,19 @@ impl Node {
     /// Starts the endpoint. The secret is the identity secret, so our network
     /// id equals our [`PeerId`].
     pub async fn spawn(secret: &[u8; 32], config: Config) -> Result<Spawned> {
+        // Without a card (no network yet) it starts the normal way; the app
+        // opens again once there is one.
+        let around = around::address().filter(|_| config.around_vpn && config.use_relays);
+        let tunnel = match around {
+            Some(from) => {
+                let mut hosts = vec!["iroh.link".to_string()];
+                let own: iroh::RelayUrl = OWN_LOOKUP.parse().map_err(|_| Error::BadAddress)?;
+                hosts.extend(own.host_str().map(str::to_string));
+                let at = around::tunnel(from, hosts).await.map_err(net)?;
+                Some(format!("http://{at}").parse::<Url>().map_err(net)?)
+            }
+            None => None,
+        };
         let builder = |port: Option<u16>| -> Result<_> {
             let b = if config.use_relays {
                 // The pipeline from before 1.1.0: n0's DNS lookup, iroh's
@@ -280,6 +300,18 @@ impl Node {
                 return b
                     .clear_ip_transports()
                     .bind_addr(only.to_string().as_str())
+                    .map_err(net);
+            }
+            if let Some(from) = around {
+                // IPv4 only: a card's IPv6 addresses change every day, and a
+                // socket can't follow.
+                let b = match &tunnel {
+                    Some(url) => b.proxy_url(url.clone()),
+                    None => b,
+                };
+                return b
+                    .clear_ip_transports()
+                    .bind_addr(std::net::SocketAddr::from((from, port.unwrap_or(0))))
                     .map_err(net);
             }
             Ok(match port {
@@ -321,6 +353,7 @@ impl Node {
             node: Node {
                 router,
                 lookups: config.use_relays,
+                around,
                 shared,
                 events: tx,
                 media: media_tx,
@@ -559,6 +592,11 @@ impl Node {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(peer, a);
         }
+    }
+
+    /// The network card's address we go around a VPN with, if we do.
+    pub fn around(&self) -> Option<std::net::Ipv4Addr> {
+        self.around
     }
 
     /// How we currently reach a peer, if connected.
@@ -1106,9 +1144,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn found_through_lookup() {
+        found(false).await;
+    }
+
+    /// The same past a VPN (or just past nothing, without one).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn found_through_lookup_around_a_vpn() {
+        found(true).await;
+    }
+
+    async fn found(around_vpn: bool) {
         let spawn = || async {
             let id = Identity::generate().unwrap();
-            let s = Node::spawn(&id.secret(), Config::default()).await.unwrap();
+            let config = Config {
+                around_vpn,
+                ..Default::default()
+            };
+            let s = Node::spawn(&id.secret(), config).await.unwrap();
+            assert_eq!(s.node.around().is_some(), around_vpn);
             (s.node, s.events)
         };
         let (a, _arx) = spawn().await;
@@ -1140,6 +1194,10 @@ mod tests {
         println!("found and reached in {:.1}s", t.elapsed().as_secs_f64());
         tokio::time::sleep(Duration::from_secs(5)).await;
         println!("link: {:?}", a.link(&b.peer_id()));
+        println!(
+            "relays: {:?}",
+            a.router.endpoint().addr().relay_urls().collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

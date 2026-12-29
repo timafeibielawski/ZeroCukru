@@ -231,9 +231,19 @@ pub fn relaunch(replaced: Option<&Path>, tray: bool) -> Result<(), String> {
     if let Some(old) = replaced {
         cmd.arg("--replace").arg(old);
     }
-    cmd.spawn()
+    let _new = cmd
+        .spawn()
         .map_err(|e| format!("couldn't start ZeroCukru again: {e}"))?;
+    // Windows opens a program behind the others unless the one in front
+    // allows it, and we will be gone by then.
+    #[cfg(windows)]
+    zc_platform::tray::let_front(_new.id());
     Ok(())
+}
+
+/// Whether another copy started this one to take over from it.
+pub fn restarted() -> bool {
+    std::env::var_os(WAIT_PID).is_some()
 }
 
 /// In a copy started by [`relaunch`]: waits (up to half a minute) for the

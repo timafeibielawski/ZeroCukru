@@ -93,6 +93,8 @@ pub struct Totals {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// Traffic goes past a VPN, if there is one.
+    pub around_vpn: bool,
     pub peers: Vec<PeerStat>,
     pub speakers: Vec<SpeakerStat>,
     pub voice: MyVoice,
@@ -192,6 +194,9 @@ impl Stats {
             bytes_text(self.totals.up_bytes),
             bytes_text(self.totals.down_bytes)
         );
+        if self.around_vpn {
+            let _ = writeln!(o, "going around a VPN");
+        }
         for p in &self.peers {
             let route = match (&p.relay, p.direct) {
                 (Some(r), _) => format!("relay {r}"),

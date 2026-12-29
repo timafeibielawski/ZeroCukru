@@ -140,6 +140,12 @@ mod imp {
         }
     }
 
+    /// Lets the process `pid`, just started by us, come to the front.
+    pub fn let_front(pid: u32) {
+        // SAFETY: takes any number; fails harmlessly.
+        unsafe { AllowSetForegroundWindow(pid) };
+    }
+
     /// Whether the window is on screen or minimised, not hidden in the tray.
     pub fn shown(app: WindowId) -> bool {
         // SAFETY: only asks about a window handle.
@@ -653,6 +659,7 @@ mod imp {
 
     pub fn show(_: WindowId) {}
     pub fn hide(_: WindowId) {}
+    pub fn let_front(_: u32) {}
     pub fn shown(_: WindowId) -> bool {
         true
     }
@@ -710,6 +717,6 @@ fn a_window_is_made_to_fit_its_screen() {
 }
 
 pub use imp::{
-    Tray, centre, fit, hide, own_window, place, position, room, round, set_window_icons, show,
-    show_running, shown,
+    Tray, centre, fit, hide, let_front, own_window, place, position, room, round, set_window_icons,
+    show, show_running, shown,
 };

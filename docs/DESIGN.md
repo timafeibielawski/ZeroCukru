@@ -79,6 +79,10 @@ Direct connections are attempted first by NAT traversal. If the routers
 involved prevent this, traffic passes through a relay, which can forward but
 not decrypt it. The public relays of n0 are currently used.
 
+An optional setting, off by default, sends this traffic around an active VPN
+by binding it to the address of the physical network adapter. Contacts and
+relays then see that address instead of the address of the VPN.
+
 Congestion control is CUBIC
 ([RFC 9438](https://www.rfc-editor.org/rfc/rfc9438)); section 9 explains the
 choice. Idle connections send a keep-alive every 30 seconds and are closed

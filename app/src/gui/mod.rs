@@ -397,6 +397,9 @@ pub struct Gui {
     last_touch: std::time::Instant,
     /// Closing for real (an update is taking over): skip the tray.
     quit_now: bool,
+    /// Go around a VPN, and whether we did when we started.
+    around: bool,
+    around_was: bool,
     /// Start with Windows, and come back after a crash.
     background: bool,
     /// LAN play during calls.
@@ -440,6 +443,12 @@ const TRAY_PATIENCE: Duration = Duration::from_secs(60);
 
 /// Window choices kept per PC (not per account), in the data folder.
 const WINDOW_PREFS: &str = "window.prefs";
+
+/// Whether to go around a VPN. Off unless turned on: friends and relays then
+/// see the real address the VPN hides.
+fn around_vpn(data: &std::path::Path) -> bool {
+    std::fs::read_to_string(data.join(WINDOW_PREFS)).is_ok_and(|p| p.contains("around=on"))
+}
 
 #[derive(Clone, Copy)]
 enum Pick {
@@ -511,6 +520,7 @@ impl Gui {
         let notify = !prefs.contains("notify=off");
         let background = !prefs.contains("background=off");
         let lan = !prefs.contains("lan=off");
+        let around = prefs.contains("around=on");
         let invite_offered = prefs
             .lines()
             .find_map(|l| l.strip_prefix("invite=")?.parse().ok())
@@ -650,6 +660,8 @@ impl Gui {
             update,
             last_touch: std::time::Instant::now(),
             quit_now: false,
+            around,
+            around_was: around,
             background,
             lan,
             offer_invite: false,
@@ -694,12 +706,33 @@ impl Gui {
         });
     }
 
+    /// Quits and opens again.
+    pub(super) fn restart(&mut self, ctx: &egui::Context) {
+        if self.quit_now {
+            return;
+        }
+        // In tests the "app" is the test runner: starting it again would
+        // rerun the test, which clicks Refresh again, without end.
+        let started = if cfg!(test) {
+            Ok(())
+        } else {
+            update::relaunch(None, false)
+        };
+        match started {
+            Ok(()) => {
+                self.quit_now = true;
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            }
+            Err(e) => self.note(e, true),
+        }
+    }
+
     pub(super) fn save_window_prefs(&self) {
         let on_off = |b: bool| if b { "on" } else { "off" };
         let _ = std::fs::write(
             self.data_dir.join(WINDOW_PREFS),
             format!(
-                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\ninvite={}\n",
+                "tray={}\nupdates={}\nnotify={}\nmsound={}\nchattext={:.2}\nbackground={}\ncuevol={:.2}\nlan={}\ninvite={}\naround={}\n",
                 on_off(self.close_to_tray),
                 on_off(self.auto_update),
                 on_off(self.notify),
@@ -708,7 +741,8 @@ impl Gui {
                 on_off(self.background),
                 self.cue_volume,
                 on_off(self.lan),
-                self.invite_offered
+                self.invite_offered,
+                on_off(self.around),
             ),
         );
     }
@@ -991,6 +1025,10 @@ impl Gui {
                 // One that starts in the tray gets this when it is there.
                 if self.start_hidden.is_none() {
                     tray::fit(w);
+                    // The copy before us passed on the right to do this.
+                    if update::restarted() && !cfg!(test) {
+                        tray::show(w);
+                    }
                 }
             }
         }
@@ -1862,21 +1900,7 @@ impl Gui {
                                 .on_hover_text("Restart ZeroCukru")
                                 .clicked()
                             {
-                                // In tests the "app" is the test runner: starting
-                                // it again would rerun the test, which clicks
-                                // Refresh again, without end.
-                                let restart = if cfg!(test) {
-                                    Ok(())
-                                } else {
-                                    update::relaunch(None, false)
-                                };
-                                match restart {
-                                    Ok(()) => {
-                                        self.quit_now = true;
-                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
-                                    Err(e) => self.note(e, true),
-                                }
+                                self.restart(ui.ctx());
                             }
                             let me = if name_full {
                                 theme::with_icon(icon::CONTACT, &self.snapshot.me)
@@ -6236,6 +6260,21 @@ impl Drop for Gui {
         if let Some(stop) = &self.file_video_stop {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if std::thread::panicking() {
+            return;
+        }
+        // The app is gone for whoever closed it; the rest happens unseen.
+        if let Some(w) = self.app_window {
+            zc_platform::tray::hide(w);
+        }
+        // Whatever hangs on the way out, a restart must not wait for it.
+        if self.quit_now && !cfg!(test) {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(12));
+                std::process::exit(0);
+            });
+        }
+        self.backend.quit();
     }
 }
 

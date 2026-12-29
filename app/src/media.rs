@@ -762,6 +762,7 @@ impl MediaShared {
                 .map(|(p, tx, rx)| (p.0, tx, rx))
                 .collect();
             out.totals = h.note_traffic(now, &conns);
+            out.around_vpn = self.node.around().is_some();
         }
         if let Some(m) = self
             .mixer

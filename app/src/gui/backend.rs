@@ -57,6 +57,8 @@ pub enum ToBackend {
         path: String,
         passphrase: String,
     },
+    /// The window is gone: say goodbye, save and stop.
+    Quit,
     /// Closes the account; this PC asks for the passphrase next time.
     SignOut,
     /// Removes the account from this PC for good.
@@ -99,20 +101,34 @@ pub enum ToUi {
 pub struct Handle {
     pub tx: mpsc::UnboundedSender<ToBackend>,
     pub rx: std_mpsc::Receiver<ToUi>,
+    /// Closes when the backend has ended.
+    ended: std_mpsc::Receiver<()>,
 }
 
 impl Handle {
     pub fn send(&self, msg: ToBackend) {
         let _ = self.tx.send(msg);
     }
+
+    /// Ends the backend and waits for it, but not for ever.
+    pub fn quit(&self) {
+        self.send(ToBackend::Quit);
+        let _ = self.ended.recv_timeout(QUIT_WAIT);
+    }
 }
+
+/// Telling friends we leave and saving takes well under a second; closing
+/// connections on a bad network may take longer.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 pub fn spawn(ctx: egui::Context, args: Args) -> Handle {
     let (tx, rx) = mpsc::unbounded_channel();
     let (ui_tx, ui_rx) = std_mpsc::channel();
+    let (ending, ended) = std_mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("zerocukru-backend".into())
         .spawn(move || {
+            let _ending = ending;
             let began = std::time::Instant::now();
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             let session = std::panic::AssertUnwindSafe(|| rt.block_on(run(ctx, args, rx, ui_tx)));
@@ -121,7 +137,11 @@ pub fn spawn(ctx: egui::Context, args: Args) -> Handle {
             }
         })
         .expect("spawn backend thread");
-    Handle { tx, rx: ui_rx }
+    Handle {
+        tx,
+        rx: ui_rx,
+        ended,
+    }
 }
 
 /// The account's side is gone, and a window without it only looks alive:
@@ -180,6 +200,8 @@ fn create(args: &Args, name: &str, passphrase: &str) -> AppResult<store::Unlocke
 
 /// What ended a signed-in session.
 enum End {
+    /// The network changed under us: open the account again.
+    Moved,
     Quit,
     SignedOut,
     Deleted,
@@ -209,6 +231,12 @@ async fn run(
         };
         match run_session(&ui, &args, &mut rx, session).await {
             End::Quit => return,
+            End::Moved => {
+                opened = open_remembered(&ui, &args).await;
+                if opened.is_none() {
+                    ui.send(ToUi::SignedOut);
+                }
+            }
             End::SignedOut => ui.send(ToUi::SignedOut),
             End::Deleted => ui.send(ToUi::Deleted),
             End::DeleteFailed(e) => ui.send(ToUi::DeleteFailed(e)),
@@ -219,6 +247,7 @@ async fn run(
 fn config(args: &Args) -> zc_net::Config {
     zc_net::Config {
         use_relays: !args.local,
+        around_vpn: super::around_vpn(&args.data),
         ..Default::default()
     }
 }
@@ -284,6 +313,7 @@ async fn sign_in(
                 remember,
                 None,
             ),
+            ToBackend::Quit => return None,
             _ => continue,
         };
         let unlocked = match unlocked {
@@ -305,6 +335,16 @@ async fn sign_in(
             Err(e) => ui.send(ToUi::Error(e.to_string())),
         }
     }
+}
+
+/// Whether the network card in use is another than `used` for the second
+/// time in a row (`before`: what was seen the first time). Being offline is
+/// no change: the same address may come back.
+fn card_changed(used: Option<std::net::Ipv4Addr>, before: &mut Option<std::net::Ipv4Addr>) -> bool {
+    let now = zc_net::around::address().filter(|a| Some(*a) != used);
+    let again = now.is_some() && now == *before;
+    *before = now;
+    again
 }
 
 async fn run_session(
@@ -341,13 +381,29 @@ async fn run_session(
         ui.send(ToUi::Snapshot(Box::new(snap)));
     };
     publish(&app);
+    // Bound to a network card's address, which another Wi-Fi changes.
+    let mut around = !args.local && super::around_vpn(&args.data);
+    let mut other_card = None;
     let mut presence_tick = tokio::time::interval(Duration::from_secs(5));
     presence_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     presence_tick.tick().await;
 
     loop {
         tokio::select! {
-            _ = presence_tick.tick() => ui.deliver(Ok(app.voice_tick())),
+            _ = presence_tick.tick() => {
+                if around && card_changed(app.around(), &mut other_card) {
+                    // Only without asking for the password.
+                    if store::is_remembered(&args.data) {
+                        app.shutdown().await;
+                        return End::Moved;
+                    }
+                    around = false;
+                    ui.send(ToUi::Notice(
+                        "Your network changed. Press Refresh to go around the VPN again.".into(),
+                    ));
+                }
+                ui.deliver(Ok(app.voice_tick()));
+            }
             msg = rx.recv() => match msg {
                 None => break,
                 Some(ToBackend::Command(line)) => ui.deliver(app.command(&line).await),
@@ -423,6 +479,7 @@ async fn run_session(
                         Err(e) => End::DeleteFailed(e.to_string()),
                     };
                 }
+                Some(ToBackend::Quit) => break,
                 Some(ToBackend::SignIn { .. } | ToBackend::Create { .. } | ToBackend::Import { .. }) => {}
             },
             Some(event) = events.recv() => ui.deliver(app.handle(event)),

@@ -949,6 +949,25 @@ impl Gui {
         if tick(ui, &mut lan, "LAN games with people in my call", 37).clicked() {
             self.set_lan(lan);
         }
+        let mut around = self.around;
+        if tick(ui, &mut around, "Go around VPN", 38)
+            .on_hover_text(
+                "Calls and messages skip your VPN, which is often faster. \
+                 Others can then see your real internet address.",
+            )
+            .clicked()
+        {
+            self.around = around;
+            self.save_window_prefs();
+        }
+        if self.around != self.around_was {
+            ui.horizontal(|ui| {
+                note(ui, "Changes after a restart.");
+                if link(ui, "restart now").clicked() {
+                    self.restart(ui.ctx());
+                }
+            });
+        }
         #[cfg(windows)]
         self.lan_removal(ui);
         ui.add_space(14.0);

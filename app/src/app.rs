@@ -1257,6 +1257,11 @@ impl App {
         }
     }
 
+    /// The address we go around a VPN with, if we do.
+    pub fn around(&self) -> Option<std::net::Ipv4Addr> {
+        self.node.around()
+    }
+
     pub async fn shutdown(&mut self) {
         // Tell everyone first, so they show us offline at once.
         self.say_offline();
